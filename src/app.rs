@@ -2536,6 +2536,7 @@ fn parse_patterns(input: &str) -> Vec<String> {
 impl eframe::App for SpearmintApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        theme::set_active_pixels_per_point(ctx.pixels_per_point());
 
         if ctx.input(|i| i.viewport().close_requested()) {
             let editor_dirty = matches!(
@@ -3741,6 +3742,10 @@ impl SpearmintApp {
     }
 }
 
+fn low_dpi_text(ui: &Ui) -> bool {
+    ui.ctx().pixels_per_point() < 1.5
+}
+
 fn draw_pane(
     ui: &mut Ui,
     rect: Rect,
@@ -3882,7 +3887,7 @@ fn draw_pane(
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
     let path_text = archive::display_location(&pane.path);
-    let path_font = body_font(12.0);
+    let path_font = body_font(if low_dpi_text(ui) { 13.0 } else { 12.0 });
     let shown_path = elide_start(
         ui,
         &path_text,
@@ -3913,7 +3918,7 @@ fn draw_pane(
         [col_rect.left_bottom(), col_rect.right_bottom()],
         Stroke::new(1.0, p.line_dim),
     );
-    let col_font = body_font(11.0);
+    let col_font = body_font(if low_dpi_text(ui) { 12.0 } else { 11.0 });
     let cols = column_geom(col_rect.left(), col_rect.right());
     let arrow = if pane.sort.descending { "v" } else { "^" };
     let name_active = pane.sort.key == SortKey::Name;
@@ -4030,7 +4035,7 @@ fn draw_pane(
         [footer.left_top(), footer.right_top()],
         Stroke::new(1.0, p.line_dim),
     );
-    let footer_font = body_font(11.0);
+    let footer_font = body_font(if low_dpi_text(ui) { 12.0 } else { 11.0 });
     let footer_y = footer.center().y;
     let mut left_text = if pane.loaded {
         let (position, total) = pane.cursor_position();
@@ -4274,7 +4279,7 @@ fn draw_row(
     );
 
     let cols = column_geom(row_rect.left(), row_rect.right());
-    let name_font = body_font(13.5);
+    let name_font = body_font(if low_dpi_text(ui) { 16.0 } else { 13.5 });
     let shown_name = if entry.is_parent() {
         "..".to_owned()
     } else {
@@ -4301,7 +4306,7 @@ fn draw_row(
         name_color,
     );
 
-    let meta_font = body_font(11.0);
+    let meta_font = body_font(if low_dpi_text(ui) { 12.0 } else { 11.0 });
     if cols.show_size && !entry.is_parent() {
         let size_text = match entry.kind {
             EntryKind::Directory => "<DIR>".to_owned(),

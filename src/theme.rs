@@ -1,8 +1,10 @@
 //! Visual identity: an original 16-colour, X68000-inspired dark palette with
 //! bundled OFL pixel fonts. Everything is drawn by egui; no web runtime is used.
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
+use eframe::egui::epaint::text::{HintingTarget, SmoothHinting};
 use eframe::egui::{
     self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Shadow, Stroke,
     TextStyle, Visuals,
@@ -163,27 +165,63 @@ impl Palette {
     }
 }
 
+static ACTIVE_PIXELS_PER_POINT: AtomicU32 = AtomicU32::new(0x4000_0000);
+
+fn snapped_font_size(size: f32, pixels_per_point: f32) -> f32 {
+    if !pixels_per_point.is_finite() || pixels_per_point <= 0.1 {
+        return size;
+    }
+    ((size * pixels_per_point).round() / pixels_per_point).max(1.0)
+}
+
+/// Keep glyphs on the physical pixel grid at the current display scale. On
+/// Retina this leaves half-point sizes unchanged; on 1x displays it avoids
+/// half-pixel sizes that make the pixel fonts look muddy.
+pub fn set_active_pixels_per_point(pixels_per_point: f32) {
+    let ppp = if pixels_per_point.is_finite() && pixels_per_point > 0.1 {
+        pixels_per_point
+    } else {
+        1.0
+    };
+    ACTIVE_PIXELS_PER_POINT.store(ppp.to_bits(), Ordering::Relaxed);
+}
+
+fn snapped(size: f32) -> f32 {
+    let ppp = f32::from_bits(ACTIVE_PIXELS_PER_POINT.load(Ordering::Relaxed));
+    snapped_font_size(size, ppp)
+}
+
 pub fn display_font(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name(Arc::from("display")))
+    FontId::new(snapped(size), FontFamily::Name(Arc::from("display")))
 }
 
 pub fn display_bold_font(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name(Arc::from("display-bold")))
+    FontId::new(snapped(size), FontFamily::Name(Arc::from("display-bold")))
 }
 
 pub fn mono_font(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Monospace)
+    FontId::new(snapped(size), FontFamily::Monospace)
 }
 
 pub fn body_font(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Proportional)
+    FontId::new(snapped(size), FontFamily::Proportional)
 }
 
 pub fn install_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
+    let body_tweak = eframe::egui::FontTweak {
+        hinting: Some(true),
+        hinting_target: HintingTarget::Smooth(SmoothHinting {
+            light: false,
+            symmetric_rendering: false,
+            preserve_linear_metrics: false,
+        }),
+        subpixel_binning: Some(false),
+        ..Default::default()
+    };
     fonts.font_data.insert(
         "dotgothic".to_owned(),
-        Arc::new(FontData::from_static(DOTGOTHIC)),
+        Arc::new(FontData::from_static(DOTGOTHIC).tweak(body_tweak)),
     );
     fonts.font_data.insert(
         "silkscreen".to_owned(),
@@ -288,4 +326,18 @@ pub fn apply(ctx: &egui::Context, p: &Palette) {
         style.wrap_mode = Some(egui::TextWrapMode::Wrap);
         style.animation_time = 0.06;
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn font_sizes_snap_to_physical_pixels() {
+        assert_eq!(snapped_font_size(13.5, 2.0), 13.5);
+        assert_eq!(snapped_font_size(13.5, 1.0), 14.0);
+        assert_eq!(snapped_font_size(11.5, 2.0), 11.5);
+        assert!((snapped_font_size(13.5, 1.25) - 13.6).abs() < 0.001);
+        assert_eq!(snapped_font_size(12.5, 1.0), 13.0);
+    }
 }
