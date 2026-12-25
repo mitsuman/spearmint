@@ -7784,6 +7784,7 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 11] = [
                 "内蔵オーディオ",
                 "mp3 / wma / wav / flac / m4a / aac / ogg / opus など",
             ),
+            ("MOD / S3M / XM", "openmpt123（libopenmpt）が必要"),
             (
                 "WMA",
                 "ffplay (FFmpeg) / mpv / VLC が必要（afplay は非対応）",
@@ -10436,9 +10437,11 @@ fn draw_plugins(
             match &plugin.action {
                 PluginAction::Audio => {
                     ui.label(
-                        RichText::new("内蔵プレーヤー（ffplay / afplay / mpv / VLC・OS 既定）")
-                            .font(body_font(10.5))
-                            .color(p.text_dim),
+                        RichText::new(
+                            "内蔵プレーヤー（ffplay / openmpt123 / afplay / mpv / VLC・OS 既定）",
+                        )
+                        .font(body_font(10.5))
+                        .color(p.text_dim),
                     );
                 }
                 PluginAction::Command(command) => {

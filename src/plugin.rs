@@ -23,8 +23,10 @@ const AUDIO_FADE_SECS: f64 = 0.3;
 
 pub const AUDIO_EXTENSIONS: &[&str] = &[
     "mp3", "mp2", "wma", "wav", "flac", "m4a", "aac", "ogg", "oga", "opus", "aiff", "aif", "caf",
-    "ape", "wv", "mka",
+    "ape", "wv", "mka", "mod", "s3m", "xm",
 ];
+
+const TRACKER_EXTENSIONS: &[&str] = &["mod", "s3m", "xm"];
 
 /// Extensions that macOS's bundled `afplay` can open without FFmpeg.
 #[cfg(target_os = "macos")]
@@ -159,7 +161,7 @@ fn builtin_audio_plugin() -> Plugin {
         id: "audio".to_owned(),
         name: "オーディオ再生".to_owned(),
         description: Some(
-            "音声ファイルを再生します。ffplay を優先し、環境に応じて afplay / mpv / VLC などを使います。"
+            "音声ファイルを再生します。ffplay を優先し、環境に応じて openmpt123 / afplay / mpv / VLC などを使います。MOD / S3M / XM は openmpt123 を使います。"
                 .to_owned(),
         ),
         extensions: AUDIO_EXTENSIONS.iter().map(|ext| (*ext).to_owned()).collect(),
@@ -260,6 +262,10 @@ fn extension_lower(path: &Path) -> Option<String> {
     path.extension()
         .and_then(|ext| ext.to_str())
         .map(|ext| ext.to_ascii_lowercase())
+}
+
+fn is_tracker_extension(ext: &str) -> bool {
+    TRACKER_EXTENSIONS.contains(&ext)
 }
 
 fn target_name(target: &Path) -> String {
@@ -449,7 +455,9 @@ fn spawn_managed(mut command: Command, player: &str, path: &Path) -> Result<Audi
 }
 
 fn audio_missing_message(ext: &str) -> String {
-    if ext == "wma" {
+    if is_tracker_extension(ext) {
+        "MOD / S3M / XM を再生するには openmpt123（libopenmpt）が必要です。Shift+P のプラグイン一覧から独自の再生プラグインも追加できます。".to_owned()
+    } else if ext == "wma" {
         "WMA を再生するには ffplay（FFmpeg）、mpv、または VLC が必要です。Shift+P のプラグイン一覧から独自の再生プラグインも追加できます。".to_owned()
     } else {
         "再生できるオーディオプレーヤーが見つかりません。ffplay（FFmpeg）、mpv、または VLC をインストールしてください。".to_owned()
@@ -484,6 +492,13 @@ pub fn start_audio(
     fade_out: bool,
 ) -> Result<AudioStart, String> {
     let ext = extension_lower(path).unwrap_or_default();
+    if is_tracker_extension(&ext) {
+        if let Some(openmpt) = find_program("openmpt123") {
+            let mut command = Command::new(openmpt);
+            command.arg("--batch").arg("--quiet").arg("--").arg(path);
+            return spawn_managed(command, "openmpt123", path);
+        }
+    }
     if let Some(ffplay) = find_program("ffplay") {
         let mut command = Command::new(ffplay);
         command
@@ -561,6 +576,20 @@ pub fn read_audio_metadata(path: &Path) -> Option<AudioMetadata> {
         artist: None,
         duration: None,
     });
+    let tracker = extension_lower(path).is_some_and(|ext| is_tracker_extension(&ext));
+    if tracker {
+        if let Some(openmpt) = read_openmpt_metadata(path) {
+            if openmpt.title.is_some() {
+                metadata.title = openmpt.title;
+            }
+            if openmpt.artist.is_some() {
+                metadata.artist = openmpt.artist;
+            }
+            if openmpt.duration.is_some() {
+                metadata.duration = openmpt.duration;
+            }
+        }
+    }
     if let Some(raw) = read_id3v1_tags(path) {
         apply_id3v1_fallback(&mut metadata, raw);
     }
@@ -592,6 +621,84 @@ fn read_ffprobe_metadata(path: &Path) -> Option<AudioMetadata> {
     }
     let text = String::from_utf8_lossy(&output.stdout);
     parse_audio_metadata(&text)
+}
+
+fn read_openmpt_metadata(path: &Path) -> Option<AudioMetadata> {
+    let openmpt = find_program("openmpt123")?;
+    let output = Command::new(openmpt)
+        .args([
+            "--info",
+            "--banner",
+            "0",
+            "--no-message",
+            "--no-progress",
+            "--no-meters",
+            "--",
+        ])
+        .arg(path)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_openmpt_info(&stdout).or_else(|| {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        parse_openmpt_info(&stderr)
+    })
+}
+
+fn parse_openmpt_info(text: &str) -> Option<AudioMetadata> {
+    let mut title = None;
+    let mut artist = None;
+    let mut duration = None;
+    for line in text.lines() {
+        let Some((label, value)) = line.split_once(':') else {
+            continue;
+        };
+        let label = label.trim().trim_end_matches('.').trim();
+        let value = value.trim();
+        if label.eq_ignore_ascii_case("title") {
+            if !value.is_empty() && !value.eq_ignore_ascii_case("untitled") {
+                title = clean_metadata_text(value);
+            }
+        } else if label.eq_ignore_ascii_case("artist") {
+            if !value.is_empty() {
+                artist = clean_metadata_text(value);
+            }
+        } else if label.eq_ignore_ascii_case("duration") {
+            duration = parse_openmpt_duration(value);
+        }
+    }
+    if title.is_none() && artist.is_none() && duration.is_none() {
+        None
+    } else {
+        Some(AudioMetadata {
+            title,
+            artist,
+            duration,
+        })
+    }
+}
+
+fn parse_openmpt_duration(value: &str) -> Option<Duration> {
+    let parts: Vec<&str> = value.trim().split(':').collect();
+    if !(2..=3).contains(&parts.len()) {
+        return None;
+    }
+    let seconds: f64 = parts.last()?.parse().ok()?;
+    let minutes: f64 = parts[parts.len() - 2].parse().ok()?;
+    let hours: f64 = if parts.len() == 3 {
+        parts[0].parse().ok()?
+    } else {
+        0.0
+    };
+    let total = hours * 3600.0 + minutes * 60.0 + seconds;
+    if !total.is_finite() || total <= 0.0 {
+        None
+    } else {
+        Duration::try_from_secs_f64(total).ok()
+    }
 }
 
 fn discard_unusable(slot: &mut Option<String>) {
@@ -835,6 +942,9 @@ pub fn audio_backend_summary() -> String {
     if find_program("ffplay").is_some() {
         names.push("ffplay");
     }
+    if find_program("openmpt123").is_some() {
+        names.push("openmpt123");
+    }
     #[cfg(target_os = "macos")]
     if Path::new("/usr/bin/afplay").is_file() {
         names.push("afplay");
@@ -1050,6 +1160,21 @@ mod tests {
     }
 
     #[test]
+    fn openmpt_info_parses_tracker_metadata() {
+        let info = "Title......: My Module\nArtist.....: Module Artist\nDuration...: 03:45.123\n";
+        let metadata = parse_openmpt_info(info).expect("OpenMPT info");
+        assert_eq!(metadata.title.as_deref(), Some("My Module"));
+        assert_eq!(metadata.artist.as_deref(), Some("Module Artist"));
+        assert_eq!(metadata.duration, Some(Duration::from_secs_f64(225.123)));
+
+        let long = parse_openmpt_info("Duration...: 1:02:03.500\n").expect("duration");
+        assert_eq!(long.title, None);
+        assert_eq!(long.duration, Some(Duration::from_secs_f64(3723.5)));
+
+        assert!(parse_openmpt_info("Title......: untitled\nDuration...: 00:00.000\n").is_none());
+    }
+
+    #[test]
     fn legacy_shift_jis_metadata_is_repaired() {
         let (sjis, _, _) = SHIFT_JIS.encode("日本語の曲名");
         let mojibake: String = sjis.iter().map(|byte| *byte as char).collect();
@@ -1110,5 +1235,8 @@ mod tests {
         assert!(audio.builtin);
         assert!(audio.extensions.contains(&"mp3".to_owned()));
         assert!(audio.extensions.contains(&"wma".to_owned()));
+        assert!(audio.extensions.contains(&"mod".to_owned()));
+        assert!(audio.extensions.contains(&"s3m".to_owned()));
+        assert!(audio.extensions.contains(&"xm".to_owned()));
     }
 }
