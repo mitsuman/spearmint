@@ -191,6 +191,15 @@ struct MenuEntry {
     target: MenuTarget,
 }
 
+fn swap_favorite_entry(entries: &mut [JumpEntry], index: usize, delta: isize) -> Option<usize> {
+    let target = index.checked_add_signed(delta)?;
+    if index >= entries.len() || target >= entries.len() || index == target {
+        return None;
+    }
+    entries.swap(index, target);
+    Some(target)
+}
+
 fn menu_target_action(target: &MenuTarget, side: Side) -> ModalAction {
     match target {
         MenuTarget::Location(path) => ModalAction::GotoLocation(path.clone(), side),
@@ -210,6 +219,8 @@ struct MenuModal {
     error: Option<String>,
     /// Start the list scrolled to the top on the next draw.
     scroll_reset: bool,
+    /// Bring the current selection into view on the next draw.
+    scroll_selected: bool,
 }
 
 impl MenuModal {
@@ -223,6 +234,7 @@ impl MenuModal {
             current_registered: false,
             error: None,
             scroll_reset: true,
+            scroll_selected: false,
         }
     }
 }
@@ -739,6 +751,7 @@ enum ModalAction {
     UseExternalEditorPreset(EditorPreset),
     GotoLocation(PathBuf, Side),
     ToggleFavorite,
+    MoveFavorite { index: usize, delta: isize },
     ApplySort { side: Side, sort: SortSpec },
     ConfirmDelete,
     ConfirmQuit,
@@ -2341,6 +2354,24 @@ impl SpearmintApp {
             *menu = rebuilt;
         }
         self.show_toast(message, false);
+    }
+
+    fn move_favorite(&mut self, index: usize, delta: isize) {
+        let Some(target) = swap_favorite_entry(&mut self.config.jump_dirs, index, delta) else {
+            return;
+        };
+        let _ = config::save_config(&self.config);
+        if let Some(Modal::Menu(menu)) = self.modal.as_mut() {
+            if menu.kind == MenuKind::Favorites
+                && index < menu.entries.len()
+                && target < menu.entries.len()
+            {
+                menu.entries.swap(index, target);
+                menu.selected = target;
+                menu.scroll_selected = true;
+            }
+        }
+        self.ctx.request_repaint();
     }
 
     fn open_jump(&mut self, side: Side) {
@@ -5231,6 +5262,20 @@ impl SpearmintApp {
         let len = menu.entries.len();
         let mut jump = false;
         let mut toggle = false;
+        if len > 0 && menu.kind == MenuKind::Favorites {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::ArrowUp)) {
+                return Some(ModalAction::MoveFavorite {
+                    index: menu.selected,
+                    delta: -1,
+                });
+            }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::ArrowDown)) {
+                return Some(ModalAction::MoveFavorite {
+                    index: menu.selected,
+                    delta: 1,
+                });
+            }
+        }
         if len > 0 {
             if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) {
                 menu.selected = if menu.selected == 0 {
@@ -6815,6 +6860,7 @@ impl SpearmintApp {
                 self.navigate(side, path, None);
             }
             ModalAction::ToggleFavorite => self.toggle_current_favorite(),
+            ModalAction::MoveFavorite { index, delta } => self.move_favorite(index, delta),
             ModalAction::ApplySort { side, sort } => {
                 self.modal = None;
                 let show_hidden = self.show_hidden;
@@ -7816,6 +7862,7 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 11] = [
         "ダイアログ",
         &[
             ("↑ / ↓", "メニューの選択"),
+            ("Shift+↑↓", "登録先メニューで順番を入れ替え"),
             ("Enter / 0〜9", "選択中の項目 / 数字の位置へ移動"),
             ("Space", "登録先メニューで現在のフォルダを登録・解除"),
             ("Esc", "閉じる / キャンセル"),
@@ -8288,7 +8335,9 @@ fn draw_menu(
     let entries = menu.entries.clone();
     let selected_now = menu.selected;
     let reset_scroll = menu.scroll_reset;
+    let scroll_selected = menu.scroll_selected;
     menu.scroll_reset = false;
+    menu.scroll_selected = false;
     let list_h = if menu.kind == MenuKind::Favorites {
         (max_h - 230.0).clamp(100.0, 360.0)
     } else {
@@ -8324,6 +8373,9 @@ fn draw_menu(
             let width = ui.available_width();
             let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 44.0), Sense::click());
             let selected = index == selected_now;
+            if selected && scroll_selected {
+                ui.scroll_to_rect(rect, None);
+            }
             let hovered = response.hovered();
             let bg = if selected {
                 p.accent
@@ -8459,7 +8511,9 @@ fn draw_menu(
     }
 
     let hint = match menu.kind {
-        MenuKind::Favorites => "↑↓: 選択 ・ Enter / 0〜9: 移動 ・ Space: 登録/解除 ・ Esc: 閉じる",
+        MenuKind::Favorites => {
+            "↑↓: 選択 ・ Shift+↑↓: 並べ替え ・ Enter / 0〜9: 移動 ・ Space: 登録/解除 ・ Esc: 閉じる"
+        }
         MenuKind::History => "↑↓: 選択 ・ ← / →: ペイン切替 ・ Enter / 0〜9: 移動 ・ Esc: 閉じる",
         MenuKind::Places => "↑↓: 選択 ・ Enter / 0〜9: 移動 ・ Esc: 閉じる",
         MenuKind::Network => "↑↓: 選択 ・ Enter / 0〜9: 移動 / 接続 ・ Esc: 閉じる",
@@ -10925,6 +10979,24 @@ mod tests {
         assert!(consumed(Modifiers::CTRL));
         assert!(!consumed(Modifiers::NONE));
         assert!(!consumed(Modifiers::SHIFT));
+    }
+
+    #[test]
+    fn favorite_reordering_swaps_entries_and_stops_at_edges() {
+        let entry = |label: &str, path: &str| JumpEntry {
+            label: label.to_owned(),
+            path: path.to_owned(),
+        };
+        let mut entries = vec![entry("A", "/a"), entry("B", "/b"), entry("C", "/c")];
+        assert_eq!(swap_favorite_entry(&mut entries, 1, 1), Some(2));
+        let labels: Vec<&str> = entries.iter().map(|entry| entry.label.as_str()).collect();
+        assert_eq!(labels, vec!["A", "C", "B"]);
+        assert_eq!(swap_favorite_entry(&mut entries, 1, -1), Some(0));
+        let labels: Vec<&str> = entries.iter().map(|entry| entry.label.as_str()).collect();
+        assert_eq!(labels, vec!["C", "A", "B"]);
+        assert_eq!(swap_favorite_entry(&mut entries, 0, -1), None);
+        assert_eq!(swap_favorite_entry(&mut entries, 2, 1), None);
+        assert_eq!(swap_favorite_entry(&mut entries, 1, 0), None);
     }
 
     #[test]
