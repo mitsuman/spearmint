@@ -7410,22 +7410,38 @@ impl SpearmintApp {
         let ctx = ui.ctx().clone();
         let title = format!("閲覧: {}", viewer.name);
         let mut action = None;
+        let fullscreen = self.viewer_fullscreen;
         egui::CentralPanel::default()
-            .frame(Frame::new().fill(p.bg).inner_margin(Margin::same(0)))
-            .show(ui, |ui| {
-                draw_fullscreen_header(ui, p, &title, "閉じる (Enter / Esc / V / Q)", &mut action);
+            .frame(
                 Frame::new()
-                    .fill(p.bg)
-                    .inner_margin(Margin {
-                        left: 16,
-                        right: 16,
-                        top: 10,
-                        bottom: 12,
-                    })
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        draw_viewer(ui, p, viewer, &mut action);
-                    });
+                    .fill(if fullscreen { p.bg_deep } else { p.bg })
+                    .inner_margin(Margin::same(0)),
+            )
+            .show(ui, |ui| {
+                if fullscreen {
+                    ui.set_min_width(ui.available_width());
+                    draw_viewer(ui, p, viewer, &mut action, true);
+                } else {
+                    draw_fullscreen_header(
+                        ui,
+                        p,
+                        &title,
+                        "閉じる (Enter / Esc / V / Q)",
+                        &mut action,
+                    );
+                    Frame::new()
+                        .fill(p.bg)
+                        .inner_margin(Margin {
+                            left: 16,
+                            right: 16,
+                            top: 10,
+                            bottom: 12,
+                        })
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            draw_viewer(ui, p, viewer, &mut action, false);
+                        });
+                }
             });
         self.modal = Some(modal);
         if let Some(action) = action {
@@ -7910,7 +7926,7 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 11] = [
                 "閉じる（検索バー表示中は Esc で検索を閉じる）",
             ),
             ("/", "検索バーを開く（テキスト / バイナリ）"),
-            ("F", "全画面表示の切替（テキスト / バイナリ / 画像）"),
+            ("F", "全画面表示の切替（ファイル名などを隠す）"),
             ("Enter / Shift+Enter", "検索バー内: 次へ / 前へ"),
             (
                 "↑ / ↓",
@@ -9614,11 +9630,20 @@ fn sync_viewer_scroll<R>(
     }
 }
 
+fn viewer_content_height(available_height: f32, fullscreen: bool) -> f32 {
+    if fullscreen {
+        available_height.max(100.0)
+    } else {
+        (available_height - 86.0).max(100.0)
+    }
+}
+
 fn draw_viewer(
     ui: &mut Ui,
     p: &Palette,
     viewer: &mut ViewerState,
     action: &mut Option<ModalAction>,
+    fullscreen: bool,
 ) {
     let meta = match &viewer.content {
         ViewerContent::Loading | ViewerContent::Failed(_) => String::new(),
@@ -9654,20 +9679,22 @@ fn draw_viewer(
             format_size(image.file_size)
         ),
     };
-    if !meta.is_empty() {
+    if !fullscreen {
+        if !meta.is_empty() {
+            ui.label(
+                RichText::new(meta)
+                    .font(body_font(11.0))
+                    .color(p.text_muted),
+            );
+            ui.add_space(2.0);
+        }
         ui.label(
-            RichText::new(meta)
-                .font(body_font(11.0))
-                .color(p.text_muted),
+            RichText::new(archive::display_location(&viewer.path))
+                .font(mono_font(10.5))
+                .color(p.text_dim),
         );
-        ui.add_space(2.0);
+        ui.add_space(6.0);
     }
-    ui.label(
-        RichText::new(archive::display_location(&viewer.path))
-            .font(mono_font(10.5))
-            .color(p.text_dim),
-    );
-    ui.add_space(6.0);
     if viewer.search.open {
         let focus = viewer.search.focus;
         viewer.search.focus = false;
@@ -9726,16 +9753,26 @@ fn draw_viewer(
         }
         ui.add_space(2.0);
     }
-    ui.add_space(6.0);
+    if !fullscreen {
+        ui.add_space(6.0);
+    }
 
     // Leave room for the hint line and button row below the content.
-    let view_h = (ui.available_height() - 86.0).max(100.0);
+    let view_h = viewer_content_height(ui.available_height(), fullscreen);
     viewer.view_height = view_h;
 
     Frame::new()
         .fill(p.bg_deep)
-        .stroke(Stroke::new(1.0, p.line_dim))
-        .inner_margin(Margin::same(8))
+        .stroke(if fullscreen {
+            Stroke::NONE
+        } else {
+            Stroke::new(1.0, p.line_dim)
+        })
+        .inner_margin(if fullscreen {
+            Margin::same(0)
+        } else {
+            Margin::same(8)
+        })
         .show(ui, |ui| {
             let avail_w = ui.available_width();
             let (content_rect, _) =
@@ -9885,6 +9922,10 @@ fn draw_viewer(
                 }
             }
         });
+
+    if fullscreen {
+        return;
+    }
 
     let image_mode = matches!(viewer.content, ViewerContent::Image(_));
     let hint = if viewer.search.open {
@@ -11024,6 +11065,14 @@ mod tests {
         viewer.scroll_to_bottom = false;
         assert!(viewer.scroll_by(-1.0e9, -1.0e9));
         assert_eq!((viewer.scroll_x, viewer.scroll_y), (0.0, 0.0));
+    }
+
+    #[test]
+    fn viewer_fullscreen_uses_all_available_height() {
+        assert_eq!(viewer_content_height(900.0, true), 900.0);
+        assert_eq!(viewer_content_height(900.0, false), 814.0);
+        assert_eq!(viewer_content_height(20.0, true), 100.0);
+        assert_eq!(viewer_content_height(120.0, false), 100.0);
     }
 
     #[test]
