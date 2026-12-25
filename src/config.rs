@@ -57,6 +57,19 @@ pub struct Config {
     pub file_mask_left: String,
     #[serde(default)]
     pub file_mask_right: String,
+    /// Per-pane migration history (`H`) and Alt+Left/Alt+Right stacks.
+    #[serde(default)]
+    pub history_left: Vec<String>,
+    #[serde(default)]
+    pub history_right: Vec<String>,
+    #[serde(default)]
+    pub back_left: Vec<String>,
+    #[serde(default)]
+    pub back_right: Vec<String>,
+    #[serde(default)]
+    pub forward_left: Vec<String>,
+    #[serde(default)]
+    pub forward_right: Vec<String>,
     /// Paths are stored as lossy strings; they are validated on startup.
     pub left_path: Option<String>,
     pub right_path: Option<String>,
@@ -78,6 +91,12 @@ impl Default for Config {
             sort_right: SortSpec::new(SortKey::Name, false),
             file_mask_left: String::new(),
             file_mask_right: String::new(),
+            history_left: Vec::new(),
+            history_right: Vec::new(),
+            back_left: Vec::new(),
+            back_right: Vec::new(),
+            forward_left: Vec::new(),
+            forward_right: Vec::new(),
             left_path: None,
             right_path: None,
             jump_dirs: default_jump_dirs(),

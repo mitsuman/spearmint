@@ -35,6 +35,7 @@ const DATE_W: f32 = 122.0;
 const SIZE_W: f32 = 78.0;
 const BINARY_LOAD_CHUNK: usize = 512 * 1024;
 const VIEWER_BINARY_LINE_H: f32 = 19.0;
+const PLAYBACK_BAR_H: f32 = 26.0;
 
 // ---------------------------------------------------------------------------
 // Small state types
@@ -507,6 +508,7 @@ struct AudioPlayback {
     id: u64,
     name: String,
     player: String,
+    started: Instant,
     cancel: Arc<AtomicBool>,
     handle: thread::JoinHandle<()>,
 }
@@ -1314,6 +1316,18 @@ impl SpearmintApp {
         let right_mask = file_mask_from_input(&app.config.file_mask_right).unwrap_or_default();
         app.left.mask = left_mask;
         app.right.mask = right_mask;
+        let left_history = history_from_config(&app.config.history_left);
+        let right_history = history_from_config(&app.config.history_right);
+        let left_back = paths_from_config(&app.config.back_left);
+        let right_back = paths_from_config(&app.config.back_right);
+        let left_forward = paths_from_config(&app.config.forward_left);
+        let right_forward = paths_from_config(&app.config.forward_right);
+        app.left.history = left_history;
+        app.right.history = right_history;
+        app.left.back_stack = left_back;
+        app.right.back_stack = right_back;
+        app.left.forward_stack = left_forward;
+        app.right.forward_stack = right_forward;
         app.request_listing(Side::Left, left_path, LoadPurpose::Initial);
         app.request_listing(Side::Right, right_path, LoadPurpose::Initial);
         if plugin_errors > 0 {
@@ -1841,15 +1855,37 @@ impl SpearmintApp {
             .unwrap_or_else(|| self.right.path.clone())
             .to_string_lossy()
             .into_owned();
+        let history_left = paths_to_config(&self.left.history);
+        let history_right = paths_to_config(&self.right.history);
+        let back_left = paths_to_config(&self.left.back_stack);
+        let back_right = paths_to_config(&self.right.back_stack);
+        let forward_left = paths_to_config(&self.left.forward_stack);
+        let forward_right = paths_to_config(&self.right.forward_stack);
         let mut changed = false;
-        if self.config.left_path.as_deref() != Some(left.as_str()) {
-            self.config.left_path = Some(left);
-            changed = true;
-        }
-        if self.config.right_path.as_deref() != Some(right.as_str()) {
-            self.config.right_path = Some(right);
-            changed = true;
-        }
+        let set_path = |slot: &mut Option<String>, value: String| {
+            if slot.as_deref() != Some(value.as_str()) {
+                *slot = Some(value);
+                true
+            } else {
+                false
+            }
+        };
+        changed |= set_path(&mut self.config.left_path, left);
+        changed |= set_path(&mut self.config.right_path, right);
+        let set_paths = |slot: &mut Vec<String>, value: Vec<String>| {
+            if slot != &value {
+                *slot = value;
+                true
+            } else {
+                false
+            }
+        };
+        changed |= set_paths(&mut self.config.history_left, history_left);
+        changed |= set_paths(&mut self.config.history_right, history_right);
+        changed |= set_paths(&mut self.config.back_left, back_left);
+        changed |= set_paths(&mut self.config.back_right, back_right);
+        changed |= set_paths(&mut self.config.forward_left, forward_left);
+        changed |= set_paths(&mut self.config.forward_right, forward_right);
         self.config.show_hidden = self.show_hidden;
         self.config.scanlines = self.scanlines;
         self.config.theme = self.theme;
@@ -1868,6 +1904,12 @@ impl SpearmintApp {
         self.config.sort_right = self.right.sort;
         self.config.file_mask_left = self.left.mask.raw.clone();
         self.config.file_mask_right = self.right.mask.raw.clone();
+        self.config.history_left = paths_to_config(&self.left.history);
+        self.config.history_right = paths_to_config(&self.right.history);
+        self.config.back_left = paths_to_config(&self.left.back_stack);
+        self.config.back_right = paths_to_config(&self.right.back_stack);
+        self.config.forward_left = paths_to_config(&self.left.forward_stack);
+        self.config.forward_right = paths_to_config(&self.right.forward_stack);
         let _ = config::save_config(&self.config);
     }
 
@@ -2331,6 +2373,7 @@ impl SpearmintApp {
                     id,
                     name: name.clone(),
                     player: player.clone(),
+                    started: Instant::now(),
                     cancel,
                     handle,
                 });
@@ -3197,6 +3240,38 @@ fn initial_path(saved: Option<&str>, home: &Path) -> PathBuf {
     home.to_path_buf()
 }
 
+fn paths_to_config(paths: &[PathBuf]) -> Vec<String> {
+    paths
+        .iter()
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect()
+}
+
+fn paths_from_config(values: &[String]) -> Vec<PathBuf> {
+    values
+        .iter()
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .collect()
+}
+
+fn history_from_config(values: &[String]) -> Vec<PathBuf> {
+    let mut history: Vec<PathBuf> = Vec::new();
+    for value in values {
+        if value.is_empty() {
+            continue;
+        }
+        let path = PathBuf::from(value);
+        if !history.contains(&path) {
+            history.push(path);
+        }
+        if history.len() >= 60 {
+            break;
+        }
+    }
+    history
+}
+
 fn nearest_existing_dir(start: &Path) -> Option<PathBuf> {
     let mut current = Some(start.to_path_buf());
     while let Some(candidate) = current {
@@ -3770,8 +3845,11 @@ impl eframe::App for SpearmintApp {
                     }
                 }
                 ctx.request_repaint();
-            } else if self.audio_playback.is_some() {
-                self.stop_audio_playback();
+            } else {
+                if self.audio_playback.is_some() {
+                    self.stop_audio_playback();
+                }
+                self.save_settings();
             }
         }
 
@@ -3836,6 +3914,28 @@ impl eframe::App for SpearmintApp {
             )
             .show(ui, |ui| self.draw_fnbar(ui, &p))
             .inner;
+
+        if self.audio_playback.is_some() {
+            egui::Panel::bottom("spearmint-playback")
+                .exact_size(PLAYBACK_BAR_H)
+                .show_separator_line(false)
+                .frame(
+                    Frame::new()
+                        .fill(p.panel_header)
+                        .inner_margin(Margin {
+                            left: 14,
+                            right: 14,
+                            top: 4,
+                            bottom: 4,
+                        })
+                        .stroke(Stroke::new(1.0, p.line_dim)),
+                )
+                .show(ui, |ui| {
+                    if let Some(playback) = self.audio_playback.as_ref() {
+                        draw_playback_bar(ui, &p, playback);
+                    }
+                });
+        }
 
         let pane_actions = egui::CentralPanel::default()
             .frame(Frame::new().fill(p.bg).inner_margin(Margin {
@@ -5160,6 +5260,64 @@ impl SpearmintApp {
 
 fn low_dpi_text(ui: &Ui) -> bool {
     ui.ctx().pixels_per_point() < 1.5
+}
+
+fn format_playback_elapsed(duration: Duration) -> String {
+    let seconds = duration.as_secs();
+    if seconds >= 3600 {
+        format!(
+            "{}:{:02}:{:02}",
+            seconds / 3600,
+            (seconds % 3600) / 60,
+            seconds % 60
+        )
+    } else {
+        format!("{:02}:{:02}", seconds / 60, seconds % 60)
+    }
+}
+
+fn draw_playback_bar(ui: &mut Ui, p: &Palette, playback: &AudioPlayback) {
+    let width = ui.available_width();
+    let height = ui.available_height().max(16.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let painter = ui.painter().with_clip_rect(rect);
+    let prefix = "♪ 再生中";
+    let prefix_font = body_font(11.5);
+    let title_font = body_font(12.0);
+    let suffix_font = body_font(11.0);
+    let elapsed = format_playback_elapsed(playback.started.elapsed());
+    let suffix = format!("{elapsed} ・ {} ・ 停止: Shift+P", playback.player);
+    let prefix_w = text_width(ui, prefix, &prefix_font);
+    let suffix_w = text_width(ui, &suffix, &suffix_font);
+    let title_max = (rect.width() - prefix_w - suffix_w - 28.0).max(0.0);
+    let title = if title_max > 0.0 {
+        elide_middle(ui, &playback.name, &title_font, title_max).0
+    } else {
+        String::new()
+    };
+    painter.text(
+        Pos2::new(rect.left(), rect.center().y),
+        Align2::LEFT_CENTER,
+        prefix,
+        prefix_font,
+        p.accent,
+    );
+    if !title.is_empty() {
+        painter.text(
+            Pos2::new(rect.left() + prefix_w + 12.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            title,
+            title_font,
+            p.text,
+        );
+    }
+    painter.text(
+        Pos2::new(rect.right(), rect.center().y),
+        Align2::RIGHT_CENTER,
+        suffix,
+        suffix_font,
+        p.text_muted,
+    );
 }
 
 fn draw_pane(
@@ -6865,6 +7023,10 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 11] = [
         "プラグイン / オーディオ",
         &[
             ("Shift+P", "プラグイン一覧（R: 再読み込み ・ S: 再生停止）"),
+            (
+                "再生バー",
+                "再生中はペイン下に 1 行（タイトル・経過時間・プレーヤー）",
+            ),
             (
                 "Enter / V",
                 "拡張子に対応するプラグインを起動（実ファイルのみ）",
@@ -9581,6 +9743,36 @@ mod tests {
         assert!(glob_match_ci("2026*", "2026-12-25.md"));
         assert!(!glob_match_ci("*.png", "image.jpg"));
         assert!(glob_match_ci("a*b*c", "aXXbYYc"));
+    }
+
+    #[test]
+    fn persisted_history_is_deduplicated_and_capped() {
+        let values = vec![
+            "/a".to_owned(),
+            String::new(),
+            "/b".to_owned(),
+            "/a".to_owned(),
+        ];
+        assert_eq!(
+            history_from_config(&values),
+            vec![PathBuf::from("/a"), PathBuf::from("/b")]
+        );
+        let many: Vec<String> = (0..70).map(|index| format!("/dir{index}")).collect();
+        assert_eq!(history_from_config(&many).len(), 60);
+        assert_eq!(
+            paths_from_config(&["/x".to_owned(), String::new(), "/y".to_owned()]),
+            vec![PathBuf::from("/x"), PathBuf::from("/y")]
+        );
+    }
+
+    #[test]
+    fn playback_elapsed_is_formatted() {
+        assert_eq!(format_playback_elapsed(Duration::from_secs(0)), "00:00");
+        assert_eq!(format_playback_elapsed(Duration::from_secs(65)), "01:05");
+        assert_eq!(
+            format_playback_elapsed(Duration::from_secs(3661)),
+            "1:01:01"
+        );
     }
 
     #[test]
