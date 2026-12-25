@@ -16,8 +16,8 @@ use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use crate::archive;
 use crate::config::{self, Config, JumpEntry, ThemeName};
 use crate::fs::{
-    self, build_rows, BinaryPreview, DiskInfo, Entry, EntryKind, JumpResult, Listing, Preview,
-    SortKey, SortSpec, TextPreview, TransferOp, TransferOutcome, TransferProgress,
+    self, build_rows, BinaryPreview, DiskInfo, EditorPreset, Entry, EntryKind, JumpResult, Listing,
+    Preview, SortKey, SortSpec, TextPreview, TransferOp, TransferOutcome, TransferProgress,
 };
 use crate::sprites;
 use crate::theme::{self, body_font, display_bold_font, display_font, mono_font, Palette};
@@ -520,6 +520,9 @@ enum ModalAction {
     SetTheme(ThemeName),
     ToggleHidden,
     ToggleScanlines,
+    ApplyExternalEditorPath,
+    UseBuiltinEditor,
+    UseExternalEditorPreset(EditorPreset),
     GotoLocation(PathBuf, Side),
     ToggleFavorite,
     ApplySort { side: Side, sort: SortSpec },
@@ -976,6 +979,8 @@ pub struct SpearmintApp {
     pending_focus: Option<(Side, PathBuf)>,
     type_buffer: String,
     type_buffer_at: Option<Instant>,
+    settings_editor_input: String,
+    settings_editor_error: Option<String>,
     context_menu: Option<ContextMenuState>,
     pane_rects: [Rect; 2],
     #[cfg(target_os = "macos")]
@@ -1028,6 +1033,8 @@ impl SpearmintApp {
             pending_focus: None,
             type_buffer: String::new(),
             type_buffer_at: None,
+            settings_editor_input: String::new(),
+            settings_editor_error: None,
             context_menu: None,
             pane_rects: [
                 Rect::from_min_size(Pos2::ZERO, Vec2::new(500.0, 500.0)),
@@ -1414,6 +1421,47 @@ impl SpearmintApp {
         self.save_settings();
     }
 
+    fn commit_external_editor(&mut self, raw: &str) -> Result<(), String> {
+        let normalized = fs::resolve_editor_setting(raw)?;
+        let mut next = self.config.clone();
+        next.external_editor = normalized.clone();
+        config::save_config(&next)?;
+        self.config = next;
+        self.settings_editor_input = normalized;
+        self.settings_editor_error = None;
+        Ok(())
+    }
+
+    fn apply_external_editor_path(&mut self) {
+        let value = self.settings_editor_input.clone();
+        if let Err(err) = self.commit_external_editor(&value) {
+            self.settings_editor_error = Some(err);
+        }
+    }
+
+    fn use_builtin_editor(&mut self) {
+        if let Err(err) = self.commit_external_editor("") {
+            self.settings_editor_error = Some(err);
+        }
+    }
+
+    fn use_external_editor_preset(&mut self, preset: EditorPreset) {
+        let Some(path) = fs::find_editor_preset(preset) else {
+            let name = match preset {
+                EditorPreset::VsCode => "VS Code",
+                EditorPreset::Zed => "Zed",
+            };
+            self.settings_editor_error = Some(format!(
+                "{name} が見つかりません。下の欄にフルパスを入力して「適用」してください。"
+            ));
+            return;
+        };
+        let value = path.to_string_lossy().into_owned();
+        if let Err(err) = self.commit_external_editor(&value) {
+            self.settings_editor_error = Some(err);
+        }
+    }
+
     fn swap_panes(&mut self) {
         let left = self.left.path.clone();
         let right = self.right.path.clone();
@@ -1533,6 +1581,8 @@ impl SpearmintApp {
     }
 
     fn open_settings(&mut self) {
+        self.settings_editor_input = self.config.external_editor.clone();
+        self.settings_editor_error = None;
         self.open_modal(Modal::Settings);
     }
 
@@ -1846,6 +1896,12 @@ impl SpearmintApp {
         };
         if !matches!(entry.kind, EntryKind::File | EntryKind::Symlink) {
             self.show_toast("通常のファイルだけ編集できます", false);
+            return;
+        }
+        if !self.config.external_editor.trim().is_empty() {
+            if let Err(err) = fs::open_external_editor(&self.config.external_editor, &entry.path) {
+                self.show_alert("外部エディタを起動できません", err);
+            }
             return;
         }
         match fs::read_text_for_edit(&entry.path) {
@@ -3052,7 +3108,11 @@ impl SpearmintApp {
                     }
                 }
                 Modal::Settings => {
-                    if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Num1)) {
+                    if ctx.egui_wants_keyboard_input() {
+                        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+                            action = Some(ModalAction::ApplyExternalEditorPath);
+                        }
+                    } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Num1)) {
                         action = Some(ModalAction::SetTheme(ThemeName::Mint));
                     } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Num2)) {
                         action = Some(ModalAction::SetTheme(ThemeName::Amber));
@@ -4515,6 +4575,9 @@ impl SpearmintApp {
             ModalAction::SetTheme(theme) => self.set_theme(theme),
             ModalAction::ToggleHidden => self.toggle_hidden(),
             ModalAction::ToggleScanlines => self.toggle_scanlines(),
+            ModalAction::ApplyExternalEditorPath => self.apply_external_editor_path(),
+            ModalAction::UseBuiltinEditor => self.use_builtin_editor(),
+            ModalAction::UseExternalEditorPreset(preset) => self.use_external_editor_preset(preset),
             ModalAction::GotoLocation(path, side) => {
                 self.modal = None;
                 self.active = side;
@@ -5121,6 +5184,9 @@ impl SpearmintApp {
                             show_hidden,
                             scanlines,
                             current_theme,
+                            &self.config.external_editor,
+                            &mut self.settings_editor_input,
+                            self.settings_editor_error.as_deref(),
                             &mut action,
                         ),
                         Modal::Menu(menu) => draw_menu(ui, &p, menu, max_content_h, &mut action),
@@ -5264,7 +5330,7 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 10] = [
             ("S", "ソートメニュー"),
             ("D", "ゴミ箱へ移動"),
             ("K", "新しいフォルダ"),
-            ("E", "編集（UTF-8）"),
+            ("E", "編集（外部エディタ設定時は外部、未設定なら内蔵）"),
             ("V", "内蔵ビューアで開く"),
             ("Q", "終了"),
             (";", "現在のフォルダを登録先に追加・解除"),
@@ -5582,12 +5648,26 @@ fn toggle_row(ui: &mut Ui, label: &str, on: bool, p: &Palette) -> bool {
     response.clicked()
 }
 
+fn editor_path_example() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "例: /Applications/Visual Studio Code.app ・ /usr/local/bin/code"
+    } else if cfg!(windows) {
+        r"例: C:\Program Files\Microsoft VS Code\Code.exe"
+    } else {
+        "例: /usr/bin/code ・ /usr/bin/zed"
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_settings(
     ui: &mut Ui,
     p: &Palette,
     show_hidden: bool,
     scanlines: bool,
     current_theme: ThemeName,
+    external_editor: &str,
+    editor_input: &mut String,
+    editor_error: Option<&str>,
     action: &mut Option<ModalAction>,
 ) {
     ui.label(RichText::new("テーマ").font(body_font(12.0)).color(p.mark));
@@ -5614,7 +5694,141 @@ fn draw_settings(
     if toggle_row(ui, "CRT スキャンライン", scanlines, p) {
         *action = Some(ModalAction::ToggleScanlines);
     }
-    ui.add_space(10.0);
+    ui.add_space(14.0);
+    ui.label(
+        RichText::new("外部エディタ")
+            .font(body_font(12.0))
+            .color(p.mark),
+    );
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new("E / F4 の編集で使用。空欄なら内蔵エディタ。")
+            .font(body_font(11.0))
+            .color(p.text_muted),
+    );
+    ui.add_space(4.0);
+    let vscode_path = fs::find_editor_preset(EditorPreset::VsCode)
+        .map(|path| path.to_string_lossy().into_owned());
+    let zed_path =
+        fs::find_editor_preset(EditorPreset::Zed).map(|path| path.to_string_lossy().into_owned());
+    let builtin_active = external_editor.trim().is_empty();
+    let vscode_active = vscode_path.as_deref() == Some(external_editor);
+    let zed_active = zed_path.as_deref() == Some(external_editor);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        if button(
+            ui,
+            "内蔵",
+            &body_font(12.0),
+            BtnKind::Normal,
+            builtin_active,
+            true,
+            28.0,
+            12.0,
+            64.0,
+            p,
+        )
+        .on_hover_text("内蔵エディタを使う")
+        .clicked()
+        {
+            *action = Some(ModalAction::UseBuiltinEditor);
+        }
+        let vscode = button(
+            ui,
+            "VS Code",
+            &body_font(12.0),
+            BtnKind::Normal,
+            vscode_active,
+            true,
+            28.0,
+            12.0,
+            82.0,
+            p,
+        )
+        .on_hover_text(match &vscode_path {
+            Some(path) => format!("検出: {path}"),
+            None => "VS Code が見つかりません。フルパスを入力してください".to_owned(),
+        });
+        if vscode.clicked() {
+            *action = Some(ModalAction::UseExternalEditorPreset(EditorPreset::VsCode));
+        }
+        let zed = button(
+            ui,
+            "Zed",
+            &body_font(12.0),
+            BtnKind::Normal,
+            zed_active,
+            true,
+            28.0,
+            12.0,
+            64.0,
+            p,
+        )
+        .on_hover_text(match &zed_path {
+            Some(path) => format!("検出: {path}"),
+            None => "Zed が見つかりません。フルパスを入力してください".to_owned(),
+        });
+        if zed.clicked() {
+            *action = Some(ModalAction::UseExternalEditorPreset(EditorPreset::Zed));
+        }
+    });
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        let apply_w = 66.0;
+        let field_w = (ui.available_width() - apply_w - 8.0).max(80.0);
+        ui.add_sized(
+            [field_w, 32.0],
+            TextEdit::singleline(editor_input)
+                .id(Id::unique("settings-editor-path"))
+                .font(body_font(12.0))
+                .margin(Margin::symmetric(8, 6))
+                .hint_text(editor_path_example()),
+        );
+        if button(
+            ui,
+            "適用",
+            &body_font(12.0),
+            BtnKind::Primary,
+            false,
+            true,
+            28.0,
+            12.0,
+            apply_w,
+            p,
+        )
+        .clicked()
+        {
+            *action = Some(ModalAction::ApplyExternalEditorPath);
+        }
+    });
+    ui.add_space(4.0);
+    if let Some(err) = editor_error {
+        ui.add(egui::Label::new(RichText::new(err).font(body_font(11.0)).color(p.danger)).wrap());
+    } else if editor_input.trim() != external_editor.trim() {
+        ui.label(
+            RichText::new("未適用の変更があります（Enter / 適用）")
+                .font(body_font(11.0))
+                .color(p.mark),
+        );
+    } else if builtin_active {
+        ui.label(
+            RichText::new("現在: 内蔵エディタ")
+                .font(body_font(11.0))
+                .color(p.text_muted),
+        );
+    } else {
+        let text = format!("現在: {external_editor}");
+        ui.add(
+            egui::Label::new(
+                RichText::new(&text)
+                    .font(body_font(11.0))
+                    .color(p.text_muted),
+            )
+            .truncate(),
+        )
+        .on_hover_text(external_editor);
+    }
+    ui.add_space(12.0);
     ui.label(
         RichText::new("1 / 2 / 3: テーマ ・ H: 隠し ・ C: スキャンライン ・ Esc: 閉じる")
             .font(body_font(11.0))
@@ -5622,7 +5836,7 @@ fn draw_settings(
     );
     ui.add_space(2.0);
     ui.label(
-        RichText::new("設定は変更と同時に保存されます。")
+        RichText::new("変更は保存されます。パスは Enter または「適用」で保存。")
             .font(body_font(10.5))
             .color(p.text_dim),
     );

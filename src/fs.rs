@@ -1234,6 +1234,290 @@ pub fn open_path(path: &Path) -> Result<(), String> {
     open::that(path).map_err(|e| format!("既定のアプリで開けません: {} ({e})", path.display()))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditorPreset {
+    VsCode,
+    Zed,
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        path.is_file()
+            && path
+                .metadata()
+                .map(|meta| meta.permissions().mode() & 0o111 != 0)
+                .unwrap_or(false)
+    }
+    #[cfg(windows)]
+    {
+        path.is_file()
+            && path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "exe" | "com"))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        path.is_file()
+    }
+}
+
+fn find_command_in_path(name: &str) -> Option<PathBuf> {
+    if name.is_empty() || name.contains('/') || name.contains('\\') {
+        return None;
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        #[cfg(windows)]
+        {
+            if Path::new(name).extension().is_some() {
+                let candidate = dir.join(name);
+                if is_executable_file(&candidate) {
+                    return Some(candidate);
+                }
+            } else {
+                for ext in ["exe", "com"] {
+                    let candidate = dir.join(format!("{name}.{ext}"));
+                    if is_executable_file(&candidate) {
+                        return Some(candidate);
+                    }
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let candidate = dir.join(name);
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn first_executable(candidates: Vec<PathBuf>) -> Option<PathBuf> {
+    candidates.into_iter().find(|path| is_executable_file(path))
+}
+
+fn find_vscode_editor() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        for base in [
+            PathBuf::from("/Applications"),
+            home_dir().join("Applications"),
+        ] {
+            candidates.push(
+                base.join("Visual Studio Code.app")
+                    .join("Contents/Resources/app/bin/code"),
+            );
+        }
+        candidates.push(PathBuf::from("/usr/local/bin/code"));
+        candidates.push(PathBuf::from("/opt/homebrew/bin/code"));
+    }
+    #[cfg(windows)]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            candidates.push(
+                PathBuf::from(local)
+                    .join("Programs")
+                    .join("Microsoft VS Code")
+                    .join("Code.exe"),
+            );
+        }
+        for variable in ["PROGRAMFILES", "PROGRAMFILES(X86)"] {
+            if let Some(base) = std::env::var_os(variable) {
+                candidates.push(
+                    PathBuf::from(base)
+                        .join("Microsoft VS Code")
+                        .join("Code.exe"),
+                );
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let home = home_dir();
+        candidates.extend([
+            PathBuf::from("/usr/bin/code"),
+            PathBuf::from("/usr/share/code/bin/code"),
+            PathBuf::from("/snap/bin/code"),
+            PathBuf::from("/var/lib/flatpak/exports/bin/com.visualstudio.code"),
+            home.join(".local/share/flatpak/exports/bin/com.visualstudio.code"),
+        ]);
+    }
+    first_executable(candidates).or_else(|| find_command_in_path("code"))
+}
+
+fn find_zed_editor() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        for base in [
+            PathBuf::from("/Applications"),
+            home_dir().join("Applications"),
+        ] {
+            for app in ["Zed.app", "Zed Preview.app", "Zed Nightly.app"] {
+                candidates.push(base.join(app).join("Contents/MacOS/cli"));
+            }
+        }
+        candidates.push(PathBuf::from("/usr/local/bin/zed"));
+        candidates.push(PathBuf::from("/opt/homebrew/bin/zed"));
+    }
+    #[cfg(windows)]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let root = PathBuf::from(local);
+            candidates.push(root.join("Programs").join("Zed").join("Zed.exe"));
+            candidates.push(root.join("Programs").join("Zed").join("zed.exe"));
+            candidates.push(root.join("Zed").join("Zed.exe"));
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let home = home_dir();
+        candidates.extend([
+            PathBuf::from("/usr/bin/zed"),
+            PathBuf::from("/usr/local/bin/zed"),
+            PathBuf::from("/opt/zed/zed"),
+            PathBuf::from("/var/lib/flatpak/exports/bin/dev.zed.Zed"),
+            home.join(".local/bin/zed"),
+            home.join(".local/share/flatpak/exports/bin/dev.zed.Zed"),
+        ]);
+    }
+    first_executable(candidates).or_else(|| find_command_in_path("zed"))
+}
+
+pub fn find_editor_preset(preset: EditorPreset) -> Option<PathBuf> {
+    match preset {
+        EditorPreset::VsCode => find_vscode_editor(),
+        EditorPreset::Zed => find_zed_editor(),
+    }
+}
+
+fn expand_editor_input(input: &str) -> String {
+    let mut text = input.trim();
+    if text.len() >= 2 {
+        let bytes = text.as_bytes();
+        let quoted = (bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"')
+            || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\'');
+        if quoted {
+            text = text[1..text.len() - 1].trim();
+        }
+    }
+    if text == "~" {
+        return home_dir().to_string_lossy().into_owned();
+    }
+    if let Some(rest) = text.strip_prefix("~/").or_else(|| text.strip_prefix("~\\")) {
+        return home_dir().join(rest).to_string_lossy().into_owned();
+    }
+    text.to_owned()
+}
+
+fn looks_like_path(text: &str) -> bool {
+    #[cfg(windows)]
+    let mut path_like = text.contains('/') || text.contains('\\') || text.starts_with('.');
+    #[cfg(not(windows))]
+    let path_like = text.contains('/') || text.contains('\\') || text.starts_with('.');
+    #[cfg(windows)]
+    {
+        path_like |= text.contains(':');
+    }
+    path_like
+}
+
+fn is_macos_app_bundle(path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        path.is_dir()
+            && path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Normalize and validate an editor setting. An empty input selects the
+/// internal editor. A bare command name is resolved through `PATH`; a path
+/// must be an absolute executable or a macOS `.app` bundle.
+pub fn resolve_editor_setting(input: &str) -> Result<String, String> {
+    let expanded = expand_editor_input(input);
+    if expanded.is_empty() {
+        return Ok(String::new());
+    }
+    if is_macos_app_bundle(Path::new(&expanded)) {
+        return Ok(expanded);
+    }
+    if looks_like_path(&expanded) {
+        let path = Path::new(&expanded);
+        if !path.is_absolute() {
+            return Err(format!("フルパスで指定してください: {expanded}"));
+        }
+        if !path.exists() {
+            return Err(format!("外部エディタが見つかりません: {expanded}"));
+        }
+        if path.is_dir() {
+            return Err(format!(
+                "フォルダは指定できません（macOS では .app を指定できます）: {expanded}"
+            ));
+        }
+        if !is_executable_file(path) {
+            return Err(format!("実行できるファイルではありません: {expanded}"));
+        }
+        return Ok(expanded);
+    }
+    if let Some(found) = find_command_in_path(&expanded) {
+        return Ok(found.to_string_lossy().into_owned());
+    }
+    Err(format!("コマンドが見つかりません: {expanded}"))
+}
+
+/// Launch an external editor for `path` without blocking the UI. The child is
+/// waited on in a detached thread so long-running editors do not leave zombies.
+pub fn open_external_editor(editor: &str, path: &Path) -> Result<(), String> {
+    if archive::is_virtual(path) {
+        return Err("書庫内の項目は外部エディタで開けません".to_owned());
+    }
+    let editor = resolve_editor_setting(editor)?;
+    if editor.is_empty() {
+        return Err("外部エディタが設定されていません".to_owned());
+    }
+    if !path.exists() {
+        return Err(format!("ファイルが見つかりません: {}", path.display()));
+    }
+    #[cfg(target_os = "macos")]
+    if is_macos_app_bundle(Path::new(&editor)) {
+        let mut child = Command::new("/usr/bin/open")
+            .arg("-a")
+            .arg(&editor)
+            .arg(path)
+            .spawn()
+            .map_err(|err| format!("外部エディタを起動できません: {editor} ({err})"))?;
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        return Ok(());
+    }
+    let mut child = Command::new(&editor)
+        .arg(path)
+        .spawn()
+        .map_err(|err| format!("外部エディタを起動できません: {editor} ({err})"))?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
 pub fn reveal_path(path: &Path) -> Result<(), String> {
     if archive::is_virtual(path) {
         return Err("書庫内の項目はファイルマネージャーで表示できません".to_owned());
@@ -2746,6 +3030,49 @@ mod tests {
         assert_eq!(uri_scheme("smb://nas/Public"), Some("smb".to_owned()));
         assert_eq!(uri_scheme("/Volumes/Public"), None);
         assert_eq!(uri_scheme("bad scheme://x"), None);
+    }
+
+    #[test]
+    fn editor_setting_empty_and_invalid_paths_are_rejected() {
+        assert_eq!(resolve_editor_setting("").unwrap(), "");
+        assert_eq!(resolve_editor_setting("   ").unwrap(), "");
+        let root = tmpdir("editor-validate");
+        assert!(resolve_editor_setting(root.to_str().unwrap()).is_err());
+        assert!(resolve_editor_setting("definitely-no-such-editor-command-xyz").is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn external_editor_launches_with_the_file_argument() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tmpdir("editor-launch");
+        let target = root.join("note.txt");
+        write(&target, "hello");
+        let opened = root.join("opened.txt");
+        let script = root.join("fake-editor.sh");
+        write(
+            &script,
+            &format!("#!/bin/sh\nprintf '%s' \"$1\" > '{}'\n", opened.display()),
+        );
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let resolved = resolve_editor_setting(&format!("\"{}\"", script.display())).unwrap();
+        assert_eq!(PathBuf::from(&resolved), script);
+        open_external_editor(&resolved, &target).unwrap();
+        let mut launched = false;
+        for _ in 0..250 {
+            if opened.exists() {
+                launched = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(launched, "fake editor did not run");
+        assert_eq!(
+            fs::read_to_string(&opened).unwrap(),
+            target.to_string_lossy()
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -57,6 +57,10 @@ pub struct Config {
     pub right_path: Option<String>,
     #[serde(default = "default_jump_dirs")]
     pub jump_dirs: Vec<JumpEntry>,
+    /// Empty means the built-in editor. A non-empty value is a full path or
+    /// command resolved when the setting is saved.
+    #[serde(default)]
+    pub external_editor: String,
 }
 
 impl Default for Config {
@@ -70,6 +74,7 @@ impl Default for Config {
             left_path: None,
             right_path: None,
             jump_dirs: default_jump_dirs(),
+            external_editor: String::new(),
         }
     }
 }
