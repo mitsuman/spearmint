@@ -2828,6 +2828,10 @@ impl SpearmintApp {
             self.open_network();
             return;
         }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Z)) {
+            self.open_settings();
+            return;
+        }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::C)) {
             self.do_transfer(TransferOp::Copy);
             return;
@@ -3459,7 +3463,7 @@ impl SpearmintApp {
             if ui.available_width() > 600.0 {
                 ui.add_space(8.0);
                 ui.label(
-                    RichText::new("H 履歴  J 登録先  L 場所  N ネットワーク")
+                    RichText::new("H 履歴  J 登録先  L 場所  N ネットワーク  Z 設定")
                         .font(body_font(10.5))
                         .color(p.text_dim),
                 );
@@ -5335,7 +5339,7 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 10] = [
         &[
             ("Cmd/Ctrl+R", "再読み込み"),
             ("Cmd/Ctrl+Shift+H", "隠しファイルの表示切替"),
-            ("Cmd/Ctrl+,", "設定"),
+            ("Cmd/Ctrl+, / Z", "設定"),
             ("Cmd/Ctrl+S", "編集中のテキストを保存"),
             ("列見出し", "クリックで並べ替え"),
             (
