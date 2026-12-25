@@ -2703,6 +2703,7 @@ impl SpearmintApp {
                     let _ = tx.send(AppEvent::AudioDone { id, result });
                     ctx.request_repaint();
                 });
+                let wake_cancel = cancel.clone();
                 self.audio_playback = Some(AudioPlayback {
                     id,
                     title,
@@ -2715,6 +2716,15 @@ impl SpearmintApp {
                     started: Instant::now(),
                     cancel,
                     handle,
+                });
+                let wake_ctx = self.ctx.clone();
+                thread::spawn(move || {
+                    while !wake_cancel.load(Ordering::Relaxed) {
+                        if !wake_ctx.input(|input| input.viewport().focused.unwrap_or(false)) {
+                            wake_ctx.request_repaint();
+                        }
+                        thread::sleep(Duration::from_millis(150));
+                    }
                 });
                 if announce {
                     self.show_toast(
@@ -2754,6 +2764,7 @@ impl SpearmintApp {
             return;
         }
         let playback = self.audio_playback.take().expect("checked above");
+        playback.cancel.store(true, Ordering::Relaxed);
         match result {
             Ok(false) => {
                 if self.audio_loop_one {
