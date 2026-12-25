@@ -1,0 +1,89 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Test & build (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-24.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgl1-mesa-dev libx11-dev libxkbcommon-dev libwayland-dev \
+            libxcursor-dev libxrandr-dev libxi-dev libegl1-mesa-dev pkg-config
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Bundle macOS app and DMG
+        if: runner.os == 'macOS'
+        run: |
+          SKIP_BUILD=1 ./scripts/bundle-macos.sh
+          ditto -c -k --sequesterRsrc --keepParent dist/Spearmint.app dist/Spearmint-macOS.zip
+          ./scripts/make-dmg.sh || echo "warning: DMG creation failed; zip artifact is still available"
+
+      - name: Package Windows build
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item README.md, LICENSE, target/release/spearmint.exe dist
+          Compress-Archive -Path dist/spearmint.exe, dist/README.md, dist/LICENSE -DestinationPath dist/Spearmint-Windows.zip -Force
+
+      - name: Package Linux build
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p dist/stage
+          cp target/release/spearmint dist/stage/
+          cp packaging/spearmint.desktop dist/stage/
+          cp assets/icons/icon_128.png dist/stage/spearmint.png
+          cp README.md LICENSE dist/stage/
+          tar -czf dist/Spearmint-Linux-x86_64.tar.gz -C dist/stage .
+
+      - name: Upload macOS artifacts
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Spearmint-macOS
+          path: |
+            dist/Spearmint-macOS.zip
+            dist/Spearmint-*.dmg
+          if-no-files-found: error
+
+      - name: Upload Windows artifact
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Spearmint-Windows
+          path: dist/Spearmint-Windows.zip
+          if-no-files-found: error
+
+      - name: Upload Linux artifact
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Spearmint-Linux
+          path: dist/Spearmint-Linux-x86_64.tar.gz
+          if-no-files-found: error

@@ -1,0 +1,1971 @@
+//! Filesystem primitives for Spearmint.
+//!
+//! Everything here is UI-agnostic and runs on worker threads where it can block.
+//! Paths are kept absolute and lexical (symlinked directories are not resolved),
+//! which keeps the location shown in the panes predictable.
+
+use std::collections::HashSet;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
+use std::sync::Arc;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use encoding_rs::{EUC_JP, SHIFT_JIS};
+
+pub const TEXT_PREVIEW_LIMIT: usize = 512 * 1024;
+pub const BINARY_PREVIEW_LIMIT: usize = 512;
+pub const EDIT_LIMIT: u64 = 2 * 1024 * 1024;
+const COPY_BUFFER: usize = 1024 * 1024;
+const PROGRESS_INTERVAL_MS: u128 = 50;
+
+// ---------------------------------------------------------------------------
+// Entries and sorting
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntryKind {
+    Directory,
+    File,
+    Symlink,
+    Other,
+}
+
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub name: String,
+    /// Pre-computed sort key: lowercase, with digit runs zero-padded so that
+    /// "file2" sorts before "file10".
+    pub sort_key: String,
+    pub path: PathBuf,
+    pub kind: EntryKind,
+    /// For symlinks: does the target resolve to a directory?
+    pub link_is_dir: bool,
+    pub size: Option<u64>,
+    pub modified: Option<SystemTime>,
+    pub hidden: bool,
+    pub parent_link: bool,
+}
+
+impl Entry {
+    pub fn is_parent(&self) -> bool {
+        self.parent_link
+    }
+
+    pub fn is_dir_like(&self) -> bool {
+        self.kind == EntryKind::Directory || (self.kind == EntryKind::Symlink && self.link_is_dir)
+    }
+
+    pub fn parent_row(parent: &Path) -> Self {
+        Self {
+            name: "..".to_owned(),
+            sort_key: "..".to_owned(),
+            path: parent.to_path_buf(),
+            kind: EntryKind::Directory,
+            link_is_dir: false,
+            size: None,
+            modified: None,
+            hidden: false,
+            parent_link: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum SortKey {
+    Name,
+    Size,
+    Modified,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SortSpec {
+    pub key: SortKey,
+    pub descending: bool,
+}
+
+impl Default for SortSpec {
+    fn default() -> Self {
+        Self {
+            key: SortKey::Name,
+            descending: false,
+        }
+    }
+}
+
+impl SortSpec {
+    pub fn new(key: SortKey, descending: bool) -> Self {
+        Self { key, descending }
+    }
+
+    /// Click behaviour for a column header: same column toggles direction,
+    /// a different column starts ascending (or descending for Size/Modified,
+    /// which is what people usually want to see first).
+    pub fn click(self, key: SortKey) -> Self {
+        if self.key == key {
+            Self {
+                key,
+                descending: !self.descending,
+            }
+        } else {
+            Self {
+                key,
+                descending: matches!(key, SortKey::Size | SortKey::Modified),
+            }
+        }
+    }
+}
+
+/// Produce a collation key that is lowercase and sorts embedded numbers
+/// naturally. This is computed once per entry, never inside a comparator.
+pub fn natural_sort_key(name: &str) -> String {
+    let lower = name.to_lowercase();
+    let mut out = String::with_capacity(lower.len() + 8);
+    let mut chars = lower.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch.is_ascii_digit() {
+            let mut digits = String::new();
+            digits.push(ch);
+            while let Some(&next) = chars.peek() {
+                if next.is_ascii_digit() {
+                    digits.push(next);
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            let trimmed = digits.trim_start_matches('0');
+            let significant = if trimmed.is_empty() { "0" } else { trimmed };
+            if significant.len() <= 20 {
+                for _ in 0..(20 - significant.len()) {
+                    out.push('0');
+                }
+                out.push_str(significant);
+            } else {
+                out.push_str(&digits);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+pub fn sort_entries(entries: &mut [Entry], sort: SortSpec) {
+    entries.sort_by(|a, b| {
+        // Directories are always grouped before files.
+        let group = if a.is_dir_like() == b.is_dir_like() {
+            std::cmp::Ordering::Equal
+        } else if a.is_dir_like() {
+            std::cmp::Ordering::Less
+        } else {
+            std::cmp::Ordering::Greater
+        };
+        if group != std::cmp::Ordering::Equal {
+            return group;
+        }
+
+        let primary = match sort.key {
+            SortKey::Name => a
+                .sort_key
+                .cmp(&b.sort_key)
+                .then_with(|| a.name.cmp(&b.name)),
+            SortKey::Size => a
+                .size
+                .unwrap_or(0)
+                .cmp(&b.size.unwrap_or(0))
+                .then_with(|| a.sort_key.cmp(&b.sort_key)),
+            SortKey::Modified => a
+                .modified
+                .cmp(&b.modified)
+                .then_with(|| a.sort_key.cmp(&b.sort_key)),
+        };
+        if sort.descending {
+            primary.reverse()
+        } else {
+            primary
+        }
+    });
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct DiskInfo {
+    pub free: u64,
+    pub total: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct Listing {
+    pub path: PathBuf,
+    pub parent: Option<PathBuf>,
+    pub entries: Vec<Entry>,
+    pub disk: Option<DiskInfo>,
+}
+
+pub fn home_dir() -> PathBuf {
+    #[cfg(windows)]
+    let home = std::env::var_os("USERPROFILE").or_else(|| {
+        let drive = std::env::var_os("HOMEDRIVE")?;
+        let path = std::env::var_os("HOMEPATH")?;
+        let mut result = drive;
+        result.push(path);
+        Some(result)
+    });
+    #[cfg(not(windows))]
+    let home = std::env::var_os("HOME");
+    home.map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+pub fn canonical_or_self(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+#[cfg(unix)]
+pub fn same_filesystem(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (fs::metadata(a), fs::metadata(b)) {
+        (Ok(ma), Ok(mb)) => ma.dev() == mb.dev(),
+        _ => true,
+    }
+}
+
+/// Compare the volume mount points of two Windows paths. This uses the stable
+/// Win32 API directly because `MetadataExt::volume_serial_number` is still
+/// unstable in std.
+#[cfg(windows)]
+pub fn same_filesystem(a: &Path, b: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetVolumePathNameW;
+
+    fn volume_root(path: &Path) -> Option<Vec<u16>> {
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut buffer = vec![0u16; 1024];
+        // SAFETY: both pointers are valid for the duration of the call, and
+        // the buffer length is passed correctly.
+        let ok =
+            unsafe { GetVolumePathNameW(wide.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) };
+        if ok == 0 {
+            return None;
+        }
+        let len = buffer
+            .iter()
+            .position(|&ch| ch == 0)
+            .unwrap_or(buffer.len());
+        Some(buffer[..len].to_vec())
+    }
+
+    match (volume_root(a), volume_root(b)) {
+        (Some(left), Some(right)) => left
+            .iter()
+            .map(|&ch| {
+                if (b'A' as u16..=b'Z' as u16).contains(&ch) {
+                    ch + 32
+                } else {
+                    ch
+                }
+            })
+            .eq(right.iter().map(|&ch| {
+                if (b'A' as u16..=b'Z' as u16).contains(&ch) {
+                    ch + 32
+                } else {
+                    ch
+                }
+            })),
+        _ => true,
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn same_filesystem(_a: &Path, _b: &Path) -> bool {
+    true
+}
+
+/// Paths that must never be overwritten, renamed, moved away or trashed:
+/// the home directory, every ancestor of it, and the filesystem root.
+pub fn is_protected(path: &Path, home: &Path) -> bool {
+    let home_c = canonical_or_self(home);
+    let path_c = canonical_or_self(path);
+    if path_c == home_c {
+        return true;
+    }
+    let root = home_c
+        .ancestors()
+        .last()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("/"));
+    if path_c == root {
+        return true;
+    }
+    // /Users on macOS is an ancestor of /Users/name and must be protected too.
+    home_c.starts_with(&path_c)
+}
+
+pub fn absolute_path(path: &Path) -> Result<PathBuf, String> {
+    std::path::absolute(path).map_err(|e| format!("パスを解決できません: {} ({e})", path.display()))
+}
+
+pub fn parent_dir(path: &Path) -> Option<PathBuf> {
+    path.parent().map(Path::to_path_buf)
+}
+
+fn fs_error(path: &Path, err: &std::io::Error) -> String {
+    use std::io::ErrorKind;
+    match err.kind() {
+        ErrorKind::NotFound => format!("見つかりません: {}", path.display()),
+        ErrorKind::PermissionDenied => format!("アクセスが拒否されました: {}", path.display()),
+        ErrorKind::AlreadyExists => format!("同名の項目が既にあります: {}", path.display()),
+        _ => format!("{}: {err}", path.display()),
+    }
+}
+
+pub fn list_dir(dir: &Path) -> Result<Listing, String> {
+    let dir = absolute_path(dir)?;
+    let md = fs::metadata(&dir).map_err(|e| fs_error(&dir, &e))?;
+    if !md.is_dir() {
+        return Err(format!("フォルダではありません: {}", dir.display()));
+    }
+    let read = fs::read_dir(&dir).map_err(|e| fs_error(&dir, &e))?;
+    let mut entries = Vec::new();
+    for dent in read.flatten() {
+        let name = dent.file_name().to_string_lossy().into_owned();
+        let path = dir.join(&name);
+        let Ok(smd) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let ft = smd.file_type();
+        let (kind, link_is_dir, size, modified) = if ft.is_symlink() {
+            let target_md = fs::metadata(&path).ok();
+            let link_is_dir = target_md.as_ref().is_some_and(|m| m.is_dir());
+            let size = target_md.as_ref().filter(|m| m.is_file()).map(|m| m.len());
+            let modified = target_md
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .or_else(|| smd.modified().ok());
+            (EntryKind::Symlink, link_is_dir, size, modified)
+        } else if ft.is_dir() {
+            (EntryKind::Directory, false, None, smd.modified().ok())
+        } else if ft.is_file() {
+            (EntryKind::File, false, Some(smd.len()), smd.modified().ok())
+        } else {
+            (
+                EntryKind::Other,
+                false,
+                Some(smd.len()),
+                smd.modified().ok(),
+            )
+        };
+        let hidden = is_hidden(&name, &smd);
+        entries.push(Entry {
+            sort_key: natural_sort_key(&name),
+            name,
+            path,
+            kind,
+            link_is_dir,
+            size,
+            modified,
+            hidden,
+            parent_link: false,
+        });
+    }
+
+    let disk = match (fs2::available_space(&dir), fs2::total_space(&dir)) {
+        (Ok(free), Ok(total)) => Some(DiskInfo { free, total }),
+        _ => None,
+    };
+
+    Ok(Listing {
+        parent: parent_dir(&dir),
+        path: dir,
+        entries,
+        disk,
+    })
+}
+
+#[cfg(windows)]
+fn is_hidden(name: &str, md: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    name.starts_with('.') || (md.file_attributes() & 0x2) != 0
+}
+
+#[cfg(not(windows))]
+fn is_hidden(name: &str, _md: &fs::Metadata) -> bool {
+    name.starts_with('.')
+}
+
+/// Filter hidden entries (when requested), sort, and put the synthetic parent
+/// row at the top. The caller owns selection/cursor restoration.
+pub fn build_rows(
+    entries: &[Entry],
+    parent: Option<&Path>,
+    sort: SortSpec,
+    show_hidden: bool,
+) -> Vec<Entry> {
+    let mut rows: Vec<Entry> = entries
+        .iter()
+        .filter(|e| show_hidden || !e.hidden)
+        .cloned()
+        .collect();
+    sort_entries(&mut rows, sort);
+    if let Some(parent) = parent {
+        rows.insert(0, Entry::parent_row(parent));
+    }
+    rows
+}
+
+// ---------------------------------------------------------------------------
+// Places
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Place {
+    pub label: String,
+    pub path: PathBuf,
+    pub kind: PlaceKind,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlaceKind {
+    Home,
+    Root,
+    Volume,
+    Drive,
+}
+
+fn push_place(
+    places: &mut Vec<Place>,
+    seen: &mut HashSet<PathBuf>,
+    label: String,
+    path: PathBuf,
+    kind: PlaceKind,
+) {
+    if path.is_dir() && seen.insert(path.clone()) {
+        places.push(Place { label, path, kind });
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn push_places_in(places: &mut Vec<Place>, seen: &mut HashSet<PathBuf>, dir: &Path) {
+    let Ok(read) = fs::read_dir(dir) else {
+        return;
+    };
+    for dent in read.flatten() {
+        let path = dent.path();
+        let name = dent.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') || !path.is_dir() {
+            continue;
+        }
+        push_place(places, seen, name, path, PlaceKind::Volume);
+    }
+}
+
+pub fn list_places() -> Vec<Place> {
+    let home = home_dir();
+    let mut places = Vec::new();
+    let mut seen = HashSet::new();
+    push_place(
+        &mut places,
+        &mut seen,
+        "ホーム".to_owned(),
+        home.clone(),
+        PlaceKind::Home,
+    );
+    let root = home
+        .ancestors()
+        .last()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("/"));
+    if cfg!(windows) {
+        for letter in b'A'..=b'Z' {
+            let drive = format!("{}:\\", letter as char);
+            let path = PathBuf::from(&drive);
+            if path.exists() {
+                push_place(
+                    &mut places,
+                    &mut seen,
+                    format!("ドライブ {}:", letter as char),
+                    path,
+                    PlaceKind::Drive,
+                );
+            }
+        }
+    } else {
+        push_place(
+            &mut places,
+            &mut seen,
+            "ルート".to_owned(),
+            root.clone(),
+            PlaceKind::Root,
+        );
+        #[cfg(target_os = "macos")]
+        push_places_in(&mut places, &mut seen, Path::new("/Volumes"));
+
+        #[cfg(target_os = "linux")]
+        {
+            for base in ["/media", "/run/media", "/mnt"] {
+                let base = Path::new(base);
+                if let Ok(read) = fs::read_dir(base) {
+                    for dent in read.flatten() {
+                        let path = dent.path();
+                        if !path.is_dir() {
+                            continue;
+                        }
+                        let name = dent.file_name().to_string_lossy().into_owned();
+                        if name.starts_with('.') {
+                            continue;
+                        }
+                        // /media and /run/media usually contain a per-user folder.
+                        let looks_like_user_mount = ["/media", "/run/media"]
+                            .iter()
+                            .any(|s| base == Path::new(s))
+                            && path
+                                .read_dir()
+                                .map(|mut d| d.next().is_some())
+                                .unwrap_or(false)
+                            && fs::read_dir(&path)
+                                .ok()
+                                .map(|rd| rd.flatten().all(|e| e.path().is_dir()))
+                                .unwrap_or(false);
+                        if looks_like_user_mount {
+                            push_places_in(&mut places, &mut seen, &path);
+                        } else {
+                            push_place(&mut places, &mut seen, name, path, PlaceKind::Volume);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    places
+}
+
+/// Resolve typed user input, including `~`, quoted paths, and paths relative
+/// to the active pane. If the target is a file, returns its parent and the
+/// file to select.
+#[derive(Clone, Debug)]
+pub struct JumpResult {
+    pub directory: PathBuf,
+    pub select: Option<PathBuf>,
+}
+
+pub fn expand_input(input: &str, base: &Path, home: &Path) -> Result<PathBuf, String> {
+    let mut text = input.trim();
+    if text.len() >= 2
+        && ((text.starts_with('"') && text.ends_with('"'))
+            || (text.starts_with('\'') && text.ends_with('\'')))
+    {
+        text = &text[1..text.len() - 1];
+    }
+    if text.is_empty() {
+        return Err("パスを入力してください".to_owned());
+    }
+    let joined = if text == "~" {
+        home.to_path_buf()
+    } else if let Some(rest) = text.strip_prefix("~/").or_else(|| text.strip_prefix("~\\")) {
+        home.join(rest)
+    } else {
+        let typed = PathBuf::from(text);
+        if typed.is_absolute() {
+            typed
+        } else {
+            base.join(typed)
+        }
+    };
+    absolute_path(&joined)
+}
+
+pub fn resolve_jump(input: &str, base: &Path, home: &Path) -> Result<JumpResult, String> {
+    let path = expand_input(input, base, home)?;
+    let md = fs::metadata(&path).map_err(|e| fs_error(&path, &e))?;
+    if md.is_dir() {
+        Ok(JumpResult {
+            directory: path,
+            select: None,
+        })
+    } else {
+        let parent = path
+            .parent()
+            .ok_or_else(|| format!("親フォルダを特定できません: {}", path.display()))?
+            .to_path_buf();
+        Ok(JumpResult {
+            directory: parent,
+            select: Some(path),
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Name validation and simple mutations
+// ---------------------------------------------------------------------------
+
+pub fn validate_name(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.trim().is_empty() {
+        return Err("名前を入力してください".to_owned());
+    }
+    if name == "." || name == ".." {
+        return Err("その名前は使用できません".to_owned());
+    }
+    if name.contains('/') || name.contains('\\') || name.contains('\0') {
+        return Err("名前に / や \\ は使用できません".to_owned());
+    }
+    Ok(())
+}
+
+pub fn create_folder(parent: &Path, name: &str) -> Result<PathBuf, String> {
+    validate_name(name)?;
+    let parent = absolute_path(parent)?;
+    let target = parent.join(name);
+    if fs::symlink_metadata(&target).is_ok() {
+        return Err(format!("同名の項目が既にあります: {name}"));
+    }
+    fs::create_dir(&target).map_err(|e| fs_error(&target, &e))?;
+    Ok(target)
+}
+
+pub fn rename_path(source: &Path, new_name: &str, home: &Path) -> Result<PathBuf, String> {
+    validate_name(new_name)?;
+    let source = absolute_path(source)?;
+    if is_protected(&source, home) {
+        return Err("ホームディレクトリやその上位フォルダの名前は変更できません".to_owned());
+    }
+    let parent = source
+        .parent()
+        .ok_or_else(|| "親フォルダを特定できません".to_owned())?;
+    let target = parent.join(new_name);
+    if target == source {
+        return Ok(target);
+    }
+    if fs::symlink_metadata(&target).is_ok() {
+        let case_only = source
+            .file_name()
+            .zip(target.file_name())
+            .map(|(a, b)| a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase())
+            .unwrap_or(false);
+        if !case_only {
+            return Err(format!("同名の項目が既にあります: {new_name}"));
+        }
+    }
+    fs::rename(&source, &target).map_err(|e| fs_error(&target, &e))?;
+    Ok(target)
+}
+
+/// Move paths to the OS trash. Returns one result per input path so that a
+/// partial failure can still be reported accurately.
+pub fn trash_paths(paths: &[PathBuf], home: &Path) -> Vec<(PathBuf, Result<(), String>)> {
+    paths
+        .iter()
+        .map(|path| {
+            if is_protected(path, home) {
+                return (
+                    path.clone(),
+                    Err("ホームディレクトリやその上位フォルダはゴミ箱へ移動できません".to_owned()),
+                );
+            }
+            match trash::delete(path) {
+                Ok(()) => (path.clone(), Ok(())),
+                Err(e) => (
+                    path.clone(),
+                    Err(format!("ゴミ箱へ移動できません: {} ({e})", path.display())),
+                ),
+            }
+        })
+        .collect()
+}
+
+pub fn open_path(path: &Path) -> Result<(), String> {
+    open::that(path).map_err(|e| format!("既定のアプリで開けません: {} ({e})", path.display()))
+}
+
+pub fn reveal_path(path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg("-R")
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Finder で表示できません: {e}"))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("explorer")
+            .arg("/select,")
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("エクスプローラーで表示できません: {e}"))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let parent = path.parent().unwrap_or(path);
+        Command::new("xdg-open")
+            .arg(parent)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("ファイルマネージャーで開けません: {e}"))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Transfer planning
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransferOp {
+    Copy,
+    Move,
+}
+
+impl TransferOp {
+    pub fn verb(self) -> &'static str {
+        match self {
+            TransferOp::Copy => "コピー",
+            TransferOp::Move => "移動",
+        }
+    }
+
+    pub fn gerund(self) -> &'static str {
+        match self {
+            TransferOp::Copy => "コピー中",
+            TransferOp::Move => "移動中",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TransferCheck {
+    pub conflicts: Vec<String>,
+    pub effective: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransferPhase {
+    Scanning,
+    Working,
+}
+
+#[derive(Clone, Debug)]
+pub struct TransferProgress {
+    pub phase: TransferPhase,
+    pub current: String,
+    pub items_done: usize,
+    pub items_total: usize,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TransferSummary {
+    pub completed: usize,
+    pub skipped: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub enum TransferOutcome {
+    Done(TransferSummary),
+    Cancelled(TransferSummary),
+}
+
+#[derive(Clone, Debug)]
+struct PlanItem {
+    source: PathBuf,
+    target: PathBuf,
+    target_exists: bool,
+    noop: bool,
+    skip: bool,
+}
+
+#[derive(Clone, Debug)]
+struct TransferPlan {
+    op: TransferOp,
+    dest_dir: PathBuf,
+    items: Vec<PlanItem>,
+    skipped: Vec<String>,
+}
+
+impl TransferPlan {
+    fn conflicts(&self) -> Vec<String> {
+        self.items
+            .iter()
+            .filter(|i| !i.noop && !i.skip && i.target_exists)
+            .map(|i| display_name(&i.target))
+            .collect()
+    }
+}
+
+fn display_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+fn path_exists(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok()
+}
+
+/// Choose a non-existing name like "report (コピー).txt" / "report (コピー 2).txt".
+fn unique_copy_target(source: &Path, dest_dir: &Path) -> PathBuf {
+    let name = display_name(source);
+    let path = Path::new(&name);
+    let is_dir = fs::symlink_metadata(source)
+        .map(|m| m.file_type().is_dir())
+        .unwrap_or(false);
+    let (stem, ext) = if is_dir {
+        (name.clone(), String::new())
+    } else {
+        (
+            path.file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| name.clone()),
+            path.extension()
+                .map(|s| format!(".{}", s.to_string_lossy()))
+                .unwrap_or_default(),
+        )
+    };
+    let mut candidate = dest_dir.join(format!("{stem} (コピー){ext}"));
+    let mut n = 2u32;
+    while path_exists(&candidate) {
+        candidate = dest_dir.join(format!("{stem} (コピー {n}){ext}"));
+        n += 1;
+    }
+    candidate
+}
+
+fn check_self_copy(source: &Path, dest_dir_canon: &Path) -> Result<(), String> {
+    let is_dir = fs::symlink_metadata(source)
+        .map(|m| m.file_type().is_dir())
+        .unwrap_or(false);
+    if !is_dir {
+        return Ok(());
+    }
+    let source_canon = canonical_or_self(source);
+    if dest_dir_canon == source_canon || dest_dir_canon.starts_with(&source_canon) {
+        return Err(format!(
+            "フォルダを自分自身の中へコピーまたは移動することはできません: {}",
+            source.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Build the target list without modifying anything. When `skip_conflicts` is
+/// true, existing targets are marked as skipped instead of overwritten.
+fn build_plan(
+    op: TransferOp,
+    sources: &[PathBuf],
+    dest_dir: &Path,
+    skip_conflicts: bool,
+) -> Result<TransferPlan, String> {
+    if sources.is_empty() {
+        return Err("対象の項目がありません".to_owned());
+    }
+    let dest_dir = absolute_path(dest_dir)?;
+    let dest_md = fs::metadata(&dest_dir).map_err(|e| fs_error(&dest_dir, &e))?;
+    if !dest_md.is_dir() {
+        return Err(format!(
+            "コピー先がフォルダではありません: {}",
+            dest_dir.display()
+        ));
+    }
+    let dest_canon = canonical_or_self(&dest_dir);
+
+    let mut seen_sources = HashSet::new();
+    let mut seen_targets = HashSet::new();
+    let mut items = Vec::new();
+    let mut skipped = Vec::new();
+
+    for raw_source in sources {
+        let source = absolute_path(raw_source)?;
+        if !seen_sources.insert(source.clone()) {
+            continue;
+        }
+        let smd = fs::symlink_metadata(&source).map_err(|e| fs_error(&source, &e))?;
+        let source_is_dir = smd.file_type().is_dir();
+        let file_name = source
+            .file_name()
+            .ok_or_else(|| format!("この項目は移動できません: {}", source.display()))?
+            .to_os_string();
+        check_self_copy(&source, &dest_canon)?;
+
+        let source_parent_canon =
+            canonical_or_self(source.parent().unwrap_or_else(|| Path::new("")));
+        let same_parent = source_parent_canon == dest_canon;
+        let same_name = same_parent && source.file_name() == Some(file_name.as_os_str());
+
+        let target = if op == TransferOp::Copy && same_name {
+            unique_copy_target(&source, &dest_dir)
+        } else {
+            dest_dir.join(&file_name)
+        };
+
+        if !seen_targets.insert(target.clone()) {
+            return Err(format!(
+                "同じ名前の項目が複数含まれています: {}",
+                display_name(&target)
+            ));
+        }
+
+        // Moving a directory into the directory that already contains it is a no-op.
+        let noop = op == TransferOp::Move && same_name;
+        let target_exists = !noop && path_exists(&target);
+        if op == TransferOp::Move && same_name && !source_is_dir {
+            // In case a file is referenced through a symlinked parent path.
+            let _ = source_is_dir;
+        }
+
+        let mut skip = false;
+        if target_exists && skip_conflicts {
+            skip = true;
+            skipped.push(display_name(&target));
+        }
+        items.push(PlanItem {
+            source,
+            target,
+            target_exists,
+            noop,
+            skip,
+        });
+    }
+
+    Ok(TransferPlan {
+        op,
+        dest_dir,
+        items,
+        skipped,
+    })
+}
+
+pub fn check_transfer(
+    op: TransferOp,
+    sources: &[PathBuf],
+    dest_dir: &Path,
+    home: &Path,
+) -> Result<TransferCheck, String> {
+    let _ = home; // reserved for future policy checks
+    let plan = build_plan(op, sources, dest_dir, false)?;
+    let effective = plan.items.iter().filter(|i| !i.noop).count();
+    Ok(TransferCheck {
+        conflicts: plan.conflicts(),
+        effective,
+    })
+}
+
+#[derive(Clone, Debug)]
+enum TaskKind {
+    Dir,
+    File { size: u64 },
+    Symlink { target: PathBuf, is_dir: bool },
+}
+
+#[derive(Clone, Debug)]
+struct Task {
+    source: PathBuf,
+    target: PathBuf,
+    kind: TaskKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkAction {
+    Rename,
+    Copy,
+    CopyThenDelete,
+}
+
+#[derive(Clone, Debug)]
+struct WorkItem {
+    source: PathBuf,
+    target: PathBuf,
+    action: WorkAction,
+    tasks: Vec<Task>,
+}
+
+#[derive(Debug)]
+enum Abort {
+    Cancelled,
+    Failed(String),
+}
+
+impl From<std::io::Error> for Abort {
+    fn from(value: std::io::Error) -> Self {
+        Abort::Failed(value.to_string())
+    }
+}
+
+fn io_ctx(path: &Path, err: std::io::Error) -> Abort {
+    Abort::Failed(fs_error(path, &err))
+}
+
+fn check_cancel(cancel: &AtomicBool) -> Result<(), Abort> {
+    if cancel.load(AtomicOrdering::Relaxed) {
+        Err(Abort::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+fn plan_tasks(
+    source: &Path,
+    target: &Path,
+    tasks: &mut Vec<Task>,
+    cancel: &AtomicBool,
+) -> Result<(), Abort> {
+    check_cancel(cancel)?;
+    let md = fs::symlink_metadata(source).map_err(|e| io_ctx(source, e))?;
+    let ft = md.file_type();
+    if ft.is_symlink() {
+        let link = fs::read_link(source).map_err(|e| io_ctx(source, e))?;
+        let is_dir = fs::metadata(source).map(|m| m.is_dir()).unwrap_or(false);
+        tasks.push(Task {
+            source: source.to_path_buf(),
+            target: target.to_path_buf(),
+            kind: TaskKind::Symlink {
+                target: link,
+                is_dir,
+            },
+        });
+    } else if ft.is_dir() {
+        tasks.push(Task {
+            source: source.to_path_buf(),
+            target: target.to_path_buf(),
+            kind: TaskKind::Dir,
+        });
+        let mut children = Vec::new();
+        for dent in fs::read_dir(source).map_err(|e| io_ctx(source, e))? {
+            let dent = dent.map_err(|e| io_ctx(source, e))?;
+            children.push((dent.file_name(), dent.path()));
+        }
+        children.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, path) in children {
+            plan_tasks(&path, &target.join(name), tasks, cancel)?;
+        }
+    } else if ft.is_file() {
+        tasks.push(Task {
+            source: source.to_path_buf(),
+            target: target.to_path_buf(),
+            kind: TaskKind::File { size: md.len() },
+        });
+    } else {
+        return Err(Abort::Failed(format!(
+            "特殊ファイルはコピーできません: {}",
+            source.display()
+        )));
+    }
+    Ok(())
+}
+
+fn remove_existing(path: &Path, home: &Path) -> Result<(), Abort> {
+    let Ok(md) = fs::symlink_metadata(path) else {
+        return Ok(());
+    };
+    if is_protected(path, home) {
+        return Err(Abort::Failed(format!(
+            "ホームディレクトリやその上位フォルダは上書きできません: {}",
+            path.display()
+        )));
+    }
+    let result = if md.file_type().is_dir() {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
+    };
+    result.map_err(|e| {
+        Abort::Failed(format!(
+            "既存の項目を置き換えられません: {} ({e})",
+            path.display()
+        ))
+    })
+}
+
+fn remove_source_tree(path: &Path) -> Result<(), Abort> {
+    let md = fs::symlink_metadata(path).map_err(|e| io_ctx(path, e))?;
+    let result = if md.file_type().is_dir() {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
+    };
+    result.map_err(|e| {
+        Abort::Failed(format!(
+            "コピーは完了しましたが、元の項目を削除できません: {} ({e})",
+            path.display()
+        ))
+    })
+}
+
+struct ProgressEmitter<'a> {
+    sink: &'a mut dyn FnMut(TransferProgress),
+    last: Instant,
+}
+
+impl<'a> ProgressEmitter<'a> {
+    fn new(sink: &'a mut dyn FnMut(TransferProgress), now: Instant) -> Self {
+        Self { sink, last: now }
+    }
+
+    fn emit(&mut self, progress: TransferProgress, force: bool) {
+        if force || self.last.elapsed().as_millis() >= PROGRESS_INTERVAL_MS {
+            (self.sink)(progress);
+            self.last = Instant::now();
+        }
+    }
+}
+
+static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+fn temp_path_for(target: &Path) -> PathBuf {
+    let seq = TEMP_SEQUENCE.fetch_add(1, AtomicOrdering::Relaxed);
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_owned());
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    target.with_file_name(format!(
+        ".{name}.spearmint-{}-{stamp}-{seq}.part",
+        std::process::id()
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn copy_file_with_progress(
+    task_source: &Path,
+    task_target: &Path,
+    cancel: &AtomicBool,
+    bytes_done: &mut u64,
+    items_done: &mut usize,
+    items_total: usize,
+    bytes_total: u64,
+    emitter: &mut ProgressEmitter<'_>,
+) -> Result<(), Abort> {
+    let source_md = fs::metadata(task_source).map_err(|e| io_ctx(task_source, e))?;
+    let mut source = File::open(task_source).map_err(|e| io_ctx(task_source, e))?;
+    let temp = temp_path_for(task_target);
+    let mut target_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)
+        .map_err(|e| io_ctx(&temp, e))?;
+
+    let mut buffer = vec![0u8; COPY_BUFFER];
+    let result: Result<(), Abort> = (|| {
+        loop {
+            check_cancel(cancel)?;
+            let n = source
+                .read(&mut buffer)
+                .map_err(|e| io_ctx(task_source, e))?;
+            if n == 0 {
+                break;
+            }
+            target_file
+                .write_all(&buffer[..n])
+                .map_err(|e| io_ctx(&temp, e))?;
+            *bytes_done += n as u64;
+            emitter.emit(
+                TransferProgress {
+                    phase: TransferPhase::Working,
+                    current: display_name(task_target),
+                    items_done: *items_done,
+                    items_total,
+                    bytes_done: *bytes_done,
+                    bytes_total,
+                },
+                false,
+            );
+        }
+        target_file.flush().map_err(|e| io_ctx(&temp, e))?;
+        if let Ok(modified) = source_md.modified() {
+            let _ = target_file.set_modified(modified);
+        }
+        let _ = fs::set_permissions(&temp, source_md.permissions());
+        drop(target_file);
+        fs::rename(&temp, task_target).map_err(|e| {
+            let _ = fs::remove_file(&temp);
+            Abort::Failed(format!(
+                "ファイルを書き込めません: {} ({e})",
+                task_target.display()
+            ))
+        })?;
+        Ok(())
+    })();
+
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    if result.is_ok() {
+        *items_done += 1;
+    }
+    result
+}
+
+fn copy_symlink(
+    _task_source: &Path,
+    task_target: &Path,
+    link_target: &Path,
+    _is_dir: bool,
+) -> Result<(), Abort> {
+    #[cfg(unix)]
+    {
+        let _ = _is_dir;
+        std::os::unix::fs::symlink(link_target, task_target).map_err(|e| {
+            Abort::Failed(format!(
+                "シンボリックリンクを作成できません: {} ({e})",
+                task_target.display()
+            ))
+        })
+    }
+    #[cfg(windows)]
+    {
+        if _is_dir {
+            std::os::windows::fs::symlink_dir(link_target, task_target)
+        } else {
+            std::os::windows::fs::symlink_file(link_target, task_target)
+        }
+        .map_err(|e| {
+            Abort::Failed(format!(
+                "シンボリックリンクを作成できません: {} ({e})",
+                task_target.display()
+            ))
+        })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (link_target, task_target, _is_dir);
+        Err(Abort::Failed(
+            "この OS ではシンボリックリンクをコピーできません".to_owned(),
+        ))
+    }
+}
+
+fn run_transfer_inner(
+    plan: &TransferPlan,
+    home: &Path,
+    cancel: &AtomicBool,
+    sink: &mut dyn FnMut(TransferProgress),
+) -> Result<TransferOutcome, Abort> {
+    let op = plan.op;
+    let effective: Vec<&PlanItem> = plan.items.iter().filter(|i| !i.noop && !i.skip).collect();
+
+    // Build work items. Copy operations and cross-device moves need a full tree
+    // scan first; same-device moves are just renames.
+    let start = Instant::now();
+    let mut emitter = ProgressEmitter::new(sink, start);
+    emitter.emit(
+        TransferProgress {
+            phase: TransferPhase::Scanning,
+            current: String::new(),
+            items_done: 0,
+            items_total: 0,
+            bytes_done: 0,
+            bytes_total: 0,
+        },
+        true,
+    );
+
+    let mut work: Vec<WorkItem> = Vec::new();
+    let mut items_total = 0usize;
+    let mut bytes_total = 0u64;
+    let mut summary = TransferSummary {
+        completed: 0,
+        skipped: plan.skipped.clone(),
+    };
+
+    for item in &effective {
+        let action = match op {
+            TransferOp::Copy => WorkAction::Copy,
+            TransferOp::Move => {
+                if same_filesystem(&item.source, &plan.dest_dir) {
+                    WorkAction::Rename
+                } else {
+                    WorkAction::CopyThenDelete
+                }
+            }
+        };
+        let mut tasks = Vec::new();
+        match action {
+            WorkAction::Rename => {
+                items_total += 1;
+            }
+            WorkAction::Copy | WorkAction::CopyThenDelete => {
+                plan_tasks(&item.source, &item.target, &mut tasks, cancel)?;
+                for task in &tasks {
+                    items_total += 1;
+                    if let TaskKind::File { size } = task.kind {
+                        bytes_total += size;
+                    }
+                }
+            }
+        }
+        work.push(WorkItem {
+            source: item.source.clone(),
+            target: item.target.clone(),
+            action,
+            tasks,
+        });
+    }
+
+    if work.is_empty() {
+        let done = TransferSummary {
+            completed: 0,
+            skipped: plan.skipped.clone(),
+        };
+        return Ok(TransferOutcome::Done(done));
+    }
+
+    let mut items_done = 0usize;
+    let mut bytes_done = 0u64;
+
+    emitter.emit(
+        TransferProgress {
+            phase: TransferPhase::Working,
+            current: String::new(),
+            items_done,
+            items_total,
+            bytes_done,
+            bytes_total,
+        },
+        true,
+    );
+
+    for item in &work {
+        check_cancel(cancel)?;
+
+        if item.target_exists_before(plan) {
+            remove_existing(&item.target, home)?;
+        }
+
+        match item.action {
+            WorkAction::Rename => {
+                // A no-op (source == target) is excluded from `effective` above.
+                fs::rename(&item.source, &item.target).map_err(|e| {
+                    Abort::Failed(format!(
+                        "移動できません: {} → {} ({e})",
+                        item.source.display(),
+                        item.target.display()
+                    ))
+                })?;
+                items_done += 1;
+                emitter.emit(
+                    TransferProgress {
+                        phase: TransferPhase::Working,
+                        current: display_name(&item.source),
+                        items_done,
+                        items_total,
+                        bytes_done,
+                        bytes_total,
+                    },
+                    true,
+                );
+            }
+            WorkAction::Copy | WorkAction::CopyThenDelete => {
+                for task in &item.tasks {
+                    check_cancel(cancel)?;
+                    match &task.kind {
+                        TaskKind::Dir => {
+                            fs::create_dir_all(&task.target)
+                                .map_err(|e| io_ctx(&task.target, e))?;
+                            items_done += 1;
+                        }
+                        TaskKind::File { size } => {
+                            let _ = size;
+                            copy_file_with_progress(
+                                &task.source,
+                                &task.target,
+                                cancel,
+                                &mut bytes_done,
+                                &mut items_done,
+                                items_total,
+                                bytes_total,
+                                &mut emitter,
+                            )?;
+                        }
+                        TaskKind::Symlink { target, is_dir } => {
+                            copy_symlink(&task.source, &task.target, target, *is_dir)?;
+                            items_done += 1;
+                        }
+                    }
+                    emitter.emit(
+                        TransferProgress {
+                            phase: TransferPhase::Working,
+                            current: display_name(&task.target),
+                            items_done,
+                            items_total,
+                            bytes_done,
+                            bytes_total,
+                        },
+                        false,
+                    );
+                }
+                if item.action == WorkAction::CopyThenDelete {
+                    check_cancel(cancel)?;
+                    remove_source_tree(&item.source)?;
+                }
+            }
+        }
+        summary.completed += 1;
+    }
+
+    emitter.emit(
+        TransferProgress {
+            phase: TransferPhase::Working,
+            current: String::new(),
+            items_done: items_total,
+            items_total,
+            bytes_done: bytes_total.max(bytes_done),
+            bytes_total: bytes_total.max(bytes_done),
+        },
+        true,
+    );
+
+    // Refresh skipped list to reflect actual plan.
+    summary.skipped = plan.skipped.clone();
+    Ok(TransferOutcome::Done(summary))
+}
+
+impl WorkItem {
+    fn target_exists_before(&self, plan: &TransferPlan) -> bool {
+        plan.items
+            .iter()
+            .any(|p| p.target == self.target && p.target_exists)
+    }
+}
+
+/// Perform a copy or move. `skip_conflicts` means "leave existing targets
+/// alone"; otherwise existing targets are replaced. Cancellation leaves any
+/// already completed items in place.
+pub fn transfer(
+    op: TransferOp,
+    sources: &[PathBuf],
+    dest_dir: &Path,
+    home: &Path,
+    skip_conflicts: bool,
+    cancel: Arc<AtomicBool>,
+    mut on_progress: impl FnMut(TransferProgress) + Send,
+) -> Result<TransferOutcome, String> {
+    let plan = build_plan(op, sources, dest_dir, skip_conflicts)?;
+
+    let mut sink = |p: TransferProgress| on_progress(p);
+    match run_transfer_inner(&plan, home, &cancel, &mut sink) {
+        Ok(outcome) => Ok(outcome),
+        Err(Abort::Cancelled) => {
+            // Rebuild a conservative summary: items listed as skipped are known.
+            Ok(TransferOutcome::Cancelled(TransferSummary {
+                completed: 0,
+                skipped: plan.skipped,
+            }))
+        }
+        Err(Abort::Failed(message)) => Err(message),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Preview and editing
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct TextPreview {
+    pub text: String,
+    pub encoding: &'static str,
+    pub truncated: bool,
+    pub size: u64,
+    pub replaced: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct BinaryPreview {
+    pub bytes: Vec<u8>,
+    pub truncated: bool,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug)]
+pub enum Preview {
+    Text(TextPreview),
+    Binary(BinaryPreview),
+}
+
+fn read_prefix(path: &Path, limit: usize) -> Result<(Vec<u8>, bool), String> {
+    let file = File::open(path).map_err(|e| fs_error(path, &e))?;
+    let mut buf = Vec::new();
+    file.take((limit + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| fs_error(path, &e))?;
+    let truncated = buf.len() > limit;
+    buf.truncate(limit);
+    Ok((buf, truncated))
+}
+
+fn classify_binary(bytes: &[u8]) -> bool {
+    let sample = &bytes[..bytes.len().min(8192)];
+    if sample.contains(&0) {
+        return true;
+    }
+    if sample.is_empty() {
+        return false;
+    }
+    let suspicious = sample
+        .iter()
+        .filter(|&&b| b < 0x09 || (b > 0x0d && b < 0x20) || b == 0x7f)
+        .count();
+    suspicious * 10 > sample.len()
+}
+
+fn decode_with_encoding(bytes: &[u8], truncated: bool) -> (String, &'static str, bool) {
+    // Try UTF-8, allowing a truncated final code point.
+    let variants: Vec<&[u8]> = if truncated {
+        (0..=3)
+            .filter_map(|cut| bytes.len().checked_sub(cut).map(|n| &bytes[..n]))
+            .collect()
+    } else {
+        vec![bytes]
+    };
+    for variant in &variants {
+        if let Ok(text) = std::str::from_utf8(variant) {
+            let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+            return (text.to_owned(), "UTF-8", false);
+        }
+    }
+    for variant in &variants {
+        if let Some(text) = SHIFT_JIS.decode_without_bom_handling_and_without_replacement(variant) {
+            return (text.into_owned(), "Shift_JIS", false);
+        }
+    }
+    for variant in &variants {
+        if let Some(text) = EUC_JP.decode_without_bom_handling_and_without_replacement(variant) {
+            return (text.into_owned(), "EUC-JP", false);
+        }
+    }
+    (String::from_utf8_lossy(bytes).into_owned(), "UTF-8", true)
+}
+
+pub fn preview_file(path: &Path) -> Result<Preview, String> {
+    let md = fs::metadata(path).map_err(|e| fs_error(path, &e))?;
+    if md.is_dir() {
+        return Err("フォルダは閲覧できません".to_owned());
+    }
+    if !md.is_file() {
+        return Err("通常のファイルではありません".to_owned());
+    }
+
+    let (bytes, truncated_raw) = read_prefix(path, TEXT_PREVIEW_LIMIT)?;
+    if classify_binary(&bytes) {
+        let sample = bytes[..bytes.len().min(BINARY_PREVIEW_LIMIT)].to_vec();
+        Ok(Preview::Binary(BinaryPreview {
+            truncated: md.len() > BINARY_PREVIEW_LIMIT as u64,
+            size: md.len(),
+            bytes: sample,
+        }))
+    } else {
+        let (text, encoding, replaced) = decode_with_encoding(&bytes, truncated_raw);
+        Ok(Preview::Text(TextPreview {
+            text,
+            encoding,
+            truncated: truncated_raw,
+            size: md.len(),
+            replaced,
+        }))
+    }
+}
+
+pub fn read_text_for_edit(path: &Path) -> Result<String, String> {
+    let md = fs::metadata(path).map_err(|e| fs_error(path, &e))?;
+    if !md.is_file() {
+        return Err("テキストファイルではありません".to_owned());
+    }
+    if md.len() > EDIT_LIMIT {
+        return Err(format!(
+            "大きすぎるため編集できません（上限 {} MiB）",
+            EDIT_LIMIT / 1024 / 1024
+        ));
+    }
+    let bytes = fs::read(path).map_err(|e| fs_error(path, &e))?;
+    if classify_binary(&bytes) {
+        return Err("バイナリファイルは編集できません（F3 で閲覧）".to_owned());
+    }
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|_| "UTF-8 のテキストのみ編集できます（閲覧は F3）".to_owned())?;
+    Ok(text.trim_end_matches('\u{feff}').to_owned())
+}
+
+/// Save text atomically where possible. A symlink is written through rather
+/// than replaced by a regular file.
+pub fn write_text_atomic(path: &Path, content: &str) -> Result<(), String> {
+    let symlink_md = fs::symlink_metadata(path).map_err(|e| fs_error(path, &e))?;
+    if symlink_md.file_type().is_symlink() {
+        return fs::write(path, content).map_err(|e| fs_error(path, &e));
+    }
+    let temp = temp_path_for(path);
+    fs::write(&temp, content).map_err(|e| fs_error(&temp, &e))?;
+    let _ = fs::set_permissions(&temp, symlink_md.permissions());
+    match fs::rename(&temp, path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = fs::remove_file(&temp);
+            Err(fs_error(path, &e))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmpdir(name: &str) -> PathBuf {
+        let base = std::env::temp_dir().join(format!(
+            "spearmint-test-{name}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        base
+    }
+
+    fn write(path: &Path, text: &str) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn natural_sort_orders_numbers() {
+        let mut entries = vec![
+            Entry {
+                name: "file10".into(),
+                sort_key: natural_sort_key("file10"),
+                path: PathBuf::from("file10"),
+                kind: EntryKind::File,
+                link_is_dir: false,
+                size: Some(1),
+                modified: None,
+                hidden: false,
+                parent_link: false,
+            },
+            Entry {
+                name: "file2".into(),
+                sort_key: natural_sort_key("file2"),
+                path: PathBuf::from("file2"),
+                kind: EntryKind::File,
+                link_is_dir: false,
+                size: Some(1),
+                modified: None,
+                hidden: false,
+                parent_link: false,
+            },
+            Entry {
+                name: "alpha".into(),
+                sort_key: natural_sort_key("Alpha"),
+                path: PathBuf::from("alpha"),
+                kind: EntryKind::Directory,
+                link_is_dir: false,
+                size: None,
+                modified: None,
+                hidden: false,
+                parent_link: false,
+            },
+        ];
+        sort_entries(&mut entries, SortSpec::default());
+        let names: Vec<_> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["alpha", "file2", "file10"]);
+    }
+
+    #[test]
+    fn list_dir_reads_entries_and_parent() {
+        let root = tmpdir("list");
+        write(&root.join("a.txt"), "hello");
+        fs::create_dir(root.join("sub")).unwrap();
+        write(&root.join(".hidden"), "x");
+        let listing = list_dir(&root).unwrap();
+        assert_eq!(listing.entries.len(), 3);
+        assert!(listing.parent.is_some());
+        let rows_all = build_rows(
+            &listing.entries,
+            listing.parent.as_deref(),
+            SortSpec::default(),
+            true,
+        );
+        assert_eq!(rows_all[0].name, "..");
+        let rows = build_rows(
+            &listing.entries,
+            listing.parent.as_deref(),
+            SortSpec::default(),
+            false,
+        );
+        assert!(!rows.iter().any(|e| e.name == ".hidden"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn names_are_validated() {
+        assert!(validate_name("normal.txt").is_ok());
+        assert!(validate_name("").is_err());
+        assert!(validate_name("..").is_err());
+        assert!(validate_name("a/b").is_err());
+    }
+
+    #[test]
+    fn expand_tilde_and_relative() {
+        let home = absolute_path(&std::env::temp_dir().join("spearmint-expand-home")).unwrap();
+        assert_eq!(expand_input("~", &home, &home).unwrap(), home);
+        assert_eq!(
+            expand_input("~/docs", &home, &home).unwrap(),
+            home.join("docs")
+        );
+        assert_eq!(
+            expand_input("docs", &home, &home).unwrap(),
+            home.join("docs")
+        );
+    }
+
+    #[test]
+    fn copy_conflict_check_and_skip() {
+        let root = tmpdir("copy-conflict");
+        let src = root.join("src");
+        let dst = root.join("dst");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        write(&src.join("one.txt"), "new");
+        write(&dst.join("one.txt"), "old");
+
+        let check = check_transfer(TransferOp::Copy, &[src.join("one.txt")], &dst, &root).unwrap();
+        assert_eq!(check.conflicts, vec!["one.txt"]);
+        assert_eq!(check.effective, 1);
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let progress_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let pc = progress_count.clone();
+        let outcome = transfer(
+            TransferOp::Copy,
+            &[src.join("one.txt")],
+            &dst,
+            &root,
+            true,
+            cancel,
+            move |_| {
+                pc.fetch_add(1, AtomicOrdering::Relaxed);
+            },
+        )
+        .unwrap();
+        match outcome {
+            TransferOutcome::Done(summary) => assert_eq!(summary.completed, 0),
+            _ => panic!("expected done"),
+        }
+        assert_eq!(fs::read_to_string(dst.join("one.txt")).unwrap(), "old");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn copy_overwrites_and_copies_tree_and_unique_same_dir() {
+        let root = tmpdir("copy-tree");
+        let src = root.join("src");
+        let dst = root.join("dst");
+        write(&src.join("folder/a.txt"), "a");
+        write(&src.join("folder/deep/b.txt"), "b");
+        write(&src.join("top.txt"), "top");
+        fs::create_dir_all(&dst).unwrap();
+        write(&dst.join("top.txt"), "old");
+        write(&dst.join("top2.txt"), "old2");
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let outcome = transfer(
+            TransferOp::Copy,
+            &[src.join("folder"), src.join("top.txt")],
+            &dst,
+            &root,
+            false,
+            cancel,
+            |_| {},
+        )
+        .unwrap();
+        assert!(matches!(outcome, TransferOutcome::Done(s) if s.completed == 2));
+        assert_eq!(
+            fs::read_to_string(dst.join("folder/deep/b.txt")).unwrap(),
+            "b"
+        );
+        assert_eq!(fs::read_to_string(dst.join("top.txt")).unwrap(), "top");
+
+        // Copying a file into its own directory creates a unique name.
+        let other = root.join("same");
+        write(&other.join("data.txt"), "x");
+        let cancel = Arc::new(AtomicBool::new(false));
+        transfer(
+            TransferOp::Copy,
+            &[other.join("data.txt")],
+            &other,
+            &root,
+            false,
+            cancel,
+            |_| {},
+        )
+        .unwrap();
+        assert!(other.join("data (コピー).txt").exists());
+        assert_eq!(fs::read_to_string(other.join("data.txt")).unwrap(), "x");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn move_renames_and_skips_noop() {
+        let root = tmpdir("move");
+        let a = root.join("a");
+        let b = root.join("b");
+        write(&a.join("f.txt"), "f");
+        write(&a.join("g.txt"), "g");
+        write(&b.join("g.txt"), "old-g");
+        fs::create_dir_all(&b).unwrap();
+
+        let check = check_transfer(TransferOp::Move, &[a.join("g.txt")], &b, &root).unwrap();
+        assert_eq!(check.conflicts, vec!["g.txt"]);
+        let cancel = Arc::new(AtomicBool::new(false));
+        transfer(
+            TransferOp::Move,
+            &[a.join("f.txt"), a.join("g.txt")],
+            &b,
+            &root,
+            true,
+            cancel,
+            |_| {},
+        )
+        .unwrap();
+        assert!(b.join("f.txt").exists());
+        assert!(!a.join("f.txt").exists());
+        assert_eq!(fs::read_to_string(b.join("g.txt")).unwrap(), "old-g");
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let outcome = transfer(
+            TransferOp::Move,
+            &[b.join("f.txt")],
+            &b,
+            &root,
+            false,
+            cancel,
+            |_| {},
+        )
+        .unwrap();
+        assert!(matches!(outcome, TransferOutcome::Done(s) if s.completed == 0));
+        assert!(b.join("f.txt").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn refuses_copy_into_self_and_protected_home() {
+        let root = tmpdir("protect");
+        let home = root.join("home/user");
+        let sub = home.join("docs");
+        fs::create_dir_all(&sub).unwrap();
+        write(&sub.join("x.txt"), "x");
+        assert!(check_transfer(TransferOp::Copy, std::slice::from_ref(&sub), &sub, &home).is_err());
+
+        let trashed = trash_paths(std::slice::from_ref(&home), &home);
+        assert!(trashed[0].1.is_err());
+
+        // Home ancestors are protected too.
+        assert!(is_protected(home.parent().unwrap(), &home));
+        assert!(!is_protected(&sub, &home));
+        // Avoid actually moving the temp directory's "home" tree in other tests.
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn preview_detects_text_and_binary() {
+        let root = tmpdir("preview");
+        write(&root.join("t.txt"), "こんにちは");
+        let preview = preview_file(&root.join("t.txt")).unwrap();
+        assert!(matches!(preview, Preview::Text(t) if t.text == "こんにちは"));
+
+        fs::write(root.join("b.bin"), [0u8, 1, 2, 3]).unwrap();
+        let preview = preview_file(&root.join("b.bin")).unwrap();
+        assert!(matches!(preview, Preview::Binary(b) if b.bytes.len() == 4));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn edit_roundtrip() {
+        let root = tmpdir("edit");
+        let path = root.join("note.txt");
+        write(&path, "before");
+        write_text_atomic(&path, "after\n").unwrap();
+        assert_eq!(read_text_for_edit(&path).unwrap(), "after\n");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn create_folder_and_rename() {
+        let root = tmpdir("create-rename");
+        let created = create_folder(&root, "new folder").unwrap();
+        assert!(created.is_dir());
+        write(&created.join("inner.txt"), "x");
+        let renamed = rename_path(&created, "renamed folder", &root).unwrap();
+        assert!(!created.exists());
+        assert_eq!(fs::read_to_string(renamed.join("inner.txt")).unwrap(), "x");
+        assert!(create_folder(&root, "renamed folder").is_err());
+        assert!(create_folder(&root, "bad/name").is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn transfer_can_be_cancelled_before_copying() {
+        let root = tmpdir("cancel");
+        let src = root.join("src");
+        let dst = root.join("dst");
+        write(&src.join("big.txt"), "data");
+        fs::create_dir_all(&dst).unwrap();
+        let cancel = Arc::new(AtomicBool::new(true));
+        let outcome = transfer(
+            TransferOp::Copy,
+            &[src.join("big.txt")],
+            &dst,
+            &root,
+            false,
+            cancel,
+            |_| {},
+        )
+        .unwrap();
+        assert!(matches!(outcome, TransferOutcome::Cancelled(_)));
+        assert!(!dst.join("big.txt").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn preview_decodes_shift_jis() {
+        let root = tmpdir("sjis");
+        // "あ" in Shift_JIS.
+        fs::write(root.join("japanese.txt"), [0x82, 0xA0]).unwrap();
+        let preview = preview_file(&root.join("japanese.txt")).unwrap();
+        match preview {
+            Preview::Text(text) => {
+                assert_eq!(text.text, "あ");
+                assert_eq!(text.encoding, "Shift_JIS");
+            }
+            _ => panic!("expected text preview"),
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn sort_column_click_toggles_direction() {
+        let mut sort = SortSpec::default();
+        sort = sort.click(SortKey::Size);
+        assert_eq!(sort.key, SortKey::Size);
+        assert!(sort.descending);
+        sort = sort.click(SortKey::Size);
+        assert!(!sort.descending);
+        sort = sort.click(SortKey::Name);
+        assert_eq!(sort.key, SortKey::Name);
+        assert!(!sort.descending);
+    }
+}

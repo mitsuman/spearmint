@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Spearmint
+GenericName=Two-pane File Manager
+Comment=Lightweight, keyboard-first dual-pane file manager
+Exec=spearmint
+Icon=spearmint
+Terminal=false
+Categories=Utility;FileManager;System;
+Keywords=file;manager;filer;two-pane;dual-pane;
+StartupNotify=true

@@ -1,0 +1,105 @@
+//! Small, dependency-light settings store. The file is ordinary JSON kept in
+//! the platform's standard configuration directory.
+
+use std::fs;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::fs::{SortKey, SortSpec};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeName {
+    #[default]
+    Mint,
+    Amber,
+    Sakura,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub show_hidden: bool,
+    pub scanlines: bool,
+    pub theme: ThemeName,
+    pub sort_left: SortSpec,
+    pub sort_right: SortSpec,
+    /// Paths are stored as lossy strings; they are validated on startup.
+    pub left_path: Option<String>,
+    pub right_path: Option<String>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            show_hidden: false,
+            scanlines: true,
+            theme: ThemeName::Mint,
+            sort_left: SortSpec::new(SortKey::Name, false),
+            sort_right: SortSpec::new(SortKey::Name, false),
+            left_path: None,
+            right_path: None,
+        }
+    }
+}
+
+pub fn config_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::fs::home_dir()
+            .join("Library")
+            .join("Application Support")
+            .join("Spearmint")
+            .into()
+    }
+    #[cfg(windows)]
+    {
+        std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .map(|p| p.join("Spearmint"))
+    }
+    #[cfg(all(not(target_os = "macos"), not(windows)))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+            if !xdg.is_empty() {
+                return Some(PathBuf::from(xdg).join("spearmint"));
+            }
+        }
+        crate::fs::home_dir()
+            .join(".config")
+            .join("spearmint")
+            .into()
+    }
+}
+
+pub fn config_path() -> Option<PathBuf> {
+    config_dir().map(|dir| dir.join("config.json"))
+}
+
+pub fn load_config() -> Config {
+    let Some(path) = config_path() else {
+        return Config::default();
+    };
+    let Ok(text) = fs::read_to_string(&path) else {
+        return Config::default();
+    };
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+pub fn save_config(config: &Config) -> Result<(), String> {
+    let Some(path) = config_path() else {
+        return Ok(());
+    };
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(|e| format!("設定フォルダを作成できません: {e}"))?;
+    }
+    let text = serde_json::to_string_pretty(config).map_err(|e| e.to_string())?;
+    let temp = path.with_extension("json.tmp");
+    fs::write(&temp, text).map_err(|e| format!("設定を書き込めません: {e}"))?;
+    if let Err(e) = fs::rename(&temp, &path) {
+        let _ = fs::remove_file(&temp);
+        return Err(format!("設定を保存できません: {e}"));
+    }
+    Ok(())
+}

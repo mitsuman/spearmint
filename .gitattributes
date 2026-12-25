@@ -1,0 +1,8 @@
+* text=auto
+*.ttf binary
+*.png binary
+*.ico binary
+*.icns binary
+*.rgba binary
+*.dmg binary
+*.zip binary
