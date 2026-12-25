@@ -1,6 +1,6 @@
 [package]
 name = "spearmint"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.95"
 description = "A lightweight, keyboard-first two-pane filer inspired by X68000 file managers"
@@ -14,9 +14,19 @@ trash = "5.4.2"
 chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
 fs2 = "0.4.3"
 encoding_rs = "0.8.44"
+base64 = "0.23.1"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff", "pnm", "tga"] }
+zip = { version = "9.10.1", default-features = false, features = ["deflate", "deflate64", "lzma", "xz", "ppmd"] }
+sevenz-rust2 = { version = "0.30.0", default-features = false, features = ["ppmd", "deflate", "lz4"] }
+tar = "0.4.47"
+flate2 = "1.1.11"
 open = "5.4.5"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+
+[dev-dependencies]
+# Only the tests need 7z compression (for fixtures); the app itself reads.
+sevenz-rust2 = { version = "0.30.0", features = ["compress"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 muda = { version = "0.22.3", default-features = false }

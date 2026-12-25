@@ -6,7 +6,7 @@
 
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
@@ -15,11 +15,17 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use encoding_rs::{EUC_JP, SHIFT_JIS};
 
+use crate::archive;
+
 pub const TEXT_PREVIEW_LIMIT: usize = 512 * 1024;
 pub const BINARY_PREVIEW_LIMIT: usize = 512;
 pub const EDIT_LIMIT: u64 = 2 * 1024 * 1024;
 const COPY_BUFFER: usize = 1024 * 1024;
 const PROGRESS_INTERVAL_MS: u128 = 50;
+const IMAGE_MAX_BYTES: u64 = 64 * 1024 * 1024;
+const IMAGE_MAX_SIDE: u32 = 12_000;
+const IMAGE_MAX_PIXELS: u64 = 64_000_000;
+const IMAGE_MAX_ALLOC: u64 = 256 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------
 // Entries and sorting
@@ -327,6 +333,9 @@ fn fs_error(path: &Path, err: &std::io::Error) -> String {
 }
 
 pub fn list_dir(dir: &Path) -> Result<Listing, String> {
+    if archive::is_virtual(dir) {
+        return archive::list_virtual(dir);
+    }
     let dir = absolute_path(dir)?;
     let md = fs::metadata(&dir).map_err(|e| fs_error(&dir, &e))?;
     if !md.is_dir() {
@@ -567,6 +576,9 @@ pub fn expand_input(input: &str, base: &Path, home: &Path) -> Result<PathBuf, St
     if text.is_empty() {
         return Err("パスを入力してください".to_owned());
     }
+    if archive::is_virtual(base) {
+        return Err("書庫内を基準にしたパスは入力できません".to_owned());
+    }
     let joined = if text == "~" {
         home.to_path_buf()
     } else if let Some(rest) = text.strip_prefix("~/").or_else(|| text.strip_prefix("~\\")) {
@@ -620,6 +632,9 @@ pub fn validate_name(name: &str) -> Result<(), String> {
 }
 
 pub fn create_folder(parent: &Path, name: &str) -> Result<PathBuf, String> {
+    if archive::is_virtual(parent) {
+        return Err("書庫内にフォルダは作成できません".to_owned());
+    }
     validate_name(name)?;
     let parent = absolute_path(parent)?;
     let target = parent.join(name);
@@ -631,6 +646,9 @@ pub fn create_folder(parent: &Path, name: &str) -> Result<PathBuf, String> {
 }
 
 pub fn rename_path(source: &Path, new_name: &str, home: &Path) -> Result<PathBuf, String> {
+    if archive::is_virtual(source) {
+        return Err("書庫内の項目の名前は変更できません".to_owned());
+    }
     validate_name(new_name)?;
     let source = absolute_path(source)?;
     if is_protected(&source, home) {
@@ -663,6 +681,12 @@ pub fn trash_paths(paths: &[PathBuf], home: &Path) -> Vec<(PathBuf, Result<(), S
     paths
         .iter()
         .map(|path| {
+            if archive::is_virtual(path) {
+                return (
+                    path.clone(),
+                    Err("書庫内の項目はゴミ箱へ移動できません".to_owned()),
+                );
+            }
             if is_protected(path, home) {
                 return (
                     path.clone(),
@@ -681,10 +705,16 @@ pub fn trash_paths(paths: &[PathBuf], home: &Path) -> Vec<(PathBuf, Result<(), S
 }
 
 pub fn open_path(path: &Path) -> Result<(), String> {
+    if archive::is_virtual(path) {
+        return Err("書庫内の項目は関連付けアプリで開けません".to_owned());
+    }
     open::that(path).map_err(|e| format!("既定のアプリで開けません: {} ({e})", path.display()))
 }
 
 pub fn reveal_path(path: &Path) -> Result<(), String> {
+    if archive::is_virtual(path) {
+        return Err("書庫内の項目はファイルマネージャーで表示できません".to_owned());
+    }
     #[cfg(target_os = "macos")]
     {
         Command::new("open")
@@ -867,6 +897,9 @@ fn build_plan(
     if sources.is_empty() {
         return Err("対象の項目がありません".to_owned());
     }
+    if archive::is_virtual(dest_dir) {
+        return Err("書庫内へはコピーまたは移動できません".to_owned());
+    }
     let dest_dir = absolute_path(dest_dir)?;
     let dest_md = fs::metadata(&dest_dir).map_err(|e| fs_error(&dest_dir, &e))?;
     if !dest_md.is_dir() {
@@ -883,6 +916,9 @@ fn build_plan(
     let mut skipped = Vec::new();
 
     for raw_source in sources {
+        if archive::is_virtual(raw_source) {
+            return Err("書庫内の項目はコピーまたは移動できません".to_owned());
+        }
         let source = absolute_path(raw_source)?;
         if !seen_sources.insert(source.clone()) {
             continue;
@@ -1487,9 +1523,20 @@ pub struct BinaryPreview {
 }
 
 #[derive(Clone, Debug)]
+pub struct ImagePreview {
+    pub width: u32,
+    pub height: u32,
+    /// RGBA pixels, row-major, straight (un-premultiplied) alpha.
+    pub pixels: Vec<u8>,
+    pub size: u64,
+    pub format: String,
+}
+
+#[derive(Clone, Debug)]
 pub enum Preview {
     Text(TextPreview),
     Binary(BinaryPreview),
+    Image(ImagePreview),
 }
 
 fn read_prefix(path: &Path, limit: usize) -> Result<(Vec<u8>, bool), String> {
@@ -1546,7 +1593,134 @@ fn decode_with_encoding(bytes: &[u8], truncated: bool) -> (String, &'static str,
     (String::from_utf8_lossy(bytes).into_owned(), "UTF-8", true)
 }
 
+fn is_decodable_image_name(name: &str) -> bool {
+    let ext = name
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "jfif"
+            | "gif"
+            | "webp"
+            | "bmp"
+            | "ico"
+            | "tif"
+            | "tiff"
+            | "tga"
+            | "pnm"
+            | "ppm"
+            | "pgm"
+            | "pbm"
+    )
+}
+
+fn preview_text_or_binary(bytes: Vec<u8>, truncated: bool, size: u64) -> Preview {
+    if classify_binary(&bytes) {
+        let sample = bytes[..bytes.len().min(BINARY_PREVIEW_LIMIT)].to_vec();
+        Preview::Binary(BinaryPreview {
+            truncated: size > BINARY_PREVIEW_LIMIT as u64,
+            size,
+            bytes: sample,
+        })
+    } else {
+        let (text, encoding, replaced) = decode_with_encoding(&bytes, truncated);
+        Preview::Text(TextPreview {
+            text,
+            encoding,
+            truncated,
+            size,
+            replaced,
+        })
+    }
+}
+
+fn decode_image_preview(bytes: &[u8], size: u64) -> Result<Preview, String> {
+    if size > IMAGE_MAX_BYTES {
+        return Err(format!(
+            "画像が大きすぎます（上限 {} MiB）",
+            IMAGE_MAX_BYTES / 1024 / 1024
+        ));
+    }
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(IMAGE_MAX_SIDE);
+    limits.max_image_height = Some(IMAGE_MAX_SIDE);
+    limits.max_alloc = Some(IMAGE_MAX_ALLOC);
+    let mut reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("画像を読み込めません: {e}"))?;
+    reader.limits(limits);
+    let format = reader
+        .format()
+        .map(|format| format!("{format:?}").to_ascii_uppercase())
+        .unwrap_or_else(|| "IMAGE".to_owned());
+    let mut decoder = reader
+        .into_decoder()
+        .map_err(|e| format!("画像を読み込めません: {e}"))?;
+    use image::ImageDecoder as _;
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut image = image::DynamicImage::from_decoder(decoder)
+        .map_err(|e| format!("画像を読み込めません: {e}"))?;
+    image.apply_orientation(orientation);
+    let (width, height) = (image.width(), image.height());
+    if width == 0 || height == 0 {
+        return Err("画像のサイズが不正です".to_owned());
+    }
+    if width > IMAGE_MAX_SIDE || height > IMAGE_MAX_SIDE {
+        return Err(format!(
+            "画像が大きすぎます（上限 {IMAGE_MAX_SIDE} × {IMAGE_MAX_SIDE}）"
+        ));
+    }
+    if width as u64 * height as u64 > IMAGE_MAX_PIXELS {
+        return Err("画像の画素数が多すぎます".to_owned());
+    }
+    let pixels = image.to_rgba8().into_raw();
+    Ok(Preview::Image(ImagePreview {
+        width,
+        height,
+        pixels,
+        size,
+        format,
+    }))
+}
+
+fn preview_virtual(location: &archive::VirtualLocation) -> Result<Preview, String> {
+    if location.inner.is_empty() {
+        return Err("書庫のルートは閲覧できません".to_owned());
+    }
+    let name = location
+        .inner
+        .last()
+        .map(String::as_str)
+        .unwrap_or_default();
+    if is_decodable_image_name(name) {
+        let chunk = archive::read_entry(location, IMAGE_MAX_BYTES as usize)?;
+        if chunk.truncated || chunk.size > IMAGE_MAX_BYTES {
+            return Err(format!(
+                "画像が大きすぎます（上限 {} MiB）",
+                IMAGE_MAX_BYTES / 1024 / 1024
+            ));
+        }
+        decode_image_preview(&chunk.data, chunk.size)
+    } else {
+        let chunk = archive::read_entry(location, TEXT_PREVIEW_LIMIT)?;
+        Ok(preview_text_or_binary(
+            chunk.data,
+            chunk.truncated,
+            chunk.size,
+        ))
+    }
+}
+
 pub fn preview_file(path: &Path) -> Result<Preview, String> {
+    if let Some(location) = archive::decode_virtual(path) {
+        return preview_virtual(&location);
+    }
     let md = fs::metadata(path).map_err(|e| fs_error(path, &e))?;
     if md.is_dir() {
         return Err("フォルダは閲覧できません".to_owned());
@@ -1555,27 +1729,29 @@ pub fn preview_file(path: &Path) -> Result<Preview, String> {
         return Err("通常のファイルではありません".to_owned());
     }
 
-    let (bytes, truncated_raw) = read_prefix(path, TEXT_PREVIEW_LIMIT)?;
-    if classify_binary(&bytes) {
-        let sample = bytes[..bytes.len().min(BINARY_PREVIEW_LIMIT)].to_vec();
-        Ok(Preview::Binary(BinaryPreview {
-            truncated: md.len() > BINARY_PREVIEW_LIMIT as u64,
-            size: md.len(),
-            bytes: sample,
-        }))
-    } else {
-        let (text, encoding, replaced) = decode_with_encoding(&bytes, truncated_raw);
-        Ok(Preview::Text(TextPreview {
-            text,
-            encoding,
-            truncated: truncated_raw,
-            size: md.len(),
-            replaced,
-        }))
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if is_decodable_image_name(&name) {
+        if md.len() > IMAGE_MAX_BYTES {
+            return Err(format!(
+                "画像が大きすぎます（上限 {} MiB）",
+                IMAGE_MAX_BYTES / 1024 / 1024
+            ));
+        }
+        let bytes = fs::read(path).map_err(|e| fs_error(path, &e))?;
+        return decode_image_preview(&bytes, md.len());
     }
+
+    let (bytes, truncated) = read_prefix(path, TEXT_PREVIEW_LIMIT)?;
+    Ok(preview_text_or_binary(bytes, truncated, md.len()))
 }
 
 pub fn read_text_for_edit(path: &Path) -> Result<String, String> {
+    if archive::is_virtual(path) {
+        return Err("書庫内のファイルは編集できません".to_owned());
+    }
     let md = fs::metadata(path).map_err(|e| fs_error(path, &e))?;
     if !md.is_file() {
         return Err("テキストファイルではありません".to_owned());
@@ -1598,6 +1774,9 @@ pub fn read_text_for_edit(path: &Path) -> Result<String, String> {
 /// Save text atomically where possible. A symlink is written through rather
 /// than replaced by a regular file.
 pub fn write_text_atomic(path: &Path, content: &str) -> Result<(), String> {
+    if archive::is_virtual(path) {
+        return Err("書庫内のファイルには書き込めません".to_owned());
+    }
     let symlink_md = fs::symlink_metadata(path).map_err(|e| fs_error(path, &e))?;
     if symlink_md.file_type().is_symlink() {
         return fs::write(path, content).map_err(|e| fs_error(path, &e));
@@ -1682,6 +1861,37 @@ mod tests {
         sort_entries(&mut entries, SortSpec::default());
         let names: Vec<_> = entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, ["alpha", "file2", "file10"]);
+    }
+
+    #[test]
+    fn preview_decodes_common_image_formats() {
+        let root = tmpdir("imagepreview");
+        let png = root.join("pixel.png");
+        let image = image::RgbaImage::from_pixel(3, 2, image::Rgba([1, 2, 3, 255]));
+        image.save(&png).unwrap();
+        match preview_file(&png).unwrap() {
+            Preview::Image(image) => {
+                assert_eq!((image.width, image.height), (3, 2));
+                assert_eq!(image.size, fs::metadata(&png).unwrap().len());
+                assert_eq!(image.format, "PNG");
+                assert_eq!(image.pixels.len(), 24);
+                assert_eq!(&image.pixels[..4], &[1, 2, 3, 255]);
+            }
+            other => panic!("expected image, got {other:?}"),
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn virtual_locations_are_read_only() {
+        let archive = PathBuf::from("/tmp/does-not-exist.zip");
+        let virtual_file = archive::encode_virtual(&archive, &["inside.txt".into()]);
+        assert!(read_text_for_edit(&virtual_file).is_err());
+        assert!(write_text_atomic(&virtual_file, "x").is_err());
+        assert!(create_folder(&virtual_file, "sub").is_err());
+        assert!(rename_path(&virtual_file, "new.txt", &std::env::temp_dir()).is_err());
+        assert!(open_path(&virtual_file).is_err());
+        assert!(reveal_path(&virtual_file).is_err());
     }
 
     #[test]

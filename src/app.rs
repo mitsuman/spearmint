@@ -13,10 +13,11 @@ use eframe::egui::{
 };
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 
-use crate::config::{self, Config, ThemeName};
+use crate::archive;
+use crate::config::{self, Config, JumpEntry, ThemeName};
 use crate::fs::{
-    self, build_rows, DiskInfo, Entry, EntryKind, JumpResult, Listing, Place, Preview, SortKey,
-    SortSpec, TransferOp, TransferOutcome, TransferProgress,
+    self, build_rows, BinaryPreview, DiskInfo, Entry, EntryKind, JumpResult, Listing, Preview,
+    SortKey, SortSpec, TextPreview, TransferOp, TransferOutcome, TransferProgress,
 };
 use crate::sprites;
 use crate::theme::{self, body_font, display_bold_font, display_font, mono_font, Palette};
@@ -68,6 +69,8 @@ impl Side {
 pub(crate) enum LoadPurpose {
     Initial,
     Navigate { select: Option<PathBuf> },
+    Back { select: Option<PathBuf> },
+    Forward { select: Option<PathBuf> },
     Refresh,
 }
 
@@ -109,13 +112,168 @@ enum PromptKind {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuKind {
+    Places,
+    Favorites,
+    History,
+}
+
+impl MenuKind {
+    fn title(self) -> &'static str {
+        match self {
+            MenuKind::Places => "場所へジャンプ",
+            MenuKind::Favorites => "登録先にジャンプ",
+            MenuKind::History => "履歴へジャンプ",
+        }
+    }
+
+    fn hint(self) -> &'static str {
+        match self {
+            MenuKind::Places => "ホーム・ルート・ボリュームを選んでください。",
+            MenuKind::Favorites => "登録済みのフォルダを選んでください。",
+            MenuKind::History => "最近開いたフォルダを選んでください。",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
+struct MenuEntry {
+    label: String,
+    path: PathBuf,
+    hint: String,
+}
+
+#[derive(Clone, Debug)]
+struct MenuModal {
+    kind: MenuKind,
+    entries: Vec<MenuEntry>,
+    selected: usize,
+    active_side: Side,
+    /// Current real folder (only for Favorites), and whether it is registered.
+    current: Option<PathBuf>,
+    current_registered: bool,
+    error: Option<String>,
+}
+
+impl MenuModal {
+    fn new(kind: MenuKind, entries: Vec<MenuEntry>, active_side: Side) -> Self {
+        Self {
+            kind,
+            entries,
+            selected: 0,
+            active_side,
+            current: None,
+            current_registered: false,
+            error: None,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ViewerImage {
+    texture: eframe::egui::TextureHandle,
+    width: usize,
+    height: usize,
+    file_size: u64,
+    format: String,
+}
+
+#[derive(Clone)]
+enum ViewerContent {
+    Loading,
+    Failed(String),
+    Text(TextPreview),
+    Binary(BinaryPreview),
+    Image(ViewerImage),
+}
+
+#[derive(Clone)]
+struct ViewerState {
+    path: PathBuf,
+    name: String,
+    request_id: u64,
+    content: ViewerContent,
+    scroll_x: f32,
+    scroll_y: f32,
+    scroll_dirty: bool,
+    scroll_to_bottom: bool,
+    fit: bool,
+    zoom: f32,
+    fit_scale: f32,
+    view_height: f32,
+}
+
+impl ViewerState {
+    fn fit_base(&self) -> f32 {
+        if self.fit_scale > 0.001 {
+            self.fit_scale
+        } else {
+            1.0
+        }
+    }
+
+    fn zoom_in(&mut self) {
+        if self.fit {
+            self.fit = false;
+            self.zoom = (self.fit_base() * 1.25).clamp(0.05, 16.0);
+            self.scroll_x = 0.0;
+            self.scroll_y = 0.0;
+        } else {
+            self.zoom = (self.zoom * 1.25).clamp(0.05, 16.0);
+        }
+        self.scroll_dirty = true;
+    }
+
+    fn zoom_out(&mut self) {
+        if self.fit {
+            self.fit = false;
+            self.zoom = (self.fit_base() / 1.25).clamp(0.05, 16.0);
+            self.scroll_x = 0.0;
+            self.scroll_y = 0.0;
+        } else {
+            self.zoom = (self.zoom / 1.25).clamp(0.05, 16.0);
+        }
+        self.scroll_dirty = true;
+    }
+
+    fn set_fit(&mut self) {
+        self.fit = true;
+        self.scroll_x = 0.0;
+        self.scroll_y = 0.0;
+        self.scroll_dirty = true;
+    }
+
+    fn set_actual(&mut self) {
+        self.fit = false;
+        self.zoom = 1.0;
+        self.scroll_x = 0.0;
+        self.scroll_y = 0.0;
+        self.scroll_dirty = true;
+    }
+
+    fn zoom_label(&self) -> String {
+        if self.fit {
+            if self.fit_scale > 0.0 {
+                format!("Fit {:.0}%", self.fit_scale * 100.0)
+            } else {
+                "Fit".to_owned()
+            }
+        } else {
+            format!("{:.0}%", self.zoom * 100.0)
+        }
+    }
+}
+
+#[derive(Clone)]
 enum Modal {
-    Help,
-    Settings,
-    Places {
-        places: Vec<Place>,
+    Help {
+        scroll_y: f32,
+        scroll_dirty: bool,
+        scroll_to_bottom: bool,
     },
+    Settings,
+    Menu(MenuModal),
     Jump {
         input: String,
         error: Option<String>,
@@ -142,10 +300,7 @@ enum Modal {
     Progress {
         op: TransferOp,
     },
-    Preview {
-        path: PathBuf,
-        preview: Preview,
-    },
+    Viewer(ViewerState),
     Editor {
         path: PathBuf,
         original: String,
@@ -166,9 +321,9 @@ enum Modal {
 impl Modal {
     fn title(&self) -> String {
         match self {
-            Modal::Help => "ヘルプ / ショートカット".to_owned(),
+            Modal::Help { .. } => "ヘルプ / ショートカット".to_owned(),
             Modal::Settings => "設定".to_owned(),
-            Modal::Places { .. } => "場所を開く".to_owned(),
+            Modal::Menu(menu) => menu.kind.title().to_owned(),
             Modal::Jump { .. } => "パスを入力".to_owned(),
             Modal::Prompt { kind, .. } => match kind {
                 PromptKind::NewFolder => "新しいフォルダ".to_owned(),
@@ -180,7 +335,7 @@ impl Modal {
                 TransferOp::Move => "同名の項目があります（移動）".to_owned(),
             },
             Modal::Progress { op } => format!("{}…", op.gerund()),
-            Modal::Preview { path, .. } => format!("閲覧: {}", display_name(path)),
+            Modal::Viewer(viewer) => format!("閲覧: {}", viewer.name),
             Modal::Editor {
                 path,
                 original,
@@ -198,15 +353,15 @@ impl Modal {
 
     fn width(&self) -> f32 {
         match self {
-            Modal::Help => 740.0,
+            Modal::Help { .. } => 740.0,
             Modal::Settings => 600.0,
-            Modal::Places { .. } => 560.0,
+            Modal::Menu(_) => 640.0,
             Modal::Jump { .. } => 650.0,
             Modal::Prompt { .. } => 470.0,
             Modal::Pattern { .. } => 520.0,
             Modal::Conflict { .. } => 550.0,
             Modal::Progress { .. } => 560.0,
-            Modal::Preview { .. } => 900.0,
+            Modal::Viewer(_) => 1040.0,
             Modal::Editor { .. } => 900.0,
             Modal::ConfirmDelete { .. } => 520.0,
             Modal::ConfirmQuit => 420.0,
@@ -235,7 +390,8 @@ enum ModalAction {
     SetTheme(ThemeName),
     ToggleHidden,
     ToggleScanlines,
-    GotoPlace(PathBuf, Side),
+    GotoLocation(PathBuf, Side),
+    ToggleFavorite,
     ConfirmDelete,
     ConfirmQuit,
 }
@@ -303,6 +459,10 @@ pub(crate) enum AppEvent {
         side: Option<Side>,
         results: Vec<(PathBuf, Result<(), String>)>,
     },
+    ViewerReady {
+        request_id: u64,
+        result: Result<Preview, String>,
+    },
     #[cfg(target_os = "macos")]
     Menu(String),
 }
@@ -328,6 +488,11 @@ struct Pane {
     scroll_to_cursor: bool,
     last_list_height: f32,
     last_visible_rows: usize,
+    /// Most-recent-first locations visited in this pane (`H`).
+    history: Vec<PathBuf>,
+    /// ALT+Left / ALT+Right navigation stacks.
+    back_stack: Vec<PathBuf>,
+    forward_stack: Vec<PathBuf>,
 }
 
 impl Pane {
@@ -349,6 +514,9 @@ impl Pane {
             scroll_to_cursor: false,
             last_list_height: 0.0,
             last_visible_rows: 12,
+            history: Vec::new(),
+            back_stack: Vec::new(),
+            forward_stack: Vec::new(),
         }
     }
 
@@ -516,7 +684,9 @@ impl Pane {
                 self.marked.retain(|p| visible.contains(p));
                 self.clamp_cursor();
             }
-            LoadPurpose::Navigate { select } => {
+            LoadPurpose::Navigate { select }
+            | LoadPurpose::Back { select }
+            | LoadPurpose::Forward { select } => {
                 self.marked.clear();
                 self.cursor = select
                     .as_ref()
@@ -540,7 +710,7 @@ impl Pane {
         self.error = None;
     }
 
-    fn mark_current_and_advance(&mut self) {
+    fn mark_current_and_move(&mut self, delta: isize) {
         let Some(entry) = self.current() else {
             return;
         };
@@ -551,10 +721,31 @@ impl Pane {
         if !self.marked.remove(&path) {
             self.marked.insert(path);
         }
-        if self.cursor + 1 < self.rows.len() {
-            self.cursor += 1;
+        let next = self.cursor as isize + delta;
+        if next >= 0 && (next as usize) < self.rows.len() {
+            self.cursor = next as usize;
             self.scroll_to_cursor = true;
         }
+    }
+
+    /// AFX's `A`: invert marks of files. `Shift+A` also includes directories.
+    fn invert_marks(&mut self, include_dirs: bool) {
+        for index in 0..self.rows.len() {
+            let entry = &self.rows[index];
+            if entry.is_parent() || (!include_dirs && entry.is_dir_like()) {
+                continue;
+            }
+            let path = entry.path.clone();
+            if !self.marked.remove(&path) {
+                self.marked.insert(path);
+            }
+        }
+    }
+
+    fn note_visit(&mut self, path: &Path) {
+        self.history.retain(|entry| entry != path);
+        self.history.insert(0, path.to_path_buf());
+        self.history.truncate(60);
     }
 
     fn toggle_mark_at(&mut self, index: usize) {
@@ -620,6 +811,7 @@ pub struct SpearmintApp {
     active_job: Option<ActiveJob>,
     transfer_progress: Option<TransferProgress>,
     next_job_id: u64,
+    viewer_seq: u64,
     pending_trash: bool,
     fs_refresh_due: [Option<Instant>; 2],
     watchers: [Option<RecommendedWatcher>; 2],
@@ -670,6 +862,7 @@ impl SpearmintApp {
             active_job: None,
             transfer_progress: None,
             next_job_id: 1,
+            viewer_seq: 0,
             pending_trash: false,
             fs_refresh_due: [None, None],
             watchers: [None, None],
@@ -717,8 +910,13 @@ impl SpearmintApp {
                 pane.loaded = false;
                 pane.error = None;
             }
-            if matches!(purpose, LoadPurpose::Navigate { .. } | LoadPurpose::Initial)
-                && self.pending_focus.as_ref().is_some_and(|(s, _)| *s == side)
+            if matches!(
+                purpose,
+                LoadPurpose::Navigate { .. }
+                    | LoadPurpose::Back { .. }
+                    | LoadPurpose::Forward { .. }
+                    | LoadPurpose::Initial
+            ) && self.pending_focus.as_ref().is_some_and(|(s, _)| *s == side)
             {
                 self.pending_focus = None;
             }
@@ -760,12 +958,52 @@ impl SpearmintApp {
 
     fn go_up(&mut self, side: Side) {
         let pane = self.pane(side);
-        if let Some(parent) = pane.parent.clone() {
-            let select = Some(pane.path.clone());
-            self.navigate(side, parent, select);
-        } else {
+        let Some(parent) = pane.parent.clone() else {
             self.show_toast("これ以上上のフォルダはありません", false);
+            return;
+        };
+        let current = pane.path.clone();
+        let select = if archive::is_virtual(&current) {
+            match archive::decode_virtual(&current) {
+                Some(location) if location.inner.is_empty() => Some(location.archive),
+                _ => Some(current),
+            }
+        } else {
+            Some(current)
+        };
+        self.navigate(side, parent, select);
+    }
+
+    /// AFX style `Shift+BS`: leave an archive entirely and select the archive
+    /// file in its real parent folder.
+    fn exit_virtual(&mut self, side: Side) {
+        let current = self.pane(side).path.clone();
+        let Some(location) = archive::decode_virtual(&current) else {
+            return;
+        };
+        if let Some(parent) = location.archive.parent() {
+            self.navigate(side, parent.to_path_buf(), Some(location.archive));
         }
+    }
+
+    fn go_back(&mut self, side: Side) {
+        let target = self.pane(side).back_stack.last().cloned();
+        match target {
+            Some(path) => self.request_listing(side, path, LoadPurpose::Back { select: None }),
+            None => self.show_toast("これより前の履歴はありません", false),
+        }
+    }
+
+    fn go_forward(&mut self, side: Side) {
+        let target = self.pane(side).forward_stack.last().cloned();
+        match target {
+            Some(path) => self.request_listing(side, path, LoadPurpose::Forward { select: None }),
+            None => self.show_toast("これより先の履歴はありません", false),
+        }
+    }
+
+    fn switch_pane(&mut self) {
+        self.active = self.active.other();
     }
 
     fn handle_listing_event(
@@ -780,10 +1018,34 @@ impl SpearmintApp {
         }
         match result {
             Ok(listing) => {
+                let old_path = self.pane(side).path.clone();
                 {
                     let show_hidden = self.show_hidden;
                     let pane = self.pane_mut(side);
                     pane.apply_listing(listing, show_hidden, &purpose);
+                }
+                {
+                    let new_path = self.pane(side).path.clone();
+                    let pane = self.pane_mut(side);
+                    match &purpose {
+                        LoadPurpose::Navigate { .. } => {
+                            pane.back_stack.push(old_path);
+                            pane.forward_stack.clear();
+                            pane.note_visit(&new_path);
+                        }
+                        LoadPurpose::Back { .. } => {
+                            pane.back_stack.pop();
+                            pane.forward_stack.push(old_path);
+                            pane.note_visit(&new_path);
+                        }
+                        LoadPurpose::Forward { .. } => {
+                            pane.forward_stack.pop();
+                            pane.back_stack.push(old_path);
+                            pane.note_visit(&new_path);
+                        }
+                        LoadPurpose::Initial => pane.note_visit(&new_path),
+                        LoadPurpose::Refresh => {}
+                    }
                 }
                 if let Some((pending_side, path)) = self.pending_focus.clone() {
                     if pending_side == side {
@@ -802,8 +1064,13 @@ impl SpearmintApp {
                 let current_path = self.pane(side).path.clone();
                 let allow_fallback = matches!(purpose, LoadPurpose::Refresh | LoadPurpose::Initial);
                 if allow_fallback {
-                    let start = current_path.parent().map(Path::to_path_buf);
-                    if let Some(fallback) = start.as_deref().and_then(nearest_existing_dir) {
+                    let fallback = if archive::is_virtual(&current_path) {
+                        archive::real_anchor(&current_path)
+                            .and_then(|parent| nearest_existing_dir(&parent))
+                    } else {
+                        current_path.parent().and_then(nearest_existing_dir)
+                    };
+                    if let Some(fallback) = fallback {
                         if fallback != current_path {
                             if matches!(purpose, LoadPurpose::Refresh) {
                                 self.show_toast(
@@ -858,6 +1125,9 @@ impl SpearmintApp {
                     self.handle_transfer_done(job_id, result)
                 }
                 AppEvent::TrashDone { side, results } => self.handle_trash_done(side, results),
+                AppEvent::ViewerReady { request_id, result } => {
+                    self.handle_viewer_ready(request_id, result)
+                }
                 #[cfg(target_os = "macos")]
                 AppEvent::Menu(id) => self.handle_menu(&id),
             }
@@ -888,6 +1158,11 @@ impl SpearmintApp {
 
     fn ensure_watcher(&mut self, side: Side, path: &Path) {
         let idx = side.index();
+        if archive::is_virtual(path) {
+            self.watchers[idx] = None;
+            self.watched_paths[idx] = None;
+            return;
+        }
         if self.watched_paths[idx].as_deref() == Some(path) {
             return;
         }
@@ -909,8 +1184,14 @@ impl SpearmintApp {
     }
 
     fn save_config_if_changed(&mut self) {
-        let left = self.left.path.to_string_lossy().into_owned();
-        let right = self.right.path.to_string_lossy().into_owned();
+        let left = archive::real_anchor(&self.left.path)
+            .unwrap_or_else(|| self.left.path.clone())
+            .to_string_lossy()
+            .into_owned();
+        let right = archive::real_anchor(&self.right.path)
+            .unwrap_or_else(|| self.right.path.clone())
+            .to_string_lossy()
+            .into_owned();
         let mut changed = false;
         if self.config.left_path.as_deref() != Some(left.as_str()) {
             self.config.left_path = Some(left);
@@ -992,7 +1273,7 @@ impl SpearmintApp {
         }
         match id {
             "about" => self.show_alert(
-                "Spearmint 0.1.0",
+                format!("Spearmint {}", env!("CARGO_PKG_VERSION")),
                 "X68000 スタイルの 2 画面ファイルマネージャー\nRust + egui / MIT License\n\nフォント: DotGothic16 / Silkscreen (SIL OFL 1.1)",
             ),
             "settings" => self.open_settings(),
@@ -1001,6 +1282,9 @@ impl SpearmintApp {
             }
             "new_folder" => self.open_new_folder(),
             "jump" => self.open_jump(self.active),
+            "history" => self.open_history(),
+            "favorites" => self.open_favorites(),
+            "places" => self.open_places(),
             "refresh" => {
                 self.refresh_both();
                 self.show_toast("再読み込みしました", false);
@@ -1048,6 +1332,10 @@ impl SpearmintApp {
     }
 
     fn start_rename(&mut self) {
+        if archive::is_virtual(&self.active_pane().path) {
+            self.show_toast("書庫内は読み取り専用です", false);
+            return;
+        }
         let Some(entry) = self.active_pane().current_real().cloned() else {
             self.show_toast("名前を変更する項目がありません", false);
             return;
@@ -1064,7 +1352,11 @@ impl SpearmintApp {
     }
 
     fn open_help(&mut self) {
-        self.open_modal(Modal::Help);
+        self.open_modal(Modal::Help {
+            scroll_y: 0.0,
+            scroll_dirty: true,
+            scroll_to_bottom: false,
+        });
     }
 
     fn open_settings(&mut self) {
@@ -1072,13 +1364,122 @@ impl SpearmintApp {
     }
 
     fn open_places(&mut self) {
-        self.open_modal(Modal::Places {
-            places: fs::list_places(),
-        });
+        self.open_menu(MenuKind::Places);
+    }
+
+    fn open_favorites(&mut self) {
+        self.open_menu(MenuKind::Favorites);
+    }
+
+    fn open_history(&mut self) {
+        self.open_menu(MenuKind::History);
+    }
+
+    fn open_menu(&mut self, kind: MenuKind) {
+        let modal = self.build_menu(kind);
+        if kind == MenuKind::History && modal.entries.is_empty() {
+            self.show_toast("履歴はまだありません", false);
+            return;
+        }
+        self.open_modal(Modal::Menu(modal));
+    }
+
+    fn build_menu(&self, kind: MenuKind) -> MenuModal {
+        let side = self.active;
+        let pane = self.pane(side);
+        let mut modal = MenuModal::new(kind, Vec::new(), side);
+        match kind {
+            MenuKind::Places => {
+                modal.entries = fs::list_places()
+                    .into_iter()
+                    .map(|place| MenuEntry {
+                        label: place.label,
+                        hint: archive::display_location(&place.path),
+                        path: place.path,
+                    })
+                    .collect();
+            }
+            MenuKind::Favorites => {
+                modal.entries = self
+                    .config
+                    .jump_dirs
+                    .iter()
+                    .map(|entry| MenuEntry {
+                        label: entry.label.clone(),
+                        hint: entry.path.clone(),
+                        path: PathBuf::from(&entry.path),
+                    })
+                    .collect();
+                let real_current = !archive::is_virtual(&pane.path) && pane.path.is_dir();
+                modal.current = real_current.then(|| pane.path.clone());
+                modal.current_registered = modal.current.as_ref().is_some_and(|current| {
+                    self.config
+                        .jump_dirs
+                        .iter()
+                        .any(|entry| Path::new(&entry.path) == current.as_path())
+                });
+            }
+            MenuKind::History => {
+                modal.entries = pane
+                    .history
+                    .iter()
+                    .filter(|path| *path != &pane.path)
+                    .map(|path| MenuEntry {
+                        label: archive::location_name(path),
+                        hint: archive::display_location(path),
+                        path: path.clone(),
+                    })
+                    .collect();
+            }
+        }
+        modal
+    }
+
+    fn toggle_current_favorite(&mut self) {
+        let current = self.pane(self.active).path.clone();
+        if archive::is_virtual(&current) {
+            self.show_toast("書庫内のフォルダは登録できません", false);
+            return;
+        }
+        if !current.is_dir() {
+            return;
+        }
+        let path_text = current.to_string_lossy().into_owned();
+        let existing = self
+            .config
+            .jump_dirs
+            .iter()
+            .position(|entry| Path::new(&entry.path) == current.as_path());
+        let message = if let Some(index) = existing {
+            self.config.jump_dirs.remove(index);
+            "登録を解除しました"
+        } else {
+            let label = archive::location_name(&current);
+            self.config.jump_dirs.insert(
+                0,
+                JumpEntry {
+                    label,
+                    path: path_text,
+                },
+            );
+            "現在のフォルダを登録しました"
+        };
+        let _ = config::save_config(&self.config);
+        let mut rebuilt = self.build_menu(MenuKind::Favorites);
+        rebuilt.selected = if rebuilt.entries.is_empty() {
+            0
+        } else {
+            rebuilt.selected.min(rebuilt.entries.len() - 1)
+        };
+        if let Some(Modal::Menu(menu)) = self.modal.as_mut() {
+            *menu = rebuilt;
+        }
+        self.show_toast(message, false);
     }
 
     fn open_jump(&mut self, side: Side) {
-        let path = self.pane(side).path.to_string_lossy().into_owned();
+        let base = archive::real_anchor(&self.pane(side).path).unwrap_or_else(|| self.home.clone());
+        let path = base.to_string_lossy().into_owned();
         self.open_modal(Modal::Jump {
             input: path,
             error: None,
@@ -1087,6 +1488,10 @@ impl SpearmintApp {
     }
 
     fn open_new_folder(&mut self) {
+        if archive::is_virtual(&self.active_pane().path) {
+            self.show_toast("書庫内は読み取り専用です", false);
+            return;
+        }
         self.open_modal(Modal::Prompt {
             kind: PromptKind::NewFolder,
             value: "新しいフォルダ".to_owned(),
@@ -1108,6 +1513,10 @@ impl SpearmintApp {
     }
 
     fn open_delete(&mut self) {
+        if archive::is_virtual(&self.active_pane().path) {
+            self.show_toast("書庫内は読み取り専用です", false);
+            return;
+        }
         let targets = self.active_pane().targets();
         if targets.is_empty() {
             self.show_toast("ゴミ箱へ移動する項目がありません", false);
@@ -1125,18 +1534,83 @@ impl SpearmintApp {
             self.show_toast("フォルダは閲覧できません", false);
             return;
         }
-        match fs::preview_file(&entry.path) {
-            Ok(preview) => {
-                self.open_modal(Modal::Preview {
-                    path: entry.path,
-                    preview,
-                });
-            }
-            Err(err) => self.show_alert("閲覧できません", err),
+        self.open_viewer(entry.path, entry.name);
+    }
+
+    fn open_viewer(&mut self, path: PathBuf, name: String) {
+        self.viewer_seq = self.viewer_seq.wrapping_add(1).max(1);
+        let request_id = self.viewer_seq;
+        let viewer = ViewerState {
+            path: path.clone(),
+            name,
+            request_id,
+            content: ViewerContent::Loading,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+            scroll_dirty: false,
+            scroll_to_bottom: false,
+            fit: true,
+            zoom: 1.0,
+            fit_scale: 0.0,
+            view_height: 0.0,
+        };
+        self.open_modal(Modal::Viewer(viewer));
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        thread::spawn(move || {
+            let result = fs::preview_file(&path);
+            let _ = tx.send(AppEvent::ViewerReady { request_id, result });
+            ctx.request_repaint();
+        });
+    }
+
+    fn handle_viewer_ready(&mut self, request_id: u64, result: Result<Preview, String>) {
+        let ctx = self.ctx.clone();
+        let Some(Modal::Viewer(viewer)) = self.modal.as_mut() else {
+            return;
+        };
+        if viewer.request_id != request_id {
+            return;
         }
+        let content = match result {
+            Ok(Preview::Text(text)) => ViewerContent::Text(text),
+            Ok(Preview::Binary(binary)) => ViewerContent::Binary(binary),
+            Ok(Preview::Image(image)) => {
+                let color = egui::ColorImage::from_rgba_unmultiplied(
+                    [image.width as usize, image.height as usize],
+                    &image.pixels,
+                );
+                let texture = ctx.load_texture(
+                    format!("spearmint-viewer-{request_id}"),
+                    color,
+                    egui::TextureOptions::LINEAR,
+                );
+                ViewerContent::Image(ViewerImage {
+                    texture,
+                    width: image.width as usize,
+                    height: image.height as usize,
+                    file_size: image.size,
+                    format: image.format,
+                })
+            }
+            Err(err) => ViewerContent::Failed(err),
+        };
+        viewer.content = content;
+        viewer.scroll_x = 0.0;
+        viewer.scroll_y = 0.0;
+        viewer.scroll_dirty = true;
+        viewer.scroll_to_bottom = false;
+        viewer.fit = true;
+        viewer.zoom = 1.0;
+        viewer.fit_scale = 0.0;
+        self.ctx.request_repaint();
     }
 
     fn do_edit(&mut self) {
+        if archive::is_virtual(&self.active_pane().path) {
+            self.show_toast("書庫内は読み取り専用です（閲覧は V / Enter）", false);
+            return;
+        }
         let Some(entry) = self.active_pane().current_real().cloned() else {
             self.show_toast("編集する項目がありません", false);
             return;
@@ -1160,6 +1634,14 @@ impl SpearmintApp {
     fn do_transfer(&mut self, op: TransferOp) {
         if self.active_job.is_some() {
             self.show_toast("別の転送が完了するまでお待ちください", true);
+            return;
+        }
+        if archive::is_virtual(&self.active_pane().path) {
+            self.show_toast("書庫内の項目はコピー・移動できません", false);
+            return;
+        }
+        if archive::is_virtual(&self.pane(self.active.other()).path) {
+            self.show_toast("書庫内へはコピー・移動できません", false);
             return;
         }
         let sources = self.active_pane().targets();
@@ -2038,23 +2520,103 @@ impl SpearmintApp {
                 i.consume_key(Modifiers::NONE, Key::Tab);
                 i.consume_key(Modifiers::SHIFT, Key::Tab);
             });
-            self.active = self.active.other();
+            self.switch_pane();
             return;
         }
 
-        let (up, down, page_up, page_down, home, end, enter, backspace, space) = ctx.input(|i| {
-            (
-                i.key_pressed(Key::ArrowUp),
-                i.key_pressed(Key::ArrowDown),
-                i.key_pressed(Key::PageUp),
-                i.key_pressed(Key::PageDown),
-                i.key_pressed(Key::Home),
-                i.key_pressed(Key::End),
-                i.key_pressed(Key::Enter),
-                i.key_pressed(Key::Backspace),
-                i.key_pressed(Key::Space),
-            )
-        });
+        // AFX-style modifier arrows: Alt+Left/Right = history, Alt+Up/Down = page.
+        if ctx.input_mut(|i| i.consume_key(Modifiers::ALT, Key::ArrowLeft)) {
+            self.go_back(self.active);
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::ALT, Key::ArrowRight)) {
+            self.go_forward(self.active);
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::ALT, Key::ArrowUp)) {
+            self.pane_mut(self.active).move_page(-1.0);
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::ALT, Key::ArrowDown)) {
+            self.pane_mut(self.active).move_page(1.0);
+            return;
+        }
+
+        // Enter variants (must be checked before plain Enter).
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter)) {
+            self.open_external_current(self.active);
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::Enter)) {
+            self.open_in_other_pane(self.active);
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::Backspace)) {
+            self.exit_virtual(self.active);
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::Space)) {
+            self.pane_mut(self.active).mark_current_and_move(-1);
+            return;
+        }
+
+        // AFX-style single-key commands.
+        if ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::A)) {
+            self.pane_mut(self.active).invert_marks(true);
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::A)) {
+            self.pane_mut(self.active).invert_marks(false);
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::H)) {
+            self.open_history();
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::J)) {
+            self.open_favorites();
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::L)) {
+            self.open_places();
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::C)) {
+            self.do_transfer(TransferOp::Copy);
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::M)) {
+            self.do_transfer(TransferOp::Move);
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::R)) {
+            self.start_rename();
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::D)) {
+            self.open_delete();
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::K)) {
+            self.open_new_folder();
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::E)) {
+            self.do_edit();
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::V)) {
+            self.do_preview();
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Q)) {
+            self.open_quit();
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Semicolon)) {
+            self.toggle_current_favorite();
+            return;
+        }
 
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             let pane = self.pane_mut(self.active);
@@ -2064,6 +2626,15 @@ impl SpearmintApp {
             }
         }
 
+        // AFX: Left goes to the parent, Right moves to the opposite pane.
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowLeft)) {
+            self.go_up(self.active);
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowRight)) {
+            self.switch_pane();
+            return;
+        }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) {
             self.pane_mut(self.active).move_cursor(-1);
             return;
@@ -2081,8 +2652,7 @@ impl SpearmintApp {
             return;
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Home)) {
-            let pane = self.pane_mut(self.active);
-            pane.set_cursor(0);
+            self.pane_mut(self.active).set_cursor(0);
             return;
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::End)) {
@@ -2102,12 +2672,9 @@ impl SpearmintApp {
             return;
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Space)) {
-            self.pane_mut(self.active).mark_current_and_advance();
+            self.pane_mut(self.active).mark_current_and_move(1);
             return;
         }
-        let _ = (
-            up, down, page_up, page_down, home, end, enter, backspace, space,
-        );
 
         // Type-to-select (including text committed by a Japanese IME).
         if self
@@ -2174,8 +2741,18 @@ impl SpearmintApp {
             self.request_close_modal(ctx);
             return;
         }
+
+        if self.handle_viewer_keys(ctx) {
+            self.modal = None;
+            return;
+        }
+        if let Some(action) = self.handle_menu_keys(ctx) {
+            self.perform_modal_action(action, ctx);
+            return;
+        }
+        self.handle_help_keys(ctx);
+
         let mut action: Option<ModalAction> = None;
-        let active_side = self.active;
         if let Some(modal) = self.modal.as_ref() {
             match modal {
                 Modal::Editor { .. } => {
@@ -2198,7 +2775,12 @@ impl SpearmintApp {
                         action = Some(ModalAction::SubmitPattern);
                     }
                 }
-                Modal::Alert { .. } | Modal::Help | Modal::Preview { .. } => {
+                Modal::Alert { .. } => {
+                    if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+                        action = Some(ModalAction::Close);
+                    }
+                }
+                Modal::Help { .. } => {
                     if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
                         action = Some(ModalAction::Close);
                     }
@@ -2216,30 +2798,6 @@ impl SpearmintApp {
                         action = Some(ModalAction::ToggleScanlines);
                     } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
                         action = Some(ModalAction::Close);
-                    }
-                }
-                Modal::Places { places } => {
-                    let active = active_side;
-                    for (index, key) in [
-                        Key::Num1,
-                        Key::Num2,
-                        Key::Num3,
-                        Key::Num4,
-                        Key::Num5,
-                        Key::Num6,
-                        Key::Num7,
-                        Key::Num8,
-                        Key::Num9,
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
-                        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, key)) {
-                            if let Some(place) = places.get(index) {
-                                action = Some(ModalAction::GotoPlace(place.path.clone(), active));
-                            }
-                            break;
-                        }
                     }
                 }
                 Modal::Conflict { .. } => {
@@ -2268,20 +2826,268 @@ impl SpearmintApp {
         }
     }
 
+    /// Returns true when the viewer should be closed.
+    fn handle_viewer_keys(&mut self, ctx: &egui::Context) -> bool {
+        let Some(Modal::Viewer(viewer)) = self.modal.as_mut() else {
+            return false;
+        };
+        if ctx.input_mut(|i| {
+            i.consume_key(Modifiers::NONE, Key::V) || i.consume_key(Modifiers::NONE, Key::Q)
+        }) {
+            return true;
+        }
+        let image = matches!(viewer.content, ViewerContent::Image(_));
+        let line = 19.0;
+        let column = 32.0;
+        let page = (viewer.view_height * 0.8).max(120.0);
+        let mut moved = false;
+
+        if image {
+            let zoom_in = ctx.input_mut(|i| {
+                i.consume_key(Modifiers::NONE, Key::Plus)
+                    || i.consume_key(Modifiers::NONE, Key::Equals)
+            });
+            let zoom_out = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Minus));
+            let fit = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::OpenBracket));
+            let actual = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::CloseBracket));
+            if fit {
+                viewer.set_fit();
+                return false;
+            }
+            if actual {
+                viewer.set_actual();
+                return false;
+            }
+            if zoom_in {
+                viewer.zoom_in();
+                return false;
+            }
+            if zoom_out {
+                viewer.zoom_out();
+                return false;
+            }
+            if viewer.fit {
+                return false;
+            }
+        }
+
+        if ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::G))
+            || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::End))
+        {
+            viewer.scroll_to_bottom = true;
+            moved = true;
+        } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::G))
+            || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Home))
+        {
+            viewer.scroll_y = 0.0;
+            viewer.scroll_x = 0.0;
+            viewer.scroll_to_bottom = false;
+            moved = true;
+        } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::PageUp)) {
+            viewer.scroll_y = (viewer.scroll_y - page).max(0.0);
+            viewer.scroll_to_bottom = false;
+            moved = true;
+        } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::PageDown)) {
+            viewer.scroll_y += page;
+            viewer.scroll_to_bottom = false;
+            moved = true;
+        } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp))
+            || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::K))
+        {
+            viewer.scroll_y = (viewer.scroll_y - line).max(0.0);
+            viewer.scroll_to_bottom = false;
+            moved = true;
+        } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown))
+            || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::J))
+        {
+            viewer.scroll_y += line;
+            viewer.scroll_to_bottom = false;
+            moved = true;
+        } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowLeft))
+            || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::H))
+        {
+            viewer.scroll_x = (viewer.scroll_x - column).max(0.0);
+            viewer.scroll_to_bottom = false;
+            moved = true;
+        } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowRight))
+            || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::L))
+        {
+            viewer.scroll_x += column;
+            viewer.scroll_to_bottom = false;
+            moved = true;
+        }
+        if moved {
+            viewer.scroll_dirty = true;
+        }
+        false
+    }
+
+    fn handle_menu_keys(&mut self, ctx: &egui::Context) -> Option<ModalAction> {
+        let Some(Modal::Menu(menu)) = self.modal.as_mut() else {
+            return None;
+        };
+        let len = menu.entries.len();
+        let mut jump = false;
+        let mut toggle = false;
+        if len > 0 {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) {
+                menu.selected = if menu.selected == 0 {
+                    len - 1
+                } else {
+                    menu.selected - 1
+                };
+            } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) {
+                menu.selected = (menu.selected + 1) % len;
+            } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Home)) {
+                menu.selected = 0;
+            } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::End)) {
+                menu.selected = len - 1;
+            }
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter))
+            && menu.entries.get(menu.selected).is_some()
+        {
+            jump = true;
+        }
+        if menu.kind == MenuKind::Favorites
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Space))
+        {
+            toggle = true;
+        }
+        let numeric_keys = [
+            (Key::Num0, 0usize),
+            (Key::Num1, 1),
+            (Key::Num2, 2),
+            (Key::Num3, 3),
+            (Key::Num4, 4),
+            (Key::Num5, 5),
+            (Key::Num6, 6),
+            (Key::Num7, 7),
+            (Key::Num8, 8),
+            (Key::Num9, 9),
+        ];
+        for (key, index) in numeric_keys {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, key)) {
+                if index < len {
+                    menu.selected = index;
+                    jump = true;
+                }
+                break;
+            }
+        }
+        if toggle {
+            return Some(ModalAction::ToggleFavorite);
+        }
+        if jump {
+            let entry = menu.entries.get(menu.selected)?;
+            return Some(ModalAction::GotoLocation(
+                entry.path.clone(),
+                menu.active_side,
+            ));
+        }
+        None
+    }
+
+    fn handle_help_keys(&mut self, ctx: &egui::Context) {
+        let Some(Modal::Help {
+            scroll_y,
+            scroll_dirty,
+            scroll_to_bottom,
+        }) = self.modal.as_mut()
+        else {
+            return;
+        };
+        let page = 300.0;
+        let line = 20.0;
+        let mut moved = false;
+        if ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::G))
+            || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::End))
+        {
+            *scroll_to_bottom = true;
+        } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::G))
+            || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Home))
+        {
+            *scroll_y = 0.0;
+            *scroll_to_bottom = false;
+            moved = true;
+        } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::PageUp)) {
+            *scroll_y = (*scroll_y - page).max(0.0);
+            *scroll_to_bottom = false;
+            moved = true;
+        } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::PageDown)) {
+            *scroll_y += page;
+            *scroll_to_bottom = false;
+            moved = true;
+        } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) {
+            *scroll_y = (*scroll_y - line).max(0.0);
+            *scroll_to_bottom = false;
+            moved = true;
+        } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) {
+            *scroll_y += line;
+            *scroll_to_bottom = false;
+            moved = true;
+        }
+        if moved {
+            *scroll_dirty = true;
+        }
+    }
+
     fn open_current(&mut self, side: Side) {
         let Some(entry) = self.pane(side).current().cloned() else {
             return;
         };
         self.active = side;
+        self.open_entry(side, &entry);
+    }
+
+    fn open_entry(&mut self, side: Side, entry: &Entry) {
         if entry.is_parent() {
             self.go_up(side);
         } else if entry.is_dir_like() {
-            self.navigate(side, entry.path, None);
-        } else {
-            match fs::open_path(&entry.path) {
-                Ok(()) => {}
-                Err(err) => self.show_alert("開けません", err),
+            self.navigate(side, entry.path.clone(), None);
+        } else if !archive::is_virtual(&entry.path) {
+            if let Some(root) = archive::archive_root(&entry.path) {
+                self.navigate(side, root, None);
+            } else {
+                self.open_viewer(entry.path.clone(), entry.name.clone());
             }
+        } else {
+            self.open_viewer(entry.path.clone(), entry.name.clone());
+        }
+    }
+
+    fn open_external_current(&mut self, side: Side) {
+        let Some(entry) = self.pane(side).current_real().cloned() else {
+            return;
+        };
+        self.active = side;
+        if archive::is_virtual(&entry.path) {
+            self.show_toast("書庫内の項目は関連付けアプリで開けません", false);
+            return;
+        }
+        match fs::open_path(&entry.path) {
+            Ok(()) => {}
+            Err(err) => self.show_toast(err, true),
+        }
+    }
+
+    fn open_in_other_pane(&mut self, side: Side) {
+        let Some(entry) = self.pane(side).current_real().cloned() else {
+            return;
+        };
+        let other = side.other();
+        let target = if entry.is_parent() || entry.is_dir_like() {
+            Some(entry.path.clone())
+        } else if !archive::is_virtual(&entry.path) {
+            archive::archive_root(&entry.path)
+        } else {
+            None
+        };
+        if let Some(target) = target {
+            self.active = side;
+            self.request_listing(other, target, LoadPurpose::Navigate { select: None });
+        } else {
+            self.open_viewer(entry.path, entry.name);
         }
     }
 
@@ -2322,6 +3128,14 @@ impl SpearmintApp {
                 ui.label(
                     RichText::new("X68000-STYLE DUAL FILER")
                         .font(display_font(8.0))
+                        .color(p.text_dim),
+                );
+            }
+            if ui.available_width() > 600.0 {
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("H 履歴  J 登録先  L 場所")
+                        .font(body_font(10.5))
                         .color(p.text_dim),
                 );
             }
@@ -2383,7 +3197,10 @@ impl SpearmintApp {
                     44.0,
                     p,
                 );
-                if places.on_hover_text("ホーム / ボリュームを開く").clicked() {
+                if places
+                    .on_hover_text("場所 / ボリュームへジャンプ (L)")
+                    .clicked()
+                {
                     actions.push(TopAction::Places);
                 }
                 let swap = button(
@@ -2557,7 +3374,12 @@ impl SpearmintApp {
     fn drop_target_side(&self, ctx: &egui::Context) -> Option<Side> {
         let dragging = ctx.input(|i| !i.raw.hovered_files.is_empty());
         if dragging {
-            Some(self.pane_under_pointer(ctx).unwrap_or(self.active))
+            let side = self.pane_under_pointer(ctx).unwrap_or(self.active);
+            if archive::is_virtual(&self.pane(side).path) {
+                None
+            } else {
+                Some(side)
+            }
         } else {
             None
         }
@@ -2579,6 +3401,13 @@ impl SpearmintApp {
         }
         let target = self.pane_under_pointer(ctx).unwrap_or(self.active);
         let dest = self.pane(target).path.clone();
+        if archive::is_virtual(&dest) {
+            self.show_toast("書庫内へはコピーできません", false);
+            return;
+        }
+        if dropped.iter().any(|path| archive::is_virtual(path)) {
+            return;
+        }
         self.begin_transfer_flow(TransferOp::Copy, dropped, dest, None);
     }
 }
@@ -2688,7 +3517,7 @@ fn draw_pane(
         up_enabled,
         p,
     );
-    if up.on_hover_text("親フォルダーへ (Backspace)").clicked() {
+    if up.on_hover_text("親フォルダーへ (← / Backspace)").clicked() {
         actions.push(PaneAction::Up(side));
     }
     let refresh = rect_button(
@@ -2723,7 +3552,7 @@ fn draw_pane(
         painter.rect_filled(path_rect, 0.0, p.row_hover);
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
-    let path_text = pane.path.to_string_lossy().into_owned();
+    let path_text = archive::display_location(&pane.path);
     let path_font = body_font(12.0);
     let shown_path = elide_start(
         ui,
@@ -2909,6 +3738,14 @@ fn draw_pane(
             free_text,
             footer_font,
             p.text_muted,
+        );
+    } else if archive::is_virtual(&pane.path) {
+        painter.text(
+            Pos2::new(footer.right() - 10.0, footer_y),
+            Align2::RIGHT_CENTER,
+            "書庫内 ・ 読み取り専用",
+            footer_font,
+            p.info,
         );
     }
 
@@ -3257,43 +4094,32 @@ impl SpearmintApp {
         }
     }
 
-    fn open_entry(&mut self, side: Side, entry: &Entry) {
-        if entry.is_parent() {
-            self.go_up(side);
-        } else if entry.is_dir_like() {
-            self.navigate(side, entry.path.clone(), None);
-        } else {
-            match fs::open_path(&entry.path) {
-                Ok(()) => {}
-                Err(err) => self.show_alert("開けません", err),
-            }
-        }
-    }
-
-    fn handle_menu_command(&mut self, cmd: MenuCmd, ctx: &egui::Context) {
+    fn handle_menu_command(&mut self, cmd: ContextCmd, ctx: &egui::Context) {
         match cmd {
-            MenuCmd::Open => self.open_current(self.active),
-            MenuCmd::View => self.do_preview(),
-            MenuCmd::Edit => self.do_edit(),
-            MenuCmd::Rename => self.start_rename(),
-            MenuCmd::Copy => self.do_transfer(TransferOp::Copy),
-            MenuCmd::Move => self.do_transfer(TransferOp::Move),
-            MenuCmd::Delete => self.open_delete(),
-            MenuCmd::CopyPath => {
-                let targets = self.active_pane().targets();
+            ContextCmd::Open => self.open_current(self.active),
+            ContextCmd::View => self.do_preview(),
+            ContextCmd::Edit => self.do_edit(),
+            ContextCmd::OpenExternal => self.open_external_current(self.active),
+            ContextCmd::Rename => self.start_rename(),
+            ContextCmd::Copy => self.do_transfer(TransferOp::Copy),
+            ContextCmd::Move => self.do_transfer(TransferOp::Move),
+            ContextCmd::Delete => self.open_delete(),
+            ContextCmd::CopyPath => {
+                let pane = self.active_pane();
+                let targets = pane.targets();
                 let text = if targets.is_empty() {
-                    self.active_pane().path.to_string_lossy().into_owned()
+                    archive::display_location(&pane.path)
                 } else {
                     targets
                         .iter()
-                        .map(|p| p.to_string_lossy().into_owned())
+                        .map(|path| archive::display_location(path))
                         .collect::<Vec<_>>()
                         .join("\n")
                 };
                 ctx.copy_text(text);
                 self.show_toast("パスをコピーしました", false);
             }
-            MenuCmd::Reveal => {
+            ContextCmd::Reveal => {
                 let Some(entry) = self.active_pane().current_real().cloned() else {
                     return;
                 };
@@ -3352,11 +4178,12 @@ impl SpearmintApp {
             ModalAction::SetTheme(theme) => self.set_theme(theme),
             ModalAction::ToggleHidden => self.toggle_hidden(),
             ModalAction::ToggleScanlines => self.toggle_scanlines(),
-            ModalAction::GotoPlace(path, side) => {
+            ModalAction::GotoLocation(path, side) => {
                 self.modal = None;
                 self.active = side;
                 self.navigate(side, path, None);
             }
+            ModalAction::ToggleFavorite => self.toggle_current_favorite(),
             ModalAction::ConfirmDelete => self.confirm_delete(),
             ModalAction::ConfirmQuit => {
                 self.modal = None;
@@ -3372,7 +4199,9 @@ impl SpearmintApp {
         }) else {
             return;
         };
-        match fs::resolve_jump(&input, &self.active_pane().path, &self.home) {
+        let base =
+            archive::real_anchor(&self.active_pane().path).unwrap_or_else(|| self.home.clone());
+        match fs::resolve_jump(&input, &base, &self.home) {
             Ok(JumpResult { directory, select }) => {
                 self.modal = None;
                 self.navigate(self.active, directory, select);
@@ -3509,15 +4338,15 @@ impl SpearmintApp {
         self.active = side;
         let p = self.palette;
         let entries = self.context_entries(side);
-        let menu_w = 236.0;
+        let menu_w = 292.0;
         let item_h = 27.0;
         let sep_h = 7.0;
         let padding = 8.0;
         let content_h: f32 = entries
             .iter()
             .map(|e| match e {
-                MenuEntry::Item { .. } => item_h,
-                MenuEntry::Separator => sep_h,
+                ContextItem::Item { .. } => item_h,
+                ContextItem::Separator => sep_h,
             })
             .sum();
         let total_h = content_h + padding;
@@ -3533,7 +4362,7 @@ impl SpearmintApp {
             ),
         );
 
-        let mut chosen: Option<MenuCmd> = None;
+        let mut chosen: Option<ContextCmd> = None;
         let area_response = egui::Area::new(Id::unique("spearmint-context-menu"))
             .fixed_pos(pos)
             .order(egui::Order::Foreground)
@@ -3553,7 +4382,7 @@ impl SpearmintApp {
                         ui.spacing_mut().item_spacing = Vec2::new(0.0, 0.0);
                         for entry in &entries {
                             match entry {
-                                MenuEntry::Separator => {
+                                ContextItem::Separator => {
                                     let (rect, _) = ui.allocate_exact_size(
                                         Vec2::new(menu_w, sep_h),
                                         Sense::hover(),
@@ -3566,7 +4395,7 @@ impl SpearmintApp {
                                         Stroke::new(1.0, p.line_dim),
                                     );
                                 }
-                                MenuEntry::Item { label, cmd } => {
+                                ContextItem::Item { label, cmd } => {
                                     let (rect, response) = ui.allocate_exact_size(
                                         Vec2::new(menu_w, item_h),
                                         Sense::click(),
@@ -3601,62 +4430,87 @@ impl SpearmintApp {
         }
     }
 
-    fn context_entries(&self, side: Side) -> Vec<MenuEntry> {
+    fn context_entries(&self, side: Side) -> Vec<ContextItem> {
         let pane = self.pane(side);
+        let other = self.pane(side.other());
+        let virtual_pane = archive::is_virtual(&pane.path);
+        let virtual_other = archive::is_virtual(&other.path);
+        let current_row = pane.current();
         let current = pane.current_real().cloned();
         let targets = pane.targets();
-        let file_like = current.as_ref().is_some_and(|e| {
-            matches!(e.kind, EntryKind::File | EntryKind::Symlink) && !e.is_dir_like()
+        let file_like = current.as_ref().is_some_and(|entry| !entry.is_dir_like());
+        let editable = current.as_ref().is_some_and(|entry| {
+            matches!(entry.kind, EntryKind::File | EntryKind::Symlink) && !entry.is_dir_like()
         });
-        let mut items = Vec::new();
-        if pane.current().is_some() {
-            items.push(MenuEntry::Item {
+        let mut items: Vec<ContextItem> = Vec::new();
+        let push_sep = |items: &mut Vec<ContextItem>| {
+            if !items.is_empty() && !matches!(items.last(), Some(ContextItem::Separator)) {
+                items.push(ContextItem::Separator);
+            }
+        };
+
+        if current_row.is_some() {
+            items.push(ContextItem::Item {
                 label: "開く  (Enter)".to_owned(),
-                cmd: MenuCmd::Open,
+                cmd: ContextCmd::Open,
             });
         }
         if file_like {
-            items.push(MenuEntry::Item {
-                label: "閲覧  (F3)".to_owned(),
-                cmd: MenuCmd::View,
+            items.push(ContextItem::Item {
+                label: "閲覧  (V)".to_owned(),
+                cmd: ContextCmd::View,
             });
-            items.push(MenuEntry::Item {
-                label: "編集  (F4)".to_owned(),
-                cmd: MenuCmd::Edit,
+            if editable && !virtual_pane {
+                items.push(ContextItem::Item {
+                    label: "編集  (E)".to_owned(),
+                    cmd: ContextCmd::Edit,
+                });
+            }
+        }
+        if current.is_some() && !virtual_pane {
+            items.push(ContextItem::Item {
+                label: "既定のアプリで開く  (Cmd/Ctrl+Enter)".to_owned(),
+                cmd: ContextCmd::OpenExternal,
             });
         }
-        if current.is_some() {
-            items.push(MenuEntry::Separator);
-            items.push(MenuEntry::Item {
-                label: "名前変更  (F2)".to_owned(),
-                cmd: MenuCmd::Rename,
+
+        if current.is_some() && !virtual_pane {
+            push_sep(&mut items);
+            items.push(ContextItem::Item {
+                label: "名前変更  (R)".to_owned(),
+                cmd: ContextCmd::Rename,
             });
         }
-        if !targets.is_empty() {
-            items.push(MenuEntry::Item {
-                label: "コピー  (F5)".to_owned(),
-                cmd: MenuCmd::Copy,
+        if !targets.is_empty() && !virtual_pane && !virtual_other {
+            push_sep(&mut items);
+            items.push(ContextItem::Item {
+                label: "コピー  (C)".to_owned(),
+                cmd: ContextCmd::Copy,
             });
-            items.push(MenuEntry::Item {
-                label: "移動  (F6)".to_owned(),
-                cmd: MenuCmd::Move,
-            });
-            items.push(MenuEntry::Item {
-                label: "ゴミ箱へ  (F8)".to_owned(),
-                cmd: MenuCmd::Delete,
+            items.push(ContextItem::Item {
+                label: "移動  (M)".to_owned(),
+                cmd: ContextCmd::Move,
             });
         }
-        if !targets.is_empty() || current.is_some() {
-            items.push(MenuEntry::Separator);
-            items.push(MenuEntry::Item {
+        if !targets.is_empty() && !virtual_pane {
+            push_sep(&mut items);
+            items.push(ContextItem::Item {
+                label: "ゴミ箱へ  (D)".to_owned(),
+                cmd: ContextCmd::Delete,
+            });
+        }
+
+        if current_row.is_some() || !targets.is_empty() {
+            push_sep(&mut items);
+            items.push(ContextItem::Item {
                 label: "パスをコピー".to_owned(),
-                cmd: MenuCmd::CopyPath,
+                cmd: ContextCmd::CopyPath,
             });
         }
-        if current.is_some() {
-            items.push(MenuEntry::Item {
+        if current.is_some() && !virtual_pane {
+            items.push(ContextItem::Item {
                 label: reveal_label().to_owned(),
-                cmd: MenuCmd::Reveal,
+                cmd: ContextCmd::Reveal,
             });
         }
         items
@@ -3664,15 +4518,16 @@ impl SpearmintApp {
 }
 
 #[derive(Clone, Debug)]
-enum MenuEntry {
-    Item { label: String, cmd: MenuCmd },
+enum ContextItem {
+    Item { label: String, cmd: ContextCmd },
     Separator,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MenuCmd {
+enum ContextCmd {
     Open,
     View,
+    OpenExternal,
     Edit,
     Rename,
     Copy,
@@ -3716,7 +4571,6 @@ impl SpearmintApp {
         let show_hidden = self.show_hidden;
         let scanlines = self.scanlines;
         let current_theme = self.theme;
-        let active_side = self.active;
         let progress = self.transfer_progress.clone();
         let cancel_requested = self.active_job.as_ref().is_some_and(|j| j.cancel_requested);
 
@@ -3791,7 +4645,18 @@ impl SpearmintApp {
                         bottom: 16,
                     })
                     .show(ui, |ui| match &mut modal {
-                        Modal::Help => draw_help(ui, &p, max_content_h),
+                        Modal::Help {
+                            scroll_y,
+                            scroll_dirty,
+                            scroll_to_bottom,
+                        } => draw_help(
+                            ui,
+                            &p,
+                            max_content_h,
+                            scroll_y,
+                            scroll_dirty,
+                            scroll_to_bottom,
+                        ),
                         Modal::Settings => draw_settings(
                             ui,
                             &p,
@@ -3800,11 +4665,7 @@ impl SpearmintApp {
                             current_theme,
                             &mut action,
                         ),
-                        Modal::Places { places } => {
-                            if let Some(place) = draw_places(ui, &p, places, max_content_h) {
-                                action = Some(ModalAction::GotoPlace(place.path, active_side));
-                            }
-                        }
+                        Modal::Menu(menu) => draw_menu(ui, &p, menu, max_content_h, &mut action),
                         Modal::Jump {
                             input,
                             error,
@@ -3835,8 +4696,8 @@ impl SpearmintApp {
                             cancel_requested,
                             &mut action,
                         ),
-                        Modal::Preview { path, preview } => {
-                            draw_preview(ui, &p, path, preview, max_content_h, &mut action)
+                        Modal::Viewer(viewer) => {
+                            draw_viewer(ui, &p, viewer, max_content_h, &mut action)
                         }
                         Modal::Editor {
                             path,
@@ -3896,113 +4757,182 @@ fn dialog_button(ui: &mut Ui, label: &str, kind: BtnKind, p: &Palette) -> bool {
     .clicked()
 }
 
-const HELP_SECTIONS: [(&str, &[(&str, &str)]); 6] = [
+const HELP_SECTIONS: [(&str, &[(&str, &str)]); 8] = [
     (
-        "移動",
+        "移動・ジャンプ",
         &[
             ("↑ / ↓", "カーソルを移動"),
             ("PgUp / PgDn", "ページ単位で移動"),
             ("Home / End", "先頭 / 末尾へ"),
-            ("Tab", "左右のペインを切り替え"),
-            ("Enter", "フォルダを開く / ファイルを開く"),
-            ("Backspace", "親フォルダへ"),
+            ("← / Backspace", "親フォルダへ（書庫内は上の階層へ）"),
+            ("→ / Tab", "もう一方のペインへ"),
+            ("Enter", "フォルダ・書庫を開く / ファイルを閲覧"),
+            ("Cmd/Ctrl+Enter", "既定のアプリで開く"),
+            ("Shift+Enter", "フォルダ・書庫を反対側のペインで開く"),
+            ("Shift+Backspace", "書庫から出る"),
+            ("H / J / L", "履歴 / 登録先 / 場所へジャンプ"),
+            ("Alt+← / →", "履歴を戻る / 進む"),
+            ("Alt+↑ / ↓", "ページ単位で移動"),
             ("Cmd/Ctrl+L", "パスを入力して移動"),
             ("Cmd/Ctrl+W", "ウインドウを閉じる"),
             ("Cmd/Ctrl+Shift+X", "左右のペインを入れ替え"),
         ],
     ),
     (
-        "選択",
+        "マーク",
         &[
-            ("Space", "マークして次へ"),
+            ("Space / Shift+Space", "マークして次へ / 前へ"),
+            ("A / Shift+A", "ファイル / フォルダも含めマーク反転"),
+            ("Cmd/Ctrl+A", "表示中の項目をすべてマーク"),
             ("Cmd/Ctrl+クリック", "マークを追加・解除"),
             ("Shift+クリック", "範囲をマーク"),
-            ("Cmd/Ctrl+A", "表示中の項目をすべてマーク"),
             ("Esc", "マークを解除"),
             ("F9", "パターンでマーク（*.png など）"),
         ],
     ),
     (
-        "ファイル操作",
+        "AFX 操作キー",
         &[
+            ("C / M", "反対側へコピー / 移動"),
+            ("R", "名前を変更"),
+            ("D", "ゴミ箱へ移動"),
+            ("K", "新しいフォルダ"),
+            ("E", "編集（UTF-8）"),
+            ("V", "内蔵ビューアで開く"),
+            ("Q", "終了"),
+            (";", "現在のフォルダを登録先に追加・解除"),
+        ],
+    ),
+    (
+        "F キー",
+        &[
+            ("F1", "ヘルプ"),
             ("F2", "名前を変更"),
-            ("F3", "閲覧（テキスト / バイナリ）"),
-            ("F4", "編集（UTF-8）"),
-            ("F5 / F6", "反対側のペインへコピー / 移動"),
+            ("F3", "内蔵ビューア"),
+            ("F4", "編集"),
+            ("F5 / F6", "反対側へコピー / 移動"),
             ("F7", "新しいフォルダ"),
             ("F8", "ゴミ箱へ移動"),
+            ("F9", "パターンでマーク"),
             ("F10", "終了"),
         ],
     ),
     (
-        "表示",
+        "書庫（仮想フォルダ）",
         &[
-            ("Cmd/Ctrl+R", "再読み込み"),
-            ("Cmd/Ctrl+Shift+H", "隠しファイルの表示切替"),
-            ("列見出し", "クリックで並べ替え"),
-            ("文字を入力", "名前の先頭一致で選択（日本語 IME 対応）"),
-            ("Cmd/Ctrl+,", "設定"),
+            ("Enter", "zip / 7z / tar / tar.gz を開く"),
+            ("← / →", "書庫内の親へ / 反対側のペインへ"),
+            ("Shift+Backspace", "書庫から出る"),
+            ("V / Enter", "書庫内のテキスト・画像を閲覧"),
+            ("Shift+Enter", "書庫を反対側のペインで開く"),
         ],
     ),
     (
-        "マウス",
+        "ビューア",
         &[
-            ("ダブルクリック", "開く"),
-            ("右クリック", "コンテキストメニュー"),
-            ("ファイルをドロップ", "ペインへコピー"),
-            ("列見出し", "名前 / サイズ / 日時で並べ替え"),
+            ("V / Q / Esc", "閉じる"),
+            ("H J K L / 矢印", "テキスト: スクロール・画像: 移動"),
+            ("PgUp / PgDn", "ページ単位でスクロール"),
+            ("G / Shift+G", "先頭 / 末尾へ"),
+            ("+ / -", "画像を拡大・縮小"),
+            ("[ / ]", "画像をフィット / 100% 表示"),
         ],
     ),
     (
         "ダイアログ",
         &[
+            ("↑ / ↓", "メニューの選択"),
+            ("Enter / 0〜9", "選択中の項目 / 数字の位置へ移動"),
+            ("Space", "登録先メニューで現在のフォルダを登録・解除"),
             ("Esc", "閉じる / キャンセル"),
             ("O / S", "同名項目を上書き / スキップ"),
             ("Y", "ゴミ箱へ移動・終了の確認"),
-            ("1 / 2 / 3", "テーマ切替（設定・場所）"),
-            ("H / C", "隠しファイル / スキャンライン"),
+            ("1 / 2 / 3", "テーマ切替（設定）"),
+            ("H / C", "隠しファイル / スキャンライン（設定）"),
             ("Enter", "パス・名前・パターンを確定"),
+        ],
+    ),
+    (
+        "表示・その他",
+        &[
+            ("Cmd/Ctrl+R", "再読み込み"),
+            ("Cmd/Ctrl+Shift+H", "隠しファイルの表示切替"),
+            ("Cmd/Ctrl+,", "設定"),
+            ("Cmd/Ctrl+S", "編集中のテキストを保存"),
+            ("列見出し", "クリックで並べ替え"),
+            (
+                "文字を入力",
+                "未割り当ての文字で先頭一致選択（日本語 IME 対応）",
+            ),
+            ("ダブルクリック", "開く / 書庫を開く / 閲覧"),
+            ("ファイルをドロップ", "ペインへコピー"),
         ],
     ),
 ];
 
-fn draw_help(ui: &mut Ui, p: &Palette, max_h: f32) {
-    ScrollArea::vertical()
+fn draw_help(
+    ui: &mut Ui,
+    p: &Palette,
+    max_h: f32,
+    scroll_y: &mut f32,
+    scroll_dirty: &mut bool,
+    scroll_to_bottom: &mut bool,
+) {
+    let mut scroll = ScrollArea::vertical()
         .id_salt("help-scroll")
         .max_height(max_h)
-        .auto_shrink([false, true])
-        .show(ui, |ui| {
-            ui.label(
-                RichText::new("キーボードだけで、速く。")
-                    .font(display_font(12.0))
-                    .color(p.accent),
-            );
-            ui.add_space(8.0);
-            for (section, rows) in HELP_SECTIONS {
-                ui.label(RichText::new(section).font(body_font(12.0)).color(p.mark));
-                ui.add_space(3.0);
-                for &(key, desc) in rows {
-                    ui.horizontal(|ui| {
-                        ui.add_sized(
-                            [172.0, 19.0],
-                            egui::Label::new(
-                                RichText::new(key).font(mono_font(11.0)).color(p.accent),
-                            )
-                            .truncate(),
-                        );
-                        ui.add(egui::Label::new(
-                            RichText::new(desc).font(body_font(12.0)).color(p.text),
-                        ));
-                    });
-                }
-                ui.add_space(10.0);
+        .auto_shrink([false, false]);
+    if *scroll_dirty {
+        scroll = scroll.vertical_scroll_offset(*scroll_y);
+    }
+    let output = scroll.show(ui, |ui| {
+        ui.label(
+            RichText::new("キーボードだけで、速く。")
+                .font(display_font(12.0))
+                .color(p.accent),
+        );
+        ui.label(
+            RichText::new("↑↓ / PgUp・PgDn: スクロール ・ Enter / Esc: 閉じる")
+                .font(body_font(10.5))
+                .color(p.text_muted),
+        );
+        ui.add_space(8.0);
+        for (section, rows) in HELP_SECTIONS {
+            ui.label(RichText::new(section).font(body_font(12.0)).color(p.mark));
+            ui.add_space(3.0);
+            for &(key, desc) in rows {
+                ui.horizontal(|ui| {
+                    ui.add_sized(
+                        [172.0, 19.0],
+                        egui::Label::new(
+                            RichText::new(key).font(mono_font(11.0)).color(p.accent),
+                        )
+                        .truncate(),
+                    );
+                    ui.add(egui::Label::new(
+                        RichText::new(desc).font(body_font(12.0)).color(p.text),
+                    ));
+                });
             }
-            ui.label(
-                RichText::new("Mac では F キーを押すとき、Fn キーも一緒に押します。")
-                    .font(body_font(11.0))
-                    .color(p.text_muted),
-            );
-        });
+            ui.add_space(10.0);
+        }
+        ui.label(
+            RichText::new(
+                "Mac では F キーを押すとき、Fn キーも一緒に押します。書庫内の項目は読み取り専用です。",
+            )
+            .font(body_font(11.0))
+            .color(p.text_muted),
+        );
+    });
+    if *scroll_to_bottom {
+        *scroll_y = (output.content_size.y - output.inner_rect.height()).max(0.0);
+        *scroll_to_bottom = false;
+        *scroll_dirty = true;
+        ui.ctx().request_repaint();
+    } else {
+        *scroll_y = output.state.clamped_offset().y;
+        *scroll_dirty = false;
+    }
 }
 
 fn theme_chip(
@@ -4164,94 +5094,199 @@ fn draw_settings(
     });
 }
 
-fn place_row(ui: &mut Ui, place: &Place, index: usize, p: &Palette) -> egui::Response {
-    let width = ui.available_width();
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 42.0), Sense::click());
-    let hovered = response.hovered();
-    let bg = if hovered { p.row_hover } else { p.panel };
-    let painter = ui.painter().with_clip_rect(rect);
-    painter.rect_filled(rect, 0.0, bg);
-    painter.line_segment(
-        [rect.left_bottom(), rect.right_bottom()],
-        Stroke::new(1.0, p.line_dim),
-    );
-    let icon_rect = Rect::from_center_size(
-        Pos2::new(rect.left() + 20.0, rect.center().y),
-        Vec2::new(16.0, 16.0),
-    );
-    sprites::draw_entry_icon(
-        &painter,
-        icon_rect,
-        "folder",
-        EntryKind::Directory,
-        false,
-        false,
-        bg,
-        p,
-    );
-    let label_font = body_font(13.0);
-    let path_font = body_font(10.5);
-    let max_text_w = (rect.width() - 66.0).max(20.0);
-    let label = elide_middle(ui, &place.label, &label_font, max_text_w).0;
-    let path_text = place.path.to_string_lossy();
-    let path = elide_start(ui, &path_text, &path_font, max_text_w);
-    if index < 9 {
-        painter.text(
-            Pos2::new(rect.left() + 40.0, rect.center().y),
-            Align2::LEFT_CENTER,
-            format!("{}", index + 1),
-            display_font(9.0),
-            p.text_dim,
-        );
-    }
-    painter.text(
-        Pos2::new(rect.left() + 58.0, rect.center().y - 7.0),
-        Align2::LEFT_CENTER,
-        label,
-        label_font,
-        if hovered { p.accent } else { p.text },
-    );
-    painter.text(
-        Pos2::new(rect.left() + 58.0, rect.center().y + 9.0),
-        Align2::LEFT_CENTER,
-        path,
-        path_font,
-        p.text_muted,
-    );
-    if hovered {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-    response
-}
-
-fn draw_places(ui: &mut Ui, p: &Palette, places: &[Place], max_h: f32) -> Option<Place> {
-    let mut picked = None;
+fn draw_menu(
+    ui: &mut Ui,
+    p: &Palette,
+    menu: &mut MenuModal,
+    max_h: f32,
+    action: &mut Option<ModalAction>,
+) {
     ui.label(
-        RichText::new("移動先を選んでください。1〜9 の数字キーでも移動できます。")
+        RichText::new(menu.kind.hint())
             .font(body_font(12.0))
             .color(p.text_muted),
     );
-    ui.add_space(6.0);
+    ui.add_space(4.0);
+    let entries = menu.entries.clone();
+    let selected_now = menu.selected;
+    let list_h = if menu.kind == MenuKind::Favorites {
+        (max_h - 230.0).clamp(100.0, 360.0)
+    } else {
+        (max_h - 150.0).clamp(120.0, 430.0)
+    };
+    let mut chosen: Option<(usize, PathBuf)> = None;
     ScrollArea::vertical()
-        .id_salt("places-scroll")
-        .max_height((max_h - 40.0).max(100.0))
+        .id_salt("spearmint-menu-scroll")
+        .max_height(list_h)
         .auto_shrink([false, true])
         .show(ui, |ui| {
-            if places.is_empty() {
+            if entries.is_empty() {
+                let text = match menu.kind {
+                    MenuKind::Favorites => "登録されたフォルダはまだありません。",
+                    MenuKind::History => "履歴はありません。",
+                    MenuKind::Places => "場所が見つかりません。",
+                };
                 ui.label(
-                    RichText::new("開ける場所が見つかりません。")
-                        .font(body_font(12.0))
+                    RichText::new(text)
+                        .font(body_font(13.0))
                         .color(p.text_muted),
                 );
+                return;
             }
             ui.spacing_mut().item_spacing.y = 0.0;
-            for (index, place) in places.iter().enumerate() {
-                if place_row(ui, place, index, p).clicked() {
-                    picked = Some(place.clone());
+            for (index, entry) in entries.iter().enumerate() {
+                let width = ui.available_width();
+                let (rect, response) =
+                    ui.allocate_exact_size(Vec2::new(width, 44.0), Sense::click());
+                let selected = index == selected_now;
+                let hovered = response.hovered();
+                let bg = if selected {
+                    p.accent
+                } else if hovered {
+                    p.accent_deep
+                } else {
+                    p.panel
+                };
+                let painter = ui.painter().with_clip_rect(rect);
+                painter.rect_filled(rect, 0.0, bg);
+                painter.line_segment(
+                    [rect.left_bottom(), rect.right_bottom()],
+                    Stroke::new(1.0, p.line_dim),
+                );
+                let icon_rect = Rect::from_center_size(
+                    Pos2::new(rect.left() + 24.0, rect.center().y),
+                    Vec2::new(16.0, 16.0),
+                );
+                sprites::draw_entry_icon(
+                    &painter,
+                    icon_rect,
+                    "folder",
+                    EntryKind::Directory,
+                    false,
+                    selected,
+                    bg,
+                    p,
+                );
+                let reserve = if index < 10 { 28.0 } else { 12.0 };
+                let max_w = (width - 44.0 - reserve).max(40.0);
+                let label_font = body_font(13.0);
+                let hint_font = body_font(10.5);
+                let label = elide_middle(ui, &entry.label, &label_font, max_w).0;
+                let hint = elide_start(ui, &entry.hint, &hint_font, max_w);
+                let label_color = if selected { p.on_accent } else { p.text };
+                let hint_color = if selected { p.on_accent } else { p.text_muted };
+                painter.text(
+                    Pos2::new(rect.left() + 44.0, rect.center().y - 7.0),
+                    Align2::LEFT_CENTER,
+                    label,
+                    label_font,
+                    label_color,
+                );
+                painter.text(
+                    Pos2::new(rect.left() + 44.0, rect.center().y + 9.0),
+                    Align2::LEFT_CENTER,
+                    hint,
+                    hint_font,
+                    hint_color,
+                );
+                if index < 10 {
+                    painter.text(
+                        Pos2::new(rect.right() - 14.0, rect.center().y),
+                        Align2::RIGHT_CENTER,
+                        index.to_string(),
+                        display_font(10.0),
+                        if selected { p.on_accent } else { p.accent },
+                    );
+                }
+                if hovered {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                if response.clicked() {
+                    chosen = Some((index, entry.path.clone()));
                 }
             }
         });
-    picked
+    if let Some((index, path)) = chosen {
+        menu.selected = index;
+        *action = Some(ModalAction::GotoLocation(path, menu.active_side));
+    }
+
+    if menu.kind == MenuKind::Favorites {
+        ui.add_space(8.0);
+        Frame::new()
+            .fill(p.panel_header)
+            .stroke(Stroke::new(1.0, p.line_dim))
+            .inner_margin(Margin::symmetric(12, 10))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(
+                    RichText::new("現在のフォルダ")
+                        .font(body_font(11.0))
+                        .color(p.text_muted),
+                );
+                ui.add_space(2.0);
+                if let Some(current) = &menu.current {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(current.to_string_lossy())
+                                .font(mono_font(10.5))
+                                .color(p.text),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(4.0);
+                    let label = if menu.current_registered {
+                        "登録を解除  (Space)"
+                    } else {
+                        "現在のフォルダを登録  (Space)"
+                    };
+                    if button(
+                        ui,
+                        label,
+                        &body_font(12.0),
+                        BtnKind::Normal,
+                        menu.current_registered,
+                        true,
+                        28.0,
+                        10.0,
+                        0.0,
+                        p,
+                    )
+                    .clicked()
+                    {
+                        *action = Some(ModalAction::ToggleFavorite);
+                    }
+                } else {
+                    ui.label(
+                        RichText::new("書庫内のフォルダは登録できません。")
+                            .font(body_font(12.0))
+                            .color(p.text_muted),
+                    );
+                }
+                if let Some(err) = &menu.error {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(err).font(body_font(11.5)).color(p.danger));
+                }
+            });
+    } else if let Some(err) = &menu.error {
+        ui.add_space(6.0);
+        ui.label(RichText::new(err).font(body_font(11.5)).color(p.danger));
+    }
+
+    let hint = if menu.kind == MenuKind::Favorites {
+        "↑↓: 選択 ・ Enter / 0〜9: 移動 ・ Space: 登録/解除 ・ Esc: 閉じる"
+    } else {
+        "↑↓: 選択 ・ Enter / 0〜9: 移動 ・ Esc: 閉じる"
+    };
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(hint).font(body_font(10.5)).color(p.text_dim));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if dialog_button(ui, "閉じる", BtnKind::Normal, p) {
+                *action = Some(ModalAction::Close);
+            }
+        });
+    });
 }
 
 fn draw_jump(
@@ -4678,17 +5713,37 @@ fn hex_dump(bytes: &[u8]) -> String {
     out
 }
 
-fn draw_preview(
+fn sync_viewer_scroll<R>(
+    viewer: &mut ViewerState,
+    output: &egui::scroll_area::ScrollAreaOutput<R>,
+    ctx: &egui::Context,
+) {
+    let offset = output.state.clamped_offset();
+    viewer.scroll_x = offset.x;
+    if viewer.scroll_to_bottom {
+        viewer.scroll_y = (output.content_size.y - output.inner_rect.height()).max(0.0);
+        viewer.scroll_to_bottom = false;
+        viewer.scroll_dirty = true;
+        ctx.request_repaint();
+    } else {
+        viewer.scroll_y = offset.y;
+        viewer.scroll_dirty = false;
+    }
+}
+
+fn draw_viewer(
     ui: &mut Ui,
     p: &Palette,
-    path: &Path,
-    preview: &Preview,
+    viewer: &mut ViewerState,
     max_h: f32,
     action: &mut Option<ModalAction>,
 ) {
-    let scroll_h = (max_h * 0.55).clamp(160.0, 520.0);
-    let (meta, body): (String, PreviewBody<'_>) = match preview {
-        Preview::Text(text) => {
+    let view_h = (max_h * 0.80).clamp(160.0, 500.0);
+    viewer.view_height = view_h;
+
+    let meta = match &viewer.content {
+        ViewerContent::Loading | ViewerContent::Failed(_) => String::new(),
+        ViewerContent::Text(text) => {
             let mut meta = format!("{} ・ {}", text.encoding, format_size(text.size));
             if text.truncated {
                 meta.push_str(" ・ 先頭 512 KiB のみ表示");
@@ -4696,76 +5751,281 @@ fn draw_preview(
             if text.replaced {
                 meta.push_str(" ・ 置換文字あり");
             }
-            (meta, PreviewBody::Text(text.text.as_str()))
+            meta
         }
-        Preview::Binary(binary) => {
+        ViewerContent::Binary(binary) => {
             let mut meta = format!("バイナリ ・ {}", format_size(binary.size));
             if binary.truncated {
-                meta.push_str(" ・ 先頭 512 バイトを表示");
+                meta.push_str(" ・ 先頭 512 バイト");
+            } else {
+                meta.push_str(" ・ 全体");
             }
-            (meta, PreviewBody::Hex(hex_dump(&binary.bytes)))
+            meta
         }
+        ViewerContent::Image(image) => format!(
+            "{} ・ {} × {} ・ {}",
+            image.format,
+            image.width,
+            image.height,
+            format_size(image.file_size)
+        ),
     };
+    if !meta.is_empty() {
+        ui.label(
+            RichText::new(meta)
+                .font(body_font(11.0))
+                .color(p.text_muted),
+        );
+        ui.add_space(2.0);
+    }
     ui.label(
-        RichText::new(meta)
-            .font(body_font(11.0))
-            .color(p.text_muted),
-    );
-    ui.add_space(6.0);
-    ui.label(
-        RichText::new(path.to_string_lossy())
+        RichText::new(archive::display_location(&viewer.path))
             .font(mono_font(10.5))
             .color(p.text_dim),
     );
-    ui.add_space(8.0);
+    ui.add_space(6.0);
+
     Frame::new()
         .fill(p.bg_deep)
         .stroke(Stroke::new(1.0, p.line_dim))
-        .inner_margin(Margin::same(10))
+        .inner_margin(Margin::same(8))
         .show(ui, |ui| {
-            ScrollArea::both()
-                .id_salt("preview-scroll")
-                .max_height(scroll_h)
-                .auto_shrink([false, true])
-                .show(ui, |ui| match body {
-                    PreviewBody::Text("") => {
+            let avail_w = ui.available_width();
+            let (content_rect, _) =
+                ui.allocate_exact_size(Vec2::new(avail_w, view_h), Sense::hover());
+            let mut child = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(content_rect)
+                    .layout(Layout::top_down(Align::Min)),
+            );
+            child.set_clip_rect(content_rect);
+            match &mut viewer.content {
+                ViewerContent::Loading => {
+                    child.vertical_centered(|ui| {
+                        ui.add_space((view_h / 2.0 - 12.0).max(8.0));
                         ui.label(
-                            RichText::new("（空のファイル）")
-                                .font(body_font(12.0))
-                                .color(p.text_muted),
+                            RichText::new("読み込み中…")
+                                .font(display_font(11.0))
+                                .color(p.accent),
                         );
-                    }
-                    PreviewBody::Text(text) => {
+                    });
+                }
+                ViewerContent::Failed(message) => {
+                    child.vertical_centered(|ui| {
+                        ui.add_space((view_h / 2.0 - 34.0).max(8.0));
+                        ui.label(
+                            RichText::new("閲覧できません")
+                                .font(body_font(15.0))
+                                .color(p.danger),
+                        );
+                        ui.add_space(6.0);
                         ui.add(
                             egui::Label::new(
-                                RichText::new(text).font(mono_font(12.5)).color(p.text),
+                                RichText::new(message.as_str())
+                                    .font(body_font(12.0))
+                                    .color(p.text_muted),
+                            )
+                            .wrap(),
+                        );
+                    });
+                }
+                ViewerContent::Text(text) => {
+                    let empty = text.text.is_empty();
+                    let body = text.text.clone();
+                    let mut scroll = ScrollArea::both()
+                        .id_salt("viewer-text-scroll")
+                        .auto_shrink([false, false])
+                        .max_height(view_h);
+                    let dirty = viewer.scroll_dirty;
+                    if dirty {
+                        scroll = scroll
+                            .horizontal_scroll_offset(viewer.scroll_x)
+                            .vertical_scroll_offset(viewer.scroll_y);
+                    }
+                    let output = scroll.show(&mut child, |ui| {
+                        if empty {
+                            ui.label(
+                                RichText::new("（空のファイル）")
+                                    .font(body_font(12.0))
+                                    .color(p.text_muted),
+                            );
+                        } else {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(body).font(mono_font(12.5)).color(p.text),
+                                )
+                                .extend(),
+                            );
+                        }
+                    });
+                    sync_viewer_scroll(viewer, &output, ui.ctx());
+                }
+                ViewerContent::Binary(binary) => {
+                    let body = hex_dump(&binary.bytes);
+                    let mut scroll = ScrollArea::both()
+                        .id_salt("viewer-text-scroll")
+                        .auto_shrink([false, false])
+                        .max_height(view_h);
+                    let dirty = viewer.scroll_dirty;
+                    if dirty {
+                        scroll = scroll
+                            .horizontal_scroll_offset(viewer.scroll_x)
+                            .vertical_scroll_offset(viewer.scroll_y);
+                    }
+                    let output = scroll.show(&mut child, |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(body).font(mono_font(12.0)).color(p.text),
                             )
                             .extend(),
                         );
-                    }
-                    PreviewBody::Hex(text) => {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&text).font(mono_font(12.0)).color(p.text),
-                            )
-                            .extend(),
+                    });
+                    sync_viewer_scroll(viewer, &output, ui.ctx());
+                }
+                ViewerContent::Image(image) => {
+                    if viewer.fit {
+                        let image_w = image.width as f32;
+                        let image_h = image.height as f32;
+                        let scale = (content_rect.width() / image_w)
+                            .min(content_rect.height() / image_h)
+                            .max(0.01);
+                        viewer.fit_scale = scale;
+                        let target = Rect::from_center_size(
+                            content_rect.center(),
+                            Vec2::new(image_w * scale, image_h * scale),
                         );
+                        child.painter().image(
+                            image.texture.id(),
+                            target,
+                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                        viewer.scroll_dirty = false;
+                    } else {
+                        let size = Vec2::new(
+                            image.width as f32 * viewer.zoom,
+                            image.height as f32 * viewer.zoom,
+                        );
+                        let texture_id = image.texture.id();
+                        let mut scroll = ScrollArea::both()
+                            .id_salt("viewer-image-pan")
+                            .auto_shrink([false, false])
+                            .max_height(view_h);
+                        if viewer.scroll_dirty {
+                            scroll = scroll
+                                .horizontal_scroll_offset(viewer.scroll_x)
+                                .vertical_scroll_offset(viewer.scroll_y);
+                        }
+                        let output = scroll.show(&mut child, |ui| {
+                            ui.add(egui::Image::new(egui::load::SizedTexture::new(
+                                texture_id, size,
+                            )));
+                        });
+                        sync_viewer_scroll(viewer, &output, ui.ctx());
                     }
-                });
+                }
+            }
         });
-    ui.add_space(14.0);
+
+    let image_mode = matches!(viewer.content, ViewerContent::Image(_));
+    let hint = match &viewer.content {
+        ViewerContent::Loading | ViewerContent::Failed(_) => "V / Q / Esc: 閉じる",
+        ViewerContent::Text(_) | ViewerContent::Binary(_) => {
+            "HJKL / 矢印: スクロール ・ PgUp/PgDn ・ G / s-G: 先頭・末尾 ・ V / Q / Esc: 閉じる"
+        }
+        ViewerContent::Image(_) => {
+            "HJKL / 矢印: 移動 ・ +/-: ズーム ・ [ ]: Fit / 100% ・ V / Q / Esc: 閉じる"
+        }
+    };
+    ui.add_space(8.0);
+    if image_mode {
+        ui.label(
+            RichText::new(format!("{} ・ {}", viewer.zoom_label(), hint))
+                .font(body_font(10.5))
+                .color(p.text_muted),
+        );
+    } else {
+        ui.label(
+            RichText::new(hint)
+                .font(body_font(10.5))
+                .color(p.text_muted),
+        );
+    }
+    ui.add_space(6.0);
     ui.horizontal(|ui| {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if dialog_button(ui, "閉じる", BtnKind::Normal, p) {
                 *action = Some(ModalAction::Close);
             }
+            if image_mode {
+                let btn_font = body_font(11.5);
+                if button(
+                    ui,
+                    "100%",
+                    &btn_font,
+                    BtnKind::Normal,
+                    !viewer.fit && (viewer.zoom - 1.0).abs() < 0.001,
+                    true,
+                    28.0,
+                    8.0,
+                    48.0,
+                    p,
+                )
+                .clicked()
+                {
+                    viewer.set_actual();
+                }
+                if button(
+                    ui,
+                    "Fit",
+                    &btn_font,
+                    BtnKind::Normal,
+                    viewer.fit,
+                    true,
+                    28.0,
+                    8.0,
+                    44.0,
+                    p,
+                )
+                .clicked()
+                {
+                    viewer.set_fit();
+                }
+                if button(
+                    ui,
+                    "+",
+                    &btn_font,
+                    BtnKind::Normal,
+                    false,
+                    true,
+                    28.0,
+                    8.0,
+                    32.0,
+                    p,
+                )
+                .clicked()
+                {
+                    viewer.zoom_in();
+                }
+                if button(
+                    ui,
+                    "-",
+                    &btn_font,
+                    BtnKind::Normal,
+                    false,
+                    true,
+                    28.0,
+                    8.0,
+                    32.0,
+                    p,
+                )
+                .clicked()
+                {
+                    viewer.zoom_out();
+                }
+            }
         });
     });
-}
-
-enum PreviewBody<'a> {
-    Text(&'a str),
-    Hex(String),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4968,6 +6228,50 @@ mod tests {
             vec!["*.png", "*.jpg", "2026*"]
         );
         assert!(parse_patterns(" , ; ").is_empty());
+    }
+
+    fn test_entry(name: &str, kind: EntryKind, path: &str) -> Entry {
+        Entry {
+            name: name.to_owned(),
+            sort_key: name.to_owned(),
+            path: PathBuf::from(path),
+            kind,
+            link_is_dir: false,
+            size: None,
+            modified: None,
+            hidden: false,
+            parent_link: false,
+        }
+    }
+
+    #[test]
+    fn afx_mark_inversion_toggles_files_and_optional_dirs() {
+        let mut pane = Pane::new(PathBuf::from("/tmp"), SortSpec::default());
+        let file = test_entry("a.txt", EntryKind::File, "/tmp/a.txt");
+        let dir = test_entry("sub", EntryKind::Directory, "/tmp/sub");
+        pane.rows = vec![Entry::parent_row(Path::new("/")), dir.clone(), file.clone()];
+
+        pane.invert_marks(false);
+        assert!(pane.marked.contains(&file.path));
+        assert!(!pane.marked.contains(&dir.path));
+
+        pane.invert_marks(true);
+        assert!(!pane.marked.contains(&file.path));
+        assert!(pane.marked.contains(&dir.path));
+    }
+
+    #[test]
+    fn pane_history_is_most_recent_first_and_deduplicated() {
+        let mut pane = Pane::new(PathBuf::from("/a"), SortSpec::default());
+        pane.note_visit(Path::new("/a"));
+        pane.note_visit(Path::new("/b"));
+        pane.note_visit(Path::new("/a"));
+        let history: Vec<_> = pane
+            .history
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(history, ["/a", "/b"]);
     }
 
     #[test]

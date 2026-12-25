@@ -17,6 +17,33 @@ pub enum ThemeName {
     Sakura,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JumpEntry {
+    pub label: String,
+    pub path: String,
+}
+
+/// Initial catalog for the `J` jump list. Only folders that already exist are
+/// included, so the list is immediately useful without pointing at dead paths.
+pub fn default_jump_dirs() -> Vec<JumpEntry> {
+    let home = crate::fs::home_dir();
+    let mut entries = Vec::new();
+    for (label, path) in [
+        ("ホーム", home.clone()),
+        ("デスクトップ", home.join("Desktop")),
+        ("ダウンロード", home.join("Downloads")),
+        ("ドキュメント", home.join("Documents")),
+    ] {
+        if path.is_dir() {
+            entries.push(JumpEntry {
+                label: label.to_owned(),
+                path: path.to_string_lossy().into_owned(),
+            });
+        }
+    }
+    entries
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -28,6 +55,8 @@ pub struct Config {
     /// Paths are stored as lossy strings; they are validated on startup.
     pub left_path: Option<String>,
     pub right_path: Option<String>,
+    #[serde(default = "default_jump_dirs")]
+    pub jump_dirs: Vec<JumpEntry>,
 }
 
 impl Default for Config {
@@ -40,6 +69,7 @@ impl Default for Config {
             sort_right: SortSpec::new(SortKey::Name, false),
             left_path: None,
             right_path: None,
+            jump_dirs: default_jump_dirs(),
         }
     }
 }

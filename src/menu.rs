@@ -56,6 +56,9 @@ pub fn build(tx: std::sync::mpsc::Sender<AppEvent>, ctx: egui::Context) -> Optio
         &[
             &item("new_folder", "新しいフォルダ…"),
             &item("jump", "パスを入力…"),
+            &item("history", "履歴にジャンプ"),
+            &item("favorites", "登録先にジャンプ"),
+            &item("places", "場所へジャンプ"),
             &item("refresh", "再読み込み"),
             &PredefinedMenuItem::separator(),
             &item("rename", "名前を変更…"),
