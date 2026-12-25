@@ -36,6 +36,7 @@ const SIZE_W: f32 = 78.0;
 const BINARY_LOAD_CHUNK: usize = 512 * 1024;
 const VIEWER_BINARY_LINE_H: f32 = 19.0;
 const PLAYBACK_BAR_H: f32 = 26.0;
+const FIND_BAR_H: f32 = 34.0;
 
 // ---------------------------------------------------------------------------
 // Small state types
@@ -504,6 +505,13 @@ struct CommandJob {
     cancel_requested: bool,
 }
 
+struct FilenameSearch {
+    side: Side,
+    query: String,
+    previous_filter: String,
+    previous_cursor: Option<PathBuf>,
+}
+
 struct AudioPlayback {
     id: u64,
     /// Metadata title when available, otherwise the file name.
@@ -873,6 +881,8 @@ struct Pane {
     sort: SortSpec,
     /// Per-pane display filter set with `:`; directories are always visible.
     mask: FileMask,
+    /// Transient case-insensitive filename filter from `F` search.
+    name_filter: String,
     disk: Option<DiskInfo>,
     loading: bool,
     loaded: bool,
@@ -900,6 +910,7 @@ impl Pane {
             marked: HashSet::new(),
             sort,
             mask: FileMask::default(),
+            name_filter: String::new(),
             disk: None,
             loading: false,
             loaded: false,
@@ -1052,7 +1063,39 @@ impl Pane {
                 entry.is_parent() || entry.is_dir_like() || self.mask.matches(&entry.name)
             });
         }
+        if !self.name_filter.is_empty() {
+            let needle = self.name_filter.to_lowercase();
+            rows.retain(|entry| entry.is_parent() || entry.name.to_lowercase().contains(&needle));
+        }
         rows
+    }
+
+    /// Rebuild rows after a live filename-filter change. Unlike a persistent
+    /// mask, marks survive while their entries are temporarily hidden.
+    fn apply_name_filter(&mut self, show_hidden: bool) {
+        let old_real = self
+            .current()
+            .filter(|entry| !entry.is_parent())
+            .map(|entry| entry.path.clone());
+        let old_path = self.current().map(|entry| entry.path.clone());
+        let old_index = self.cursor;
+        self.rows = self.visible_rows(show_hidden);
+        let filter_active = !self.name_filter.is_empty();
+        let new_cursor = old_real
+            .as_deref()
+            .and_then(|path| self.rows.iter().position(|entry| entry.path == path))
+            .or_else(|| {
+                if filter_active {
+                    self.first_real_index()
+                } else {
+                    old_path
+                        .as_deref()
+                        .and_then(|path| self.rows.iter().position(|entry| entry.path == path))
+                }
+            })
+            .unwrap_or_else(|| old_index.min(self.rows.len().saturating_sub(1)));
+        self.cursor = new_cursor;
+        self.scroll_to_cursor = true;
     }
 
     fn set_file_mask(&mut self, mask: FileMask, show_hidden: bool) {
@@ -1089,6 +1132,9 @@ impl Pane {
     fn apply_listing(&mut self, listing: Listing, show_hidden: bool, purpose: &LoadPurpose) {
         let prev_path = self.current().map(|e| e.path.clone());
         let prev_index = self.cursor;
+        if !matches!(purpose, LoadPurpose::Refresh) {
+            self.name_filter.clear();
+        }
         self.path = listing.path;
         self.parent = listing.parent;
         self.entries = listing.entries;
@@ -1242,6 +1288,7 @@ pub struct SpearmintApp {
     plugins: plugin::PluginStore,
     audio_playback: Option<AudioPlayback>,
     audio_loop_one: bool,
+    filename_search: Option<FilenameSearch>,
     next_job_id: u64,
     viewer_seq: u64,
     network_seq: u64,
@@ -1305,6 +1352,7 @@ impl SpearmintApp {
             plugins,
             audio_playback: None,
             audio_loop_one,
+            filename_search: None,
             next_job_id: 1,
             viewer_seq: 0,
             network_seq: 0,
@@ -1418,6 +1466,13 @@ impl SpearmintApp {
     }
 
     fn navigate(&mut self, side: Side, path: PathBuf, select: Option<PathBuf>) {
+        if self
+            .filename_search
+            .as_ref()
+            .is_some_and(|search| search.side == side)
+        {
+            self.filename_search = None;
+        }
         if self.pane(side).path == path && select.is_none() && self.pane(side).loaded {
             self.refresh_pane(side);
             return;
@@ -2053,6 +2108,7 @@ impl SpearmintApp {
 
     fn open_modal(&mut self, modal: Modal) {
         self.context_menu = None;
+        self.filename_search = None;
         self.modal = Some(modal);
     }
 
@@ -2318,6 +2374,171 @@ impl SpearmintApp {
             error: None,
             focus: true,
         });
+    }
+
+    fn open_filename_search(&mut self) {
+        if self.filename_search.is_some() {
+            return;
+        }
+        let side = self.active;
+        let pane = self.pane(side);
+        let previous_filter = pane.name_filter.clone();
+        let previous_cursor = pane.current().map(|entry| entry.path.clone());
+        self.filename_search = Some(FilenameSearch {
+            side,
+            query: String::new(),
+            previous_filter,
+            previous_cursor,
+        });
+        if !self.pane(side).name_filter.is_empty() {
+            self.pane_mut(side).name_filter.clear();
+            self.apply_pane_name_filter(side);
+        }
+        self.ctx.request_repaint();
+    }
+
+    fn apply_pane_name_filter(&mut self, side: Side) {
+        let show_hidden = self.show_hidden;
+        self.pane_mut(side).apply_name_filter(show_hidden);
+        self.ctx.request_repaint();
+    }
+
+    fn sync_filename_search_filter(&mut self) {
+        let Some((side, query)) = self
+            .filename_search
+            .as_ref()
+            .map(|search| (search.side, search.query.clone()))
+        else {
+            return;
+        };
+        self.pane_mut(side).name_filter = query;
+        self.apply_pane_name_filter(side);
+    }
+
+    fn accept_filename_search(&mut self) {
+        if self.filename_search.take().is_some() {
+            self.ctx.request_repaint();
+        }
+    }
+
+    fn cancel_filename_search(&mut self) {
+        let Some(search) = self.filename_search.take() else {
+            return;
+        };
+        let side = search.side;
+        let show_hidden = self.show_hidden;
+        {
+            let pane = self.pane_mut(side);
+            pane.name_filter = search.previous_filter;
+            pane.apply_name_filter(show_hidden);
+            if let Some(path) = search.previous_cursor.as_deref() {
+                pane.select_path(path);
+            }
+        }
+        self.ctx.request_repaint();
+    }
+
+    fn clear_active_name_filter(&mut self) {
+        let side = self.active;
+        if self.pane(side).name_filter.is_empty() {
+            return;
+        }
+        self.pane_mut(side).name_filter.clear();
+        self.apply_pane_name_filter(side);
+    }
+
+    fn handle_filename_search_keys(&mut self, ctx: &egui::Context) {
+        let Some(side) = self.filename_search.as_ref().map(|search| search.side) else {
+            return;
+        };
+        if ctx.input_mut(|i| {
+            i.consume_key(Modifiers::COMMAND, Key::Q) || i.consume_key(Modifiers::COMMAND, Key::W)
+        }) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            self.cancel_filename_search();
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+            self.accept_filename_search();
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) {
+            self.pane_mut(side).move_cursor(-1);
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) {
+            self.pane_mut(side).move_cursor(1);
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::PageUp)) {
+            self.pane_mut(side).move_page(-1.0);
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::PageDown)) {
+            self.pane_mut(side).move_page(1.0);
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Home)) {
+            self.pane_mut(side).set_cursor(0);
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::End)) {
+            let pane = self.pane_mut(side);
+            if !pane.rows.is_empty() {
+                let last = pane.rows.len() - 1;
+                pane.set_cursor(last);
+            }
+            return;
+        }
+        let space_key = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Space));
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Backspace)) {
+            let mut changed = false;
+            if let Some(search) = self.filename_search.as_mut() {
+                changed = search.query.pop().is_some();
+            }
+            if changed {
+                self.sync_filename_search_filter();
+            }
+            return;
+        }
+        let mut text: String = ctx.input(|i| {
+            i.events
+                .iter()
+                .filter_map(|event| match event {
+                    egui::Event::Text(text) => Some(text.as_str()),
+                    egui::Event::Paste(text) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("")
+        });
+        if space_key && !text.contains(' ') {
+            text.push(' ');
+        }
+        if text.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        if let Some(search) = self.filename_search.as_mut() {
+            let mut char_count = search.query.chars().count();
+            for ch in text.chars() {
+                if ch.is_control() {
+                    continue;
+                }
+                if char_count >= 128 {
+                    break;
+                }
+                search.query.push(ch);
+                char_count += 1;
+                changed = true;
+            }
+        }
+        if changed {
+            self.sync_filename_search_filter();
+        }
     }
 
     fn open_quit(&mut self) {
@@ -4059,6 +4280,29 @@ impl eframe::App for SpearmintApp {
             .show(ui, |ui| self.draw_topbar(ui, &p))
             .inner;
 
+        if self.filename_search.is_some() {
+            egui::Panel::top("spearmint-findbar")
+                .exact_size(FIND_BAR_H)
+                .show_separator_line(false)
+                .frame(
+                    Frame::new()
+                        .fill(p.panel_header)
+                        .inner_margin(Margin {
+                            left: 14,
+                            right: 14,
+                            top: 6,
+                            bottom: 6,
+                        })
+                        .stroke(Stroke::new(1.0, p.line_dim)),
+                )
+                .show(ui, |ui| {
+                    if let Some(search) = self.filename_search.as_ref() {
+                        let count = self.pane(search.side).real_count();
+                        draw_filename_search_bar(ui, &p, search, count);
+                    }
+                });
+        }
+
         let fn_action = egui::Panel::bottom("spearmint-fnbar")
             .exact_size(FNBAR_H)
             .show_separator_line(false)
@@ -4141,6 +4385,10 @@ impl SpearmintApp {
             if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
                 self.context_menu = None;
             }
+            return;
+        }
+        if self.filename_search.is_some() {
+            self.handle_filename_search_keys(ctx);
             return;
         }
         if ctx.egui_wants_keyboard_input() {
@@ -4282,6 +4530,10 @@ impl SpearmintApp {
             self.open_file_mask();
             return;
         }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F)) {
+            self.open_filename_search();
+            return;
+        }
         if ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::X)) {
             self.open_shell_here();
             return;
@@ -4368,9 +4620,13 @@ impl SpearmintApp {
         }
 
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-            let pane = self.pane_mut(self.active);
-            if !pane.marked.is_empty() {
-                pane.clear_marks();
+            let side = self.active;
+            if !self.pane(side).marked.is_empty() {
+                self.pane_mut(side).clear_marks();
+                return;
+            }
+            if !self.pane(side).name_filter.is_empty() {
+                self.clear_active_name_filter();
                 return;
             }
         }
@@ -5465,6 +5721,87 @@ fn draw_loop_indicator(painter: &egui::Painter, center: Pos2, color: Color32) {
     painter.line_segment([end, base - normal * arrow_half], stroke);
 }
 
+fn draw_filename_search_bar(ui: &mut Ui, p: &Palette, search: &FilenameSearch, count: usize) {
+    let width = ui.available_width();
+    let height = ui.available_height().max(16.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let painter = ui.painter().with_clip_rect(rect);
+    let prefix_font = body_font(11.5);
+    let suffix_font = body_font(11.0);
+    let query_font = body_font(12.0);
+    let prefix = format!("F ファイル名検索（{}）", search.side.pane_label());
+    let suffix = format!("一致 {count} ・ ↑↓: 移動 ・ Enter: 確定 ・ Esc: キャンセル");
+    let prefix_w = text_width(ui, &prefix, &prefix_font);
+    let suffix_w = text_width(ui, &suffix, &suffix_font);
+    painter.text(
+        Pos2::new(rect.left(), rect.center().y),
+        Align2::LEFT_CENTER,
+        prefix,
+        prefix_font,
+        p.accent,
+    );
+    painter.text(
+        Pos2::new(rect.right(), rect.center().y),
+        Align2::RIGHT_CENTER,
+        suffix,
+        suffix_font,
+        p.text_muted,
+    );
+    let field_left = rect.left() + prefix_w + 12.0;
+    let field_right = (rect.right() - suffix_w - 12.0)
+        .max(field_left + 60.0)
+        .min(rect.right());
+    let field_width = (field_right - field_left).max(40.0);
+    let field_rect = Rect::from_min_size(
+        Pos2::new(field_left, rect.center().y - 10.0),
+        Vec2::new(field_width, 20.0),
+    );
+    painter.rect_filled(field_rect, 2.0, p.bg_deep);
+    painter.rect_stroke(
+        field_rect,
+        2.0,
+        Stroke::new(1.0, p.accent),
+        StrokeKind::Inside,
+    );
+    let text_left = field_rect.left() + 8.0;
+    let text_right = field_rect.right() - 8.0;
+    let inner_w = (text_right - text_left).max(0.0);
+    if search.query.is_empty() {
+        let placeholder = elide_middle(
+            ui,
+            "ファイル名を含む文字（大文字・小文字は区別しません）",
+            &query_font,
+            inner_w,
+        )
+        .0;
+        painter.text(
+            Pos2::new(text_left, field_rect.center().y),
+            Align2::LEFT_CENTER,
+            placeholder,
+            query_font,
+            p.text_dim,
+        );
+    } else {
+        let shown = elide_start(ui, &search.query, &query_font, (inner_w - 8.0).max(0.0));
+        let shown_w = text_width(ui, &shown, &query_font);
+        painter.text(
+            Pos2::new(text_left, field_rect.center().y),
+            Align2::LEFT_CENTER,
+            shown,
+            query_font,
+            p.text,
+        );
+        let caret_x = (text_left + shown_w + 2.0).min(text_right);
+        painter.line_segment(
+            [
+                Pos2::new(caret_x, field_rect.center().y - 5.5),
+                Pos2::new(caret_x, field_rect.center().y + 5.5),
+            ],
+            Stroke::new(1.0, p.accent),
+        );
+    }
+}
+
 fn draw_playback_bar(ui: &mut Ui, p: &Palette, playback: &AudioPlayback, loop_one: bool) {
     let width = ui.available_width();
     let height = ui.available_height().max(16.0);
@@ -5853,11 +6190,18 @@ fn draw_pane(
         .as_ref()
         .map(|(text, _)| text_width(ui, text, &footer_font) + 16.0)
         .unwrap_or(0.0);
+    let mut filter_labels = Vec::new();
+    if !pane.name_filter.is_empty() {
+        filter_labels.push(format!("検索: {}", pane.name_filter));
+    }
     if !pane.mask.is_all() {
-        let mask_text = format!("  /  マスク: {}", pane.mask.raw);
+        filter_labels.push(format!("マスク: {}", pane.mask.raw));
+    }
+    if !filter_labels.is_empty() {
+        let filter_text = format!("  /  {}", filter_labels.join("  /  "));
         let available = footer.right() - 10.0 - right_reserve - content_right;
         if available > 12.0 {
-            let shown = elide_middle(ui, &mask_text, &footer_font, available).0;
+            let shown = elide_middle(ui, &filter_text, &footer_font, available).0;
             painter.text(
                 Pos2::new(content_right, footer_y),
                 Align2::LEFT_CENTER,
@@ -5942,8 +6286,15 @@ fn draw_pane(
         );
         overlay.set_clip_rect(list_rect);
         overlay.add_space(30.0);
+        let empty_message = if !pane.name_filter.is_empty() {
+            "検索に一致する項目がありません"
+        } else if !pane.mask.is_all() {
+            "マスクに一致する項目がありません"
+        } else {
+            "このフォルダは空です"
+        };
         overlay.label(
-            RichText::new("このフォルダは空です")
+            RichText::new(empty_message)
                 .font(body_font(13.0))
                 .color(p.text_muted),
         );
@@ -5989,14 +6340,23 @@ fn draw_pane(
         }
     }
 
-    if pane.loaded && !pane.mask.is_all() && !pane.rows.iter().any(|entry| !entry.is_parent()) {
-        painter.text(
-            list_rect.center(),
-            Align2::CENTER_CENTER,
-            "マスクに一致する項目がありません（: で変更）",
-            body_font(13.0),
-            p.text_muted,
-        );
+    if pane.loaded && !pane.rows.iter().any(|entry| !entry.is_parent()) {
+        let message = if !pane.name_filter.is_empty() {
+            "検索に一致する項目がありません（Esc で解除）"
+        } else if !pane.mask.is_all() {
+            "マスクに一致する項目がありません（: で変更）"
+        } else {
+            ""
+        };
+        if !message.is_empty() {
+            painter.text(
+                list_rect.center(),
+                Align2::CENTER_CENTER,
+                message,
+                body_font(13.0),
+                p.text_muted,
+            );
+        }
     }
 
     if drop_hover {
@@ -7197,7 +7557,7 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 11] = [
             ("Cmd/Ctrl+A", "表示中の項目をすべてマーク"),
             ("Cmd/Ctrl+クリック", "マークを追加・解除"),
             ("Shift+クリック", "範囲をマーク"),
-            ("Esc", "マークを解除"),
+            ("Esc", "マークを解除（なければ検索の絞り込みを解除）"),
             ("F9", "パターンでマーク（*.png など）"),
         ],
     ),
@@ -7207,11 +7567,15 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 11] = [
             ("C / M", "反対側へコピー / 移動"),
             ("O", "カレントペインを反対側ペインのフォルダへ移動"),
             (":", "カレントペインのファイルマスク（空欄・*・*.* で解除）"),
+            (
+                "F",
+                "ファイル名検索（部分一致で絞り込み。Enter 確定 / Esc キャンセル）",
+            ),
             ("X", "カーソル位置の項目に任意のコマンドを実行（%f / %n）"),
             ("Shift+X", "カレントフォルダでシェルを開く"),
             (
                 "Shift+P",
-                "プラグイン一覧（音声停止・再読み込み・フォルダ）",
+                "プラグイン一覧（R 再読込 / L 1曲ループ / H 曲へ / S 停止）",
             ),
             ("P", "選択項目を ZIP / 7z に圧縮"),
             ("R", "名前を変更"),
@@ -10053,6 +10417,56 @@ mod tests {
         assert!(names.contains(&"docs"));
         assert!(names.contains(&"report.pdf"));
         assert!(!names.contains(&"notes.txt"));
+    }
+
+    #[test]
+    fn name_filter_narrows_rows_preserves_marks_and_selects_first_match() {
+        let mut pane = Pane::new(PathBuf::from("/tmp/root"), SortSpec::default());
+        pane.parent = Some(PathBuf::from("/tmp"));
+        pane.entries = vec![
+            test_entry("docs", EntryKind::Directory, "/tmp/root/docs"),
+            test_entry("Notes.txt", EntryKind::File, "/tmp/root/Notes.txt"),
+            test_entry(
+                "Report Final.pdf",
+                EntryKind::File,
+                "/tmp/root/Report Final.pdf",
+            ),
+        ];
+        pane.rows = pane.visible_rows(true);
+        let notes = pane
+            .rows
+            .iter()
+            .position(|entry| entry.name == "Notes.txt")
+            .unwrap();
+        pane.cursor = notes;
+        let report_path = PathBuf::from("/tmp/root/Report Final.pdf");
+        pane.marked.insert(report_path.clone());
+
+        pane.name_filter = "REPORT".to_owned();
+        pane.apply_name_filter(true);
+        let names: Vec<&str> = pane.rows.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(names, vec!["..", "Report Final.pdf"]);
+        assert_eq!(
+            pane.current().map(|entry| entry.name.as_str()),
+            Some("Report Final.pdf")
+        );
+        assert!(pane.marked.contains(&report_path));
+
+        pane.name_filter = "docs".to_owned();
+        pane.apply_name_filter(true);
+        let names: Vec<&str> = pane.rows.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(names, vec!["..", "docs"]);
+        assert_eq!(
+            pane.current().map(|entry| entry.name.as_str()),
+            Some("docs")
+        );
+        assert!(pane.marked.contains(&report_path));
+        assert_eq!(pane.marked_count(), 0);
+
+        pane.name_filter.clear();
+        pane.apply_name_filter(true);
+        assert_eq!(pane.marked_count(), 1);
+        assert_eq!(pane.rows.len(), 4);
     }
 
     #[test]
