@@ -185,6 +185,58 @@ impl MenuModal {
     }
 }
 
+const SORT_KEYS: [SortKey; 3] = [SortKey::Name, SortKey::Size, SortKey::Modified];
+
+fn sort_key_label(key: SortKey) -> &'static str {
+    match key {
+        SortKey::Name => "名前",
+        SortKey::Size => "サイズ",
+        SortKey::Modified => "更新日時",
+    }
+}
+
+fn sort_key_description(key: SortKey) -> &'static str {
+    match key {
+        SortKey::Name => "ファイル名（自然順）",
+        SortKey::Size => "ファイルサイズ",
+        SortKey::Modified => "新しい / 古い順",
+    }
+}
+
+fn sort_key_shortcut(key: SortKey) -> &'static str {
+    match key {
+        SortKey::Name => "F",
+        SortKey::Size => "S",
+        SortKey::Modified => "T",
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SortModal {
+    side: Side,
+    key: SortKey,
+    descending: bool,
+}
+
+impl SortModal {
+    fn spec(&self) -> SortSpec {
+        SortSpec::new(self.key, self.descending)
+    }
+
+    fn move_selection(&mut self, delta: isize) {
+        let current = SORT_KEYS
+            .iter()
+            .position(|key| *key == self.key)
+            .unwrap_or(0) as isize;
+        let next = (current + delta).rem_euclid(SORT_KEYS.len() as isize) as usize;
+        self.key = SORT_KEYS[next];
+    }
+
+    fn set_direction(&mut self, descending: bool) {
+        self.descending = descending;
+    }
+}
+
 #[derive(Clone)]
 struct ViewerImage {
     texture: eframe::egui::TextureHandle,
@@ -291,6 +343,7 @@ enum Modal {
     },
     Settings,
     Menu(MenuModal),
+    Sort(SortModal),
     Jump {
         input: String,
         error: Option<String>,
@@ -341,6 +394,7 @@ impl Modal {
             Modal::Help { .. } => "ヘルプ / ショートカット".to_owned(),
             Modal::Settings => "設定".to_owned(),
             Modal::Menu(menu) => menu.kind.title().to_owned(),
+            Modal::Sort(_) => "ソート".to_owned(),
             Modal::Jump { .. } => "パスを入力".to_owned(),
             Modal::Prompt { kind, .. } => match kind {
                 PromptKind::NewFolder => "新しいフォルダ".to_owned(),
@@ -373,6 +427,7 @@ impl Modal {
             Modal::Help { .. } => 740.0,
             Modal::Settings => 600.0,
             Modal::Menu(_) => 640.0,
+            Modal::Sort(_) => 560.0,
             Modal::Jump { .. } => 650.0,
             Modal::Prompt { .. } => 470.0,
             Modal::Pattern { .. } => 520.0,
@@ -409,6 +464,7 @@ enum ModalAction {
     ToggleScanlines,
     GotoLocation(PathBuf, Side),
     ToggleFavorite,
+    ApplySort { side: Side, sort: SortSpec },
     ConfirmDelete,
     ConfirmQuit,
 }
@@ -1391,6 +1447,15 @@ impl SpearmintApp {
 
     fn open_places(&mut self) {
         self.open_menu(MenuKind::Places);
+    }
+
+    fn open_sort(&mut self) {
+        let sort = self.active_pane().sort;
+        self.open_modal(Modal::Sort(SortModal {
+            side: self.active,
+            key: sort.key,
+            descending: sort.descending,
+        }));
     }
 
     fn open_favorites(&mut self) {
@@ -2633,6 +2698,10 @@ impl SpearmintApp {
             self.start_rename();
             return;
         }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::S)) {
+            self.open_sort();
+            return;
+        }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::D)) {
             self.open_delete();
             return;
@@ -2791,6 +2860,10 @@ impl SpearmintApp {
             return;
         }
         self.handle_help_keys(ctx);
+        if let Some(action) = self.handle_sort_keys(ctx) {
+            self.perform_modal_action(action, ctx);
+            return;
+        }
 
         let mut action: Option<ModalAction> = None;
         if let Some(modal) = self.modal.as_ref() {
@@ -3072,6 +3145,45 @@ impl SpearmintApp {
         if moved {
             *scroll_dirty = true;
         }
+    }
+
+    fn handle_sort_keys(&mut self, ctx: &egui::Context) -> Option<ModalAction> {
+        let Some(Modal::Sort(sort)) = self.modal.as_mut() else {
+            return None;
+        };
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) {
+            sort.move_selection(-1);
+        } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) {
+            sort.move_selection(1);
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowLeft)) {
+            sort.set_direction(false);
+        } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowRight)) {
+            sort.set_direction(true);
+        }
+        let shortcut = if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F)) {
+            Some(SortKey::Name)
+        } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::S)) {
+            Some(SortKey::Size)
+        } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::T)) {
+            Some(SortKey::Modified)
+        } else {
+            None
+        };
+        if let Some(key) = shortcut {
+            sort.key = key;
+            return Some(ModalAction::ApplySort {
+                side: sort.side,
+                sort: sort.spec(),
+            });
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+            return Some(ModalAction::ApplySort {
+                side: sort.side,
+                sort: sort.spec(),
+            });
+        }
+        None
     }
 
     fn open_current(&mut self, side: Side) {
@@ -4226,6 +4338,14 @@ impl SpearmintApp {
                 self.navigate(side, path, None);
             }
             ModalAction::ToggleFavorite => self.toggle_current_favorite(),
+            ModalAction::ApplySort { side, sort } => {
+                self.modal = None;
+                let show_hidden = self.show_hidden;
+                let changed = self.pane_mut(side).set_sort(sort, show_hidden);
+                if changed {
+                    self.save_settings();
+                }
+            }
             ModalAction::ConfirmDelete => self.confirm_delete(),
             ModalAction::ConfirmQuit => {
                 self.modal = None;
@@ -4789,6 +4909,7 @@ impl SpearmintApp {
                             &mut action,
                         ),
                         Modal::Menu(menu) => draw_menu(ui, &p, menu, max_content_h, &mut action),
+                        Modal::Sort(sort) => draw_sort(ui, &p, sort, &mut action),
                         Modal::Jump {
                             input,
                             error,
@@ -4878,7 +4999,7 @@ fn dialog_button(ui: &mut Ui, label: &str, kind: BtnKind, p: &Palette) -> bool {
     .clicked()
 }
 
-const HELP_SECTIONS: [(&str, &[(&str, &str)]); 8] = [
+const HELP_SECTIONS: [(&str, &[(&str, &str)]); 9] = [
     (
         "移動・ジャンプ",
         &[
@@ -4917,6 +5038,7 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 8] = [
         &[
             ("C / M", "反対側へコピー / 移動"),
             ("R", "名前を変更"),
+            ("S", "ソートメニュー"),
             ("D", "ゴミ箱へ移動"),
             ("K", "新しいフォルダ"),
             ("E", "編集（UTF-8）"),
@@ -4937,6 +5059,17 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 8] = [
             ("F8", "ゴミ箱へ移動"),
             ("F9", "パターンでマーク"),
             ("F10", "終了"),
+        ],
+    ),
+    (
+        "ソート",
+        &[
+            ("S", "ソートメニューを開く"),
+            ("↑ / ↓", "並べ替えの基準を選択"),
+            ("← / →", "昇順 / 降順"),
+            ("Enter", "選択中の内容で適用"),
+            ("F / S / T", "名前 / サイズ / 更新日時を即適用"),
+            ("Esc", "キャンセル"),
         ],
     ),
     (
@@ -5406,6 +5539,137 @@ fn draw_menu(
         ui.label(RichText::new(hint).font(body_font(10.5)).color(p.text_dim));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if dialog_button(ui, "閉じる", BtnKind::Normal, p) {
+                *action = Some(ModalAction::Close);
+            }
+        });
+    });
+}
+
+fn draw_sort(ui: &mut Ui, p: &Palette, sort: &mut SortModal, action: &mut Option<ModalAction>) {
+    ui.label(
+        RichText::new("並べ替えの基準を選び、← / → で昇順・降順を切り替えてください。")
+            .font(body_font(12.0))
+            .color(p.text_muted),
+    );
+    ui.add_space(8.0);
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        for key in SORT_KEYS {
+            let width = ui.available_width();
+            let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 48.0), Sense::click());
+            let selected = sort.key == key;
+            let hovered = response.hovered();
+            let bg = if selected {
+                p.accent
+            } else if hovered {
+                p.accent_deep
+            } else {
+                p.panel
+            };
+            let fg = if selected { p.on_accent } else { p.text };
+            let muted = if selected { p.on_accent } else { p.text_muted };
+            let painter = ui.painter().with_clip_rect(rect);
+            painter.rect_filled(rect, 0.0, bg);
+            painter.line_segment(
+                [rect.left_bottom(), rect.right_bottom()],
+                Stroke::new(1.0, p.line_dim),
+            );
+            painter.text(
+                Pos2::new(rect.left() + 16.0, rect.center().y - 7.0),
+                Align2::LEFT_CENTER,
+                sort_key_label(key),
+                body_font(13.0),
+                fg,
+            );
+            painter.text(
+                Pos2::new(rect.left() + 16.0, rect.center().y + 9.0),
+                Align2::LEFT_CENTER,
+                sort_key_description(key),
+                body_font(10.5),
+                muted,
+            );
+            let key_rect = Rect::from_center_size(
+                Pos2::new(rect.right() - 24.0, rect.center().y),
+                Vec2::new(24.0, 22.0),
+            );
+            painter.rect_filled(key_rect, 0.0, p.bg_deep);
+            painter.rect_stroke(
+                key_rect,
+                0.0,
+                Stroke::new(1.0, p.line_dim),
+                StrokeKind::Inside,
+            );
+            painter.text(
+                key_rect.center(),
+                Align2::CENTER_CENTER,
+                sort_key_shortcut(key),
+                display_font(10.0),
+                p.accent,
+            );
+            if hovered {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            if response.clicked() {
+                sort.key = key;
+            }
+        }
+    });
+    ui.add_space(12.0);
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("並び順")
+                .font(body_font(11.0))
+                .color(p.text_muted),
+        );
+        if button(
+            ui,
+            "昇順  (←)",
+            &body_font(12.0),
+            BtnKind::Normal,
+            !sort.descending,
+            true,
+            28.0,
+            10.0,
+            96.0,
+            p,
+        )
+        .clicked()
+        {
+            sort.descending = false;
+        }
+        if button(
+            ui,
+            "降順  (→)",
+            &body_font(12.0),
+            BtnKind::Normal,
+            sort.descending,
+            true,
+            28.0,
+            10.0,
+            96.0,
+            p,
+        )
+        .clicked()
+        {
+            sort.descending = true;
+        }
+    });
+    ui.add_space(12.0);
+    ui.label(
+        RichText::new("↑↓: 項目 ・ ← / →: 並び順 ・ Enter: 適用 ・ F / S / T: 即適用")
+            .font(body_font(10.5))
+            .color(p.text_dim),
+    );
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if dialog_button(ui, "適用 (Enter)", BtnKind::Primary, p) {
+                *action = Some(ModalAction::ApplySort {
+                    side: sort.side,
+                    sort: sort.spec(),
+                });
+            }
+            if dialog_button(ui, "キャンセル", BtnKind::Normal, p) {
                 *action = Some(ModalAction::Close);
             }
         });
@@ -6443,6 +6707,24 @@ mod tests {
         let numbered = number_text_lines(&many);
         assert!(numbered.contains(" 1  line 1\n"));
         assert!(numbered.contains("\n10  line 10"));
+    }
+
+    #[test]
+    fn sort_modal_selection_direction_and_spec() {
+        let mut sort = SortModal {
+            side: Side::Left,
+            key: SortKey::Name,
+            descending: false,
+        };
+        sort.move_selection(-1);
+        assert_eq!(sort.key, SortKey::Modified);
+        sort.move_selection(1);
+        assert_eq!(sort.key, SortKey::Name);
+        sort.set_direction(true);
+        assert_eq!(sort.spec(), SortSpec::new(SortKey::Name, true));
+        sort.move_selection(1);
+        assert_eq!(sort.key, SortKey::Size);
+        assert_eq!(sort.spec(), SortSpec::new(SortKey::Size, true));
     }
 
     #[test]
