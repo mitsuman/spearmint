@@ -441,7 +441,45 @@ pub fn list_virtual(path: &Path) -> Result<Listing, String> {
     })
 }
 
-fn zip_read_entry(location: &VirtualLocation, max_bytes: usize) -> Result<ArchiveChunk, String> {
+fn skip_reader<R: Read + ?Sized>(reader: &mut R, mut bytes: u64) -> io::Result<()> {
+    let mut buffer = [0u8; 16 * 1024];
+    while bytes > 0 {
+        let want = (bytes.min(buffer.len() as u64)) as usize;
+        let read = reader.read(&mut buffer[..want])?;
+        if read == 0 {
+            break;
+        }
+        bytes -= read as u64;
+    }
+    Ok(())
+}
+
+fn read_reader_range<R: Read + ?Sized>(
+    reader: &mut R,
+    offset: u64,
+    max_bytes: usize,
+) -> io::Result<Vec<u8>> {
+    if offset > 0 {
+        skip_reader(reader, offset)?;
+    }
+    let mut data = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    (&mut *reader).take(limit).read_to_end(&mut data)?;
+    if data.len() > max_bytes {
+        data.truncate(max_bytes);
+    }
+    Ok(data)
+}
+
+fn range_is_truncated(offset: u64, data_len: usize, size: u64) -> bool {
+    offset.saturating_add(data_len as u64) < size
+}
+
+fn zip_read_entry(
+    location: &VirtualLocation,
+    offset: u64,
+    max_bytes: usize,
+) -> Result<ArchiveChunk, String> {
     let path = &location.archive;
     let file = File::open(path).map_err(|e| archive_read_error(path, e))?;
     let mut archive = zip::ZipArchive::new(file).map_err(|e| archive_read_error(path, e))?;
@@ -470,18 +508,19 @@ fn zip_read_entry(location: &VirtualLocation, max_bytes: usize) -> Result<Archiv
     if encrypted {
         return Err("暗号化された書庫には対応していません".to_owned());
     }
-    let entry = archive
+    if offset >= size {
+        return Ok(ArchiveChunk {
+            data: Vec::new(),
+            size,
+            truncated: false,
+        });
+    }
+    let mut entry = archive
         .by_index(index)
         .map_err(|e| archive_read_error(path, e))?;
-    let mut data = Vec::with_capacity(size.min(max_bytes as u64) as usize);
-    entry
-        .take(max_bytes as u64 + 1)
-        .read_to_end(&mut data)
+    let data = read_reader_range(&mut entry, offset, max_bytes)
         .map_err(|e| archive_read_error(path, e))?;
-    let truncated = size > max_bytes as u64;
-    if data.len() > max_bytes {
-        data.truncate(max_bytes);
-    }
+    let truncated = range_is_truncated(offset, data.len(), size);
     Ok(ArchiveChunk {
         data,
         size,
@@ -489,7 +528,11 @@ fn zip_read_entry(location: &VirtualLocation, max_bytes: usize) -> Result<Archiv
     })
 }
 
-fn sevenz_read_entry(location: &VirtualLocation, max_bytes: usize) -> Result<ArchiveChunk, String> {
+fn sevenz_read_entry(
+    location: &VirtualLocation,
+    offset: u64,
+    max_bytes: usize,
+) -> Result<ArchiveChunk, String> {
     let path = &location.archive;
     let mut reader = sevenz_rust2::ArchiveReader::open(path, sevenz_rust2::Password::empty())
         .map_err(|e| archive_read_error(path, e))?;
@@ -511,12 +554,16 @@ fn sevenz_read_entry(location: &VirtualLocation, max_bytes: usize) -> Result<Arc
             return Ok(false);
         }
         let size = entry.size();
-        let mut data = Vec::new();
-        input.take(max_bytes as u64 + 1).read_to_end(&mut data)?;
-        let truncated = size > max_bytes as u64;
-        if data.len() > max_bytes {
-            data.truncate(max_bytes);
+        if offset >= size {
+            chunk = Some(ArchiveChunk {
+                data: Vec::new(),
+                size,
+                truncated: false,
+            });
+            return Ok(false);
         }
+        let data = read_reader_range(input, offset, max_bytes)?;
+        let truncated = range_is_truncated(offset, data.len(), size);
         chunk = Some(ArchiveChunk {
             data,
             size,
@@ -540,12 +587,13 @@ fn tar_read_entry<R: Read>(
     reader: R,
     path: &Path,
     target: &[String],
+    offset: u64,
     max_bytes: usize,
 ) -> Result<ArchiveChunk, String> {
     let mut archive = tar::Archive::new(reader);
     let entries = archive.entries().map_err(|e| archive_read_error(path, e))?;
     for entry in entries {
-        let entry = entry.map_err(|e| archive_read_error(path, e))?;
+        let mut entry = entry.map_err(|e| archive_read_error(path, e))?;
         let raw_name = entry.path_bytes();
         let fallback = String::from_utf8_lossy(&raw_name).into_owned();
         let name = decode_member_name(&raw_name, Some(&fallback));
@@ -560,15 +608,16 @@ fn tar_read_entry<R: Read>(
             return Err("フォルダは閲覧できません".to_owned());
         }
         let size = entry.size();
-        let mut data = Vec::new();
-        entry
-            .take(max_bytes as u64 + 1)
-            .read_to_end(&mut data)
-            .map_err(|e| archive_read_error(path, e))?;
-        let truncated = size > max_bytes as u64;
-        if data.len() > max_bytes {
-            data.truncate(max_bytes);
+        if offset >= size {
+            return Ok(ArchiveChunk {
+                data: Vec::new(),
+                size,
+                truncated: false,
+            });
         }
+        let data = read_reader_range(&mut entry, offset, max_bytes)
+            .map_err(|e| archive_read_error(path, e))?;
+        let truncated = range_is_truncated(offset, data.len(), size);
         return Ok(ArchiveChunk {
             data,
             size,
@@ -578,21 +627,35 @@ fn tar_read_entry<R: Read>(
     Err("書庫内にファイルが見つかりません".to_owned())
 }
 
-/// Read the first `max_bytes` of a member. `size` and `truncated` describe the
-/// full member, not the returned prefix.
+/// Read the first `max_bytes` of a member. `size` is the full member size and
+/// `truncated` is true when bytes remain after the returned prefix.
 pub fn read_entry(location: &VirtualLocation, max_bytes: usize) -> Result<ArchiveChunk, String> {
+    read_entry_range(location, 0, max_bytes)
+}
+
+/// Read up to `max_bytes` starting at `offset` of a member.
+///
+/// `size` is the full uncompressed member size and `truncated` is true when
+/// bytes remain after the returned range. Entries in 7z are read sequentially
+/// up to `offset` because their format does not provide random access to a
+/// member's uncompressed data.
+pub fn read_entry_range(
+    location: &VirtualLocation,
+    offset: u64,
+    max_bytes: usize,
+) -> Result<ArchiveChunk, String> {
     if location.inner.is_empty() {
         return Err("書庫のルートはファイルではありません".to_owned());
     }
     let format = format_for(&location.archive)
         .ok_or_else(|| format!("対応していない書庫形式です: {}", location.archive.display()))?;
     match format {
-        ArchiveFormat::Zip => zip_read_entry(location, max_bytes),
-        ArchiveFormat::SevenZ => sevenz_read_entry(location, max_bytes),
+        ArchiveFormat::Zip => zip_read_entry(location, offset, max_bytes),
+        ArchiveFormat::SevenZ => sevenz_read_entry(location, offset, max_bytes),
         ArchiveFormat::Tar => {
             let file = File::open(&location.archive)
                 .map_err(|e| archive_read_error(&location.archive, e))?;
-            tar_read_entry(file, &location.archive, &location.inner, max_bytes)
+            tar_read_entry(file, &location.archive, &location.inner, offset, max_bytes)
         }
         ArchiveFormat::TarGz => {
             let file = File::open(&location.archive)
@@ -601,6 +664,7 @@ pub fn read_entry(location: &VirtualLocation, max_bytes: usize) -> Result<Archiv
                 flate2::read::GzDecoder::new(file),
                 &location.archive,
                 &location.inner,
+                offset,
                 max_bytes,
             )
         }
@@ -1556,6 +1620,17 @@ mod tests {
         )
         .unwrap();
         assert_eq!(notes_chunk.data, "メモ".as_bytes());
+        let notes_location = VirtualLocation {
+            archive: output.clone(),
+            inner: vec!["notes.txt".into()],
+        };
+        let partial = read_entry_range(&notes_location, 3, 2).unwrap();
+        assert_eq!(partial.data, &"メモ".as_bytes()[3..5]);
+        assert!(partial.truncated);
+        assert!(read_entry_range(&notes_location, notes_chunk.size, 8)
+            .unwrap()
+            .data
+            .is_empty());
         let sub_chunk = read_entry(
             &VirtualLocation {
                 archive: output.clone(),
@@ -1619,15 +1694,19 @@ mod tests {
         let mut names: Vec<_> = inner.entries.iter().map(|e| e.name.as_str()).collect();
         names.sort();
         assert_eq!(names, ["sub", "zero.txt", "日本語.txt"]);
-        let chunk = read_entry(
-            &VirtualLocation {
-                archive: output,
-                inner: vec!["src".into(), "日本語.txt".into()],
-            },
-            1024,
-        )
-        .unwrap();
+        let location = VirtualLocation {
+            archive: output,
+            inner: vec!["src".into(), "日本語.txt".into()],
+        };
+        let chunk = read_entry(&location, 1024).unwrap();
         assert_eq!(chunk.data, "七十五".as_bytes());
+        let partial = read_entry_range(&location, 3, 4).unwrap();
+        assert_eq!(partial.data, &"七十五".as_bytes()[3..7]);
+        assert!(partial.truncated);
+        assert!(read_entry_range(&location, chunk.size, 8)
+            .unwrap()
+            .data
+            .is_empty());
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1749,15 +1828,15 @@ mod tests {
         let folder = encode_virtual(&archive, &["root".into(), "folder".into()]);
         let inner = list_virtual(&folder).unwrap();
         assert_eq!(inner.entries[0].name, "a.txt");
-        let chunk = read_entry(
-            &VirtualLocation {
-                archive,
-                inner: vec!["root".into(), "folder".into(), "a.txt".into()],
-            },
-            1024,
-        )
-        .unwrap();
+        let location = VirtualLocation {
+            archive,
+            inner: vec!["root".into(), "folder".into(), "a.txt".into()],
+        };
+        let chunk = read_entry(&location, 1024).unwrap();
         assert_eq!(chunk.data, b"tar contents");
+        let partial = read_entry_range(&location, 4, 3).unwrap();
+        assert_eq!(partial.data, b"con");
+        assert!(partial.truncated);
         fs::remove_dir_all(dir).unwrap();
     }
 }

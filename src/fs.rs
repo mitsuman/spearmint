@@ -6,7 +6,7 @@
 
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Cursor, Read, Write};
+use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
@@ -18,7 +18,7 @@ use encoding_rs::{EUC_JP, SHIFT_JIS};
 use crate::archive;
 
 pub const TEXT_PREVIEW_LIMIT: usize = 512 * 1024;
-pub const BINARY_PREVIEW_LIMIT: usize = 512;
+pub const BINARY_PREVIEW_LIMIT: usize = TEXT_PREVIEW_LIMIT;
 pub const EDIT_LIMIT: u64 = 2 * 1024 * 1024;
 const COPY_BUFFER: usize = 1024 * 1024;
 const PROGRESS_INTERVAL_MS: u128 = 50;
@@ -2325,7 +2325,12 @@ pub struct TextPreview {
 #[derive(Clone, Debug)]
 pub struct BinaryPreview {
     pub bytes: Vec<u8>,
-    pub truncated: bool,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct BinaryChunk {
+    pub bytes: Vec<u8>,
     pub size: u64,
 }
 
@@ -2430,9 +2435,8 @@ fn preview_text_or_binary(bytes: Vec<u8>, truncated: bool, size: u64) -> Preview
     if classify_binary(&bytes) {
         let sample = bytes[..bytes.len().min(BINARY_PREVIEW_LIMIT)].to_vec();
         Preview::Binary(BinaryPreview {
-            truncated: size > BINARY_PREVIEW_LIMIT as u64,
-            size,
             bytes: sample,
+            size,
         })
     } else {
         let (text, encoding, replaced) = decode_with_encoding(&bytes, truncated);
@@ -2554,6 +2558,40 @@ pub fn preview_file(path: &Path) -> Result<Preview, String> {
 
     let (bytes, truncated) = read_prefix(path, TEXT_PREVIEW_LIMIT)?;
     Ok(preview_text_or_binary(bytes, truncated, md.len()))
+}
+
+/// Read another binary range for the viewer. `offset` is the number of bytes
+/// already loaded; the returned `size` is the current full size.
+pub fn read_binary_chunk(
+    path: &Path,
+    offset: u64,
+    max_bytes: usize,
+) -> Result<BinaryChunk, String> {
+    if let Some(location) = archive::decode_virtual(path) {
+        let chunk = archive::read_entry_range(&location, offset, max_bytes)?;
+        return Ok(BinaryChunk {
+            bytes: chunk.data,
+            size: chunk.size,
+        });
+    }
+    let metadata = fs::metadata(path).map_err(|e| fs_error(path, &e))?;
+    if metadata.is_dir() {
+        return Err("フォルダは閲覧できません".to_owned());
+    }
+    if !metadata.is_file() {
+        return Err("通常のファイルではありません".to_owned());
+    }
+    let mut file = File::open(path).map_err(|e| fs_error(path, &e))?;
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|e| fs_error(path, &e))?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| fs_error(path, &e))?;
+    Ok(BinaryChunk {
+        bytes,
+        size: metadata.len(),
+    })
 }
 
 pub fn read_text_for_edit(path: &Path) -> Result<String, String> {
@@ -2908,6 +2946,29 @@ mod tests {
         fs::write(root.join("b.bin"), [0u8, 1, 2, 3]).unwrap();
         let preview = preview_file(&root.join("b.bin")).unwrap();
         assert!(matches!(preview, Preview::Binary(b) if b.bytes.len() == 4));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn binary_preview_loads_additional_chunks() {
+        let root = tmpdir("binary-chunks");
+        let path = root.join("data.bin");
+        let total = BINARY_PREVIEW_LIMIT + 1000;
+        let data: Vec<u8> = (0..total).map(|index| (index % 251) as u8).collect();
+        fs::write(&path, &data).unwrap();
+        let preview = preview_file(&path).unwrap();
+        let Preview::Binary(binary) = preview else {
+            panic!("expected binary preview");
+        };
+        assert_eq!(binary.bytes.len(), BINARY_PREVIEW_LIMIT);
+        assert_eq!(binary.size, total as u64);
+        let offset = binary.bytes.len() as u64;
+        let chunk = read_binary_chunk(&path, offset, BINARY_PREVIEW_LIMIT).unwrap();
+        assert_eq!(chunk.size, total as u64);
+        assert_eq!(chunk.bytes.as_slice(), &data[BINARY_PREVIEW_LIMIT..]);
+        let tail = read_binary_chunk(&path, total as u64, 16).unwrap();
+        assert!(tail.bytes.is_empty());
+        assert_eq!(tail.size, total as u64);
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -31,6 +31,8 @@ const FOOTER_H: f32 = 24.0;
 const PANE_GAP: f32 = 12.0;
 const DATE_W: f32 = 122.0;
 const SIZE_W: f32 = 78.0;
+const BINARY_LOAD_CHUNK: usize = 512 * 1024;
+const VIEWER_BINARY_LINE_H: f32 = 19.0;
 
 // ---------------------------------------------------------------------------
 // Small state types
@@ -283,11 +285,68 @@ struct ViewerImage {
 }
 
 #[derive(Clone)]
+struct ViewerBinary {
+    /// First byte displayed at the top of the page (always a multiple of 16).
+    offset: u64,
+    window_start: u64,
+    bytes: Vec<u8>,
+    size: u64,
+    loading: bool,
+    error: Option<String>,
+    wheel_accum: f32,
+}
+
+impl ViewerBinary {
+    fn new(preview: BinaryPreview) -> Self {
+        Self {
+            offset: 0,
+            window_start: 0,
+            bytes: preview.bytes,
+            size: preview.size,
+            loading: false,
+            error: None,
+            wheel_accum: 0.0,
+        }
+    }
+
+    fn covers(&self, needed: u64) -> bool {
+        self.offset >= self.window_start
+            && self.offset.saturating_add(needed)
+                <= self.window_start.saturating_add(self.bytes.len() as u64)
+    }
+
+    /// Bytes available at the current top offset, capped to the visible lines.
+    fn visible_bytes(&self, lines: usize) -> Option<&[u8]> {
+        let relative = usize::try_from(self.offset.checked_sub(self.window_start)?).ok()?;
+        let available = self.bytes.len().checked_sub(relative)?;
+        let take = available.min(lines.saturating_mul(16));
+        (take > 0).then_some(&self.bytes[relative..relative + take])
+    }
+}
+
+fn binary_visible_lines(view_height: f32) -> usize {
+    (((view_height - 4.0).max(0.0)) / VIEWER_BINARY_LINE_H)
+        .floor()
+        .max(1.0) as usize
+}
+
+fn binary_max_offset(size: u64, lines: usize) -> u64 {
+    let total_lines = size.div_ceil(16);
+    total_lines.saturating_sub(lines as u64).saturating_mul(16)
+}
+
+fn binary_needed_bytes(offset: u64, lines: usize, size: u64) -> u64 {
+    (lines as u64)
+        .saturating_mul(16)
+        .min(size.saturating_sub(offset))
+}
+
+#[derive(Clone)]
 enum ViewerContent {
     Loading,
     Failed(String),
     Text(TextPreview),
-    Binary(BinaryPreview),
+    Binary(ViewerBinary),
     Image(ViewerImage),
 }
 
@@ -544,6 +603,7 @@ enum ModalAction {
     ConflictSkip,
     ConflictCancel,
     CancelTransfer,
+    LoadViewerMore,
     SetTheme(ThemeName),
     ToggleHidden,
     ToggleScanlines,
@@ -640,6 +700,11 @@ pub(crate) enum AppEvent {
     ViewerReady {
         request_id: u64,
         result: Result<Preview, String>,
+    },
+    ViewerBinaryChunk {
+        request_id: u64,
+        offset: u64,
+        result: Result<fs::BinaryChunk, String>,
     },
     NetworkDone {
         request_id: u64,
@@ -1361,6 +1426,11 @@ impl SpearmintApp {
                 AppEvent::ViewerReady { request_id, result } => {
                     self.handle_viewer_ready(request_id, result)
                 }
+                AppEvent::ViewerBinaryChunk {
+                    request_id,
+                    offset,
+                    result,
+                } => self.handle_viewer_binary_chunk(request_id, offset, result),
                 AppEvent::NetworkDone { request_id, result } => {
                     if request_id == self.network_seq {
                         self.handle_network_done(result);
@@ -1909,7 +1979,7 @@ impl SpearmintApp {
                 text_job = numbered_text_layout(&text.text, palette.accent, palette.text);
                 ViewerContent::Text(text)
             }
-            Ok(Preview::Binary(binary)) => ViewerContent::Binary(binary),
+            Ok(Preview::Binary(binary)) => ViewerContent::Binary(ViewerBinary::new(binary)),
             Ok(Preview::Image(image)) => {
                 let color = egui::ColorImage::from_rgba_unmultiplied(
                     [image.width as usize, image.height as usize],
@@ -1964,6 +2034,77 @@ impl SpearmintApp {
             self.pane_mut(side).set_cursor(index);
             self.open_viewer(path, name);
         }
+    }
+
+    fn load_more_binary(&mut self) {
+        let Some(Modal::Viewer(viewer)) = self.modal.as_mut() else {
+            return;
+        };
+        let lines = binary_visible_lines(viewer.view_height);
+        let ViewerContent::Binary(binary) = &mut viewer.content else {
+            return;
+        };
+        let needed = binary_needed_bytes(binary.offset, lines, binary.size);
+        if binary.loading || binary.error.is_some() || binary.covers(needed) {
+            return;
+        }
+        let offset = binary.offset;
+        let request_id = viewer.request_id;
+        let path = viewer.path.clone();
+        binary.loading = true;
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        thread::spawn(move || {
+            let result = fs::read_binary_chunk(&path, offset, BINARY_LOAD_CHUNK);
+            let _ = tx.send(AppEvent::ViewerBinaryChunk {
+                request_id,
+                offset,
+                result,
+            });
+            ctx.request_repaint();
+        });
+        self.ctx.request_repaint();
+    }
+
+    fn handle_viewer_binary_chunk(
+        &mut self,
+        request_id: u64,
+        offset: u64,
+        result: Result<fs::BinaryChunk, String>,
+    ) {
+        let Some(Modal::Viewer(viewer)) = self.modal.as_mut() else {
+            return;
+        };
+        if viewer.request_id != request_id {
+            return;
+        }
+        let lines = binary_visible_lines(viewer.view_height);
+        let ViewerContent::Binary(binary) = &mut viewer.content else {
+            return;
+        };
+        binary.loading = false;
+        match result {
+            Ok(chunk) => {
+                if chunk.size < offset {
+                    binary.error = Some("ファイルが変更されました".to_owned());
+                } else if chunk.bytes.is_empty() && offset < chunk.size {
+                    binary.error = Some("続きを読み込めませんでした".to_owned());
+                } else {
+                    binary.window_start = offset;
+                    binary.bytes = chunk.bytes;
+                    binary.size = chunk.size;
+                    binary.error = None;
+                    let max = binary_max_offset(binary.size, lines);
+                    if binary.offset > max {
+                        binary.offset = max;
+                    }
+                }
+            }
+            Err(err) => {
+                binary.error = Some(err);
+            }
+        }
+        self.ctx.request_repaint();
     }
 
     fn copy_current_path(&mut self) {
@@ -3586,6 +3727,63 @@ impl SpearmintApp {
             }
         }
 
+        if matches!(viewer.content, ViewerContent::Binary(_)) {
+            let lines = binary_visible_lines(viewer.view_height);
+            let ViewerContent::Binary(binary) = &mut viewer.content else {
+                return false;
+            };
+            let max_offset = binary_max_offset(binary.size, lines);
+            let page_bytes = (lines as u64).saturating_mul(16);
+            let target = if ctx.input_mut(|i| {
+                i.consume_key(Modifiers::SHIFT, Key::G) || i.consume_key(Modifiers::NONE, Key::End)
+            }) {
+                Some(max_offset)
+            } else if ctx.input_mut(|i| {
+                i.consume_key(Modifiers::NONE, Key::G) || i.consume_key(Modifiers::NONE, Key::Home)
+            }) {
+                Some(0)
+            } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::PageUp)) {
+                Some(binary.offset.saturating_sub(page_bytes))
+            } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::PageDown)) {
+                Some(binary.offset.saturating_add(page_bytes).min(max_offset))
+            } else if ctx.input_mut(|i| {
+                i.consume_key(Modifiers::NONE, Key::ArrowUp)
+                    || i.consume_key(Modifiers::NONE, Key::K)
+            }) {
+                Some(binary.offset.saturating_sub(16))
+            } else if ctx.input_mut(|i| {
+                i.consume_key(Modifiers::NONE, Key::ArrowDown)
+                    || i.consume_key(Modifiers::NONE, Key::J)
+            }) {
+                Some(binary.offset.saturating_add(16).min(max_offset))
+            } else {
+                None
+            };
+            if let Some(offset) = target {
+                binary.offset = offset;
+                return false;
+            }
+            let wheel = ctx.input(|i| i.smooth_scroll_delta.y);
+            if wheel != 0.0 {
+                binary.wheel_accum += wheel;
+                let steps = (binary.wheel_accum / VIEWER_BINARY_LINE_H).trunc();
+                if steps != 0.0 {
+                    binary.wheel_accum -= steps * VIEWER_BINARY_LINE_H;
+                    let bytes = steps * 16.0;
+                    binary.offset = if bytes > 0.0 {
+                        binary.offset.saturating_sub(bytes as u64)
+                    } else {
+                        binary
+                            .offset
+                            .saturating_add((-bytes) as u64)
+                            .min(max_offset)
+                    };
+                }
+                ctx.request_repaint();
+            }
+            return false;
+        }
+
         if ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::G))
             || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::End))
         {
@@ -4964,6 +5162,7 @@ impl SpearmintApp {
                     job.cancel.store(true, Ordering::Relaxed);
                 }
             }
+            ModalAction::LoadViewerMore => self.load_more_binary(),
             ModalAction::SubmitArchive => self.submit_archive(),
             ModalAction::SetArchiveFormat(format) => self.set_archive_format(format),
             ModalAction::CancelArchive => {
@@ -5814,11 +6013,15 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 10] = [
             ("Enter / V / Q / Esc", "閉じる"),
             (
                 "↑ / ↓",
-                "画像表示中は前後の画像ファイルへ切替、テキスト / バイナリはスクロール",
+                "画像表示中は前後の画像ファイルへ切替、テキスト / バイナリは 1 行スクロール",
             ),
             (
                 "H J K L / 矢印",
                 "テキスト: スクロール・画像: 移動（↑↓ 以外）",
+            ),
+            (
+                "バイナリ",
+                "J K: 1 行 ・ PgUp/PgDn: 1 ページ ・ Home/End: 先頭/末尾（0x オフセット表示）",
             ),
             ("PgUp / PgDn", "ページ単位でスクロール"),
             ("G / Shift+G", "先頭 / 末尾へ"),
@@ -7299,17 +7502,20 @@ fn numbered_text_layout(
     Some(job)
 }
 
-fn hex_dump(bytes: &[u8]) -> String {
-    let mut out = String::new();
+fn hex_dump_at(out: &mut String, bytes: &[u8], base: u64) {
+    use std::fmt::Write as _;
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     for (line, chunk) in bytes.chunks(16).enumerate() {
-        let address = line * 16;
-        out.push_str(&format!("{address:08x}  "));
+        let address = base.saturating_add((line as u64).saturating_mul(16));
+        let _ = write!(out, "{address:08x}  ");
         for i in 0..16 {
             if let Some(byte) = chunk.get(i) {
-                out.push_str(&format!("{byte:02x} "));
+                out.push(HEX[(byte >> 4) as usize] as char);
+                out.push(HEX[(byte & 0x0f) as usize] as char);
             } else {
-                out.push_str("   ");
+                out.push_str("  ");
             }
+            out.push(' ');
             if i == 7 {
                 out.push(' ');
             }
@@ -7325,7 +7531,6 @@ fn hex_dump(bytes: &[u8]) -> String {
         }
         out.push_str("|\n");
     }
-    out
 }
 
 fn sync_viewer_scroll<R>(
@@ -7371,11 +7576,16 @@ fn draw_viewer(
             meta
         }
         ViewerContent::Binary(binary) => {
-            let mut meta = format!("バイナリ ・ {}", format_size(binary.size));
-            if binary.truncated {
-                meta.push_str(" ・ 先頭 512 バイト");
-            } else {
-                meta.push_str(" ・ 全体");
+            let mut meta = format!(
+                "バイナリ ・ {} ・ 0x{:08x} から",
+                format_size(binary.size),
+                binary.offset
+            );
+            if binary.loading {
+                meta.push_str(" ・ 読み込み中…");
+            }
+            if let Some(err) = &binary.error {
+                meta.push_str(&format!(" ・ {err}"));
             }
             meta
         }
@@ -7477,26 +7687,43 @@ fn draw_viewer(
                     sync_viewer_scroll(viewer, &output, ui.ctx());
                 }
                 ViewerContent::Binary(binary) => {
-                    let body = hex_dump(&binary.bytes);
-                    let mut scroll = ScrollArea::both()
-                        .id_salt("viewer-text-scroll")
-                        .auto_shrink([false, false])
-                        .max_height(view_h);
-                    let dirty = viewer.scroll_dirty;
-                    if dirty {
-                        scroll = scroll
-                            .horizontal_scroll_offset(viewer.scroll_x)
-                            .vertical_scroll_offset(viewer.scroll_y);
-                    }
-                    let output = scroll.show(&mut child, |ui| {
-                        ui.add(
+                    let lines = binary_visible_lines(view_h);
+                    let needed = binary_needed_bytes(binary.offset, lines, binary.size);
+                    let can_load =
+                        binary.error.is_none() && !binary.loading && !binary.covers(needed);
+                    if let Some(bytes) = binary.visible_bytes(lines) {
+                        let mut body = String::with_capacity(bytes.len() / 16 * 80 + 128);
+                        hex_dump_at(&mut body, bytes, binary.offset);
+                        child.add(
                             egui::Label::new(
                                 RichText::new(body).font(mono_font(12.0)).color(p.text),
                             )
                             .extend(),
                         );
-                    });
-                    sync_viewer_scroll(viewer, &output, ui.ctx());
+                    } else {
+                        child.vertical_centered(|ui| {
+                            ui.add_space((view_h / 2.0 - 12.0).max(8.0));
+                            if let Some(err) = &binary.error {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(err.as_str())
+                                            .font(body_font(11.0))
+                                            .color(p.danger),
+                                    )
+                                    .wrap(),
+                                );
+                            } else {
+                                ui.label(
+                                    RichText::new("読み込み中…")
+                                        .font(display_font(11.0))
+                                        .color(p.accent),
+                                );
+                            }
+                        });
+                    }
+                    if can_load {
+                        *action = Some(ModalAction::LoadViewerMore);
+                    }
                 }
                 ViewerContent::Image(image) => {
                     if viewer.fit {
@@ -7546,8 +7773,11 @@ fn draw_viewer(
     let image_mode = matches!(viewer.content, ViewerContent::Image(_));
     let hint = match &viewer.content {
         ViewerContent::Loading | ViewerContent::Failed(_) => "Enter / V / Q / Esc: 閉じる",
-        ViewerContent::Text(_) | ViewerContent::Binary(_) => {
+        ViewerContent::Text(_) => {
             "HJKL / 矢印: スクロール ・ PgUp/PgDn ・ G / s-G: 先頭・末尾 ・ Enter / V / Q / Esc: 閉じる"
+        }
+        ViewerContent::Binary(_) => {
+            "↑↓ / J K: 1 行 ・ PgUp/PgDn: ページ ・ Home/End ・ G / s-G: 先頭・末尾 ・ Enter / V / Q / Esc: 閉じる"
         }
         ViewerContent::Image(_) => {
             "↑↓: 前後の画像 ・ HJKL / ←→: 移動 ・ +/-: ズーム ・ [ ]: Fit / 100% ・ Enter / V / Q / Esc: 閉じる"
@@ -7928,6 +8158,29 @@ mod tests {
         assert_eq!(adjacent_image_index(&rows, 2, 1), Some(3));
         assert_eq!(adjacent_image_index(&rows, 6, -1), Some(5));
         assert_eq!(adjacent_image_index(&rows, 3, 0), None);
+    }
+
+    #[test]
+    fn binary_page_bounds_and_hex_addresses_are_consistent() {
+        assert_eq!(binary_visible_lines(0.0), 1);
+        assert_eq!(binary_visible_lines(100.0), 5);
+        assert_eq!(binary_max_offset(0, 10), 0);
+        assert_eq!(binary_max_offset(100, 10), 0);
+        assert_eq!(binary_max_offset(1000, 10), 848);
+        assert_eq!(binary_needed_bytes(992, 10, 1000), 8);
+        let mut hex = String::new();
+        hex_dump_at(&mut hex, &[0u8, 1, 2, 3], 0);
+        assert!(hex.starts_with("00000000  00 01 02 03"));
+        let mut tail = String::new();
+        hex_dump_at(&mut tail, &[0x41], 0x1f0);
+        assert!(tail.starts_with("000001f0  41"));
+        let binary = ViewerBinary::new(BinaryPreview {
+            bytes: vec![0; 32],
+            size: 128,
+        });
+        assert!(binary.covers(32));
+        assert!(!binary.covers(33));
+        assert_eq!(binary.visible_bytes(2).map(<[u8]>::len), Some(32));
     }
 
     #[test]
