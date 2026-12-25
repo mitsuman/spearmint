@@ -277,6 +277,8 @@ struct ViewerState {
     text_numbered: String,
     scroll_x: f32,
     scroll_y: f32,
+    max_scroll_x: f32,
+    max_scroll_y: f32,
     scroll_dirty: bool,
     scroll_to_bottom: bool,
     fit: bool,
@@ -316,6 +318,20 @@ impl ViewerState {
             self.zoom = (self.zoom / 1.25).clamp(0.05, 16.0);
         }
         self.scroll_dirty = true;
+    }
+
+    /// Scroll by a delta, clamped to the content bounds. Returns true when the
+    /// scroll position actually changed so keys at an edge do not redraw/bounce.
+    fn scroll_by(&mut self, dx: f32, dy: f32) -> bool {
+        let next_x = (self.scroll_x + dx).clamp(0.0, self.max_scroll_x.max(0.0));
+        let next_y = (self.scroll_y + dy).clamp(0.0, self.max_scroll_y.max(0.0));
+        let moved = (next_x - self.scroll_x).abs() > 0.01 || (next_y - self.scroll_y).abs() > 0.01;
+        if moved {
+            self.scroll_x = next_x;
+            self.scroll_y = next_y;
+            self.scroll_dirty = true;
+        }
+        moved
     }
 
     fn set_fit(&mut self) {
@@ -1685,6 +1701,8 @@ impl SpearmintApp {
             text_numbered: String::new(),
             scroll_x: 0.0,
             scroll_y: 0.0,
+            max_scroll_x: 0.0,
+            max_scroll_y: 0.0,
             scroll_dirty: false,
             scroll_to_bottom: false,
             fit: true,
@@ -1741,6 +1759,8 @@ impl SpearmintApp {
         viewer.text_numbered = text_numbered;
         viewer.scroll_x = 0.0;
         viewer.scroll_y = 0.0;
+        viewer.max_scroll_x = 0.0;
+        viewer.max_scroll_y = 0.0;
         viewer.scroll_dirty = true;
         viewer.scroll_to_bottom = false;
         viewer.fit = true;
@@ -3042,47 +3062,41 @@ impl SpearmintApp {
         if ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::G))
             || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::End))
         {
-            viewer.scroll_to_bottom = true;
-            moved = true;
+            if viewer.scroll_y < viewer.max_scroll_y - 0.5 {
+                viewer.scroll_to_bottom = true;
+                moved = true;
+            }
         } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::G))
             || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Home))
         {
-            viewer.scroll_y = 0.0;
-            viewer.scroll_x = 0.0;
             viewer.scroll_to_bottom = false;
-            moved = true;
+            moved = viewer.scroll_by(-1.0e9, -1.0e9);
         } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::PageUp)) {
-            viewer.scroll_y = (viewer.scroll_y - page).max(0.0);
             viewer.scroll_to_bottom = false;
-            moved = true;
+            moved = viewer.scroll_by(0.0, -page);
         } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::PageDown)) {
-            viewer.scroll_y += page;
             viewer.scroll_to_bottom = false;
-            moved = true;
+            moved = viewer.scroll_by(0.0, page);
         } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp))
             || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::K))
         {
-            viewer.scroll_y = (viewer.scroll_y - line).max(0.0);
             viewer.scroll_to_bottom = false;
-            moved = true;
+            moved = viewer.scroll_by(0.0, -line);
         } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown))
             || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::J))
         {
-            viewer.scroll_y += line;
             viewer.scroll_to_bottom = false;
-            moved = true;
+            moved = viewer.scroll_by(0.0, line);
         } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowLeft))
             || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::H))
         {
-            viewer.scroll_x = (viewer.scroll_x - column).max(0.0);
             viewer.scroll_to_bottom = false;
-            moved = true;
+            moved = viewer.scroll_by(-column, 0.0);
         } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowRight))
             || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::L))
         {
-            viewer.scroll_x += column;
             viewer.scroll_to_bottom = false;
-            moved = true;
+            moved = viewer.scroll_by(column, 0.0);
         }
         if moved {
             viewer.scroll_dirty = true;
@@ -6257,12 +6271,18 @@ fn sync_viewer_scroll<R>(
     ctx: &egui::Context,
 ) {
     let offset = output.state.clamped_offset();
+    viewer.max_scroll_x = (output.content_size.x - output.inner_rect.width()).max(0.0);
+    viewer.max_scroll_y = (output.content_size.y - output.inner_rect.height()).max(0.0);
     viewer.scroll_x = offset.x;
     if viewer.scroll_to_bottom {
-        viewer.scroll_y = (output.content_size.y - output.inner_rect.height()).max(0.0);
+        let target = viewer.max_scroll_y;
         viewer.scroll_to_bottom = false;
-        viewer.scroll_dirty = true;
-        ctx.request_repaint();
+        let changed = (target - viewer.scroll_y).abs() > 0.5;
+        viewer.scroll_y = target;
+        viewer.scroll_dirty = changed;
+        if changed {
+            ctx.request_repaint();
+        }
     } else {
         viewer.scroll_y = offset.y;
         viewer.scroll_dirty = false;
@@ -6906,6 +6926,53 @@ mod tests {
             "履歴へジャンプ（右ペイン）"
         );
         assert!(menu.scroll_reset);
+    }
+
+    fn viewer_for_scroll_test(max_x: f32, max_y: f32) -> ViewerState {
+        ViewerState {
+            path: PathBuf::from("/tmp/viewer-test"),
+            name: "test".to_owned(),
+            request_id: 0,
+            content: ViewerContent::Loading,
+            text_numbered: String::new(),
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+            max_scroll_x: max_x,
+            max_scroll_y: max_y,
+            scroll_dirty: false,
+            scroll_to_bottom: false,
+            fit: false,
+            zoom: 1.0,
+            fit_scale: 0.0,
+            view_height: 400.0,
+        }
+    }
+
+    #[test]
+    fn viewer_scroll_is_clamped_to_content_bounds() {
+        let mut viewer = viewer_for_scroll_test(40.0, 100.0);
+        viewer.scroll_y = 100.0;
+        assert!(!viewer.scroll_by(0.0, 19.0));
+        assert_eq!(viewer.scroll_y, 100.0);
+        assert!(!viewer.scroll_dirty);
+        assert!(!viewer.scroll_by(0.0, 300.0));
+
+        viewer.scroll_y = 90.0;
+        assert!(viewer.scroll_by(0.0, 19.0));
+        assert_eq!(viewer.scroll_y, 100.0);
+        viewer.scroll_y = 0.0;
+        assert!(!viewer.scroll_by(0.0, -19.0));
+
+        viewer.scroll_x = 0.0;
+        assert!(viewer.scroll_by(64.0, 0.0));
+        assert_eq!(viewer.scroll_x, 40.0);
+        assert!(!viewer.scroll_by(32.0, 0.0));
+        assert_eq!(viewer.scroll_x, 40.0);
+
+        viewer.scroll_y = 80.0;
+        viewer.scroll_to_bottom = false;
+        assert!(viewer.scroll_by(-1.0e9, -1.0e9));
+        assert_eq!((viewer.scroll_x, viewer.scroll_y), (0.0, 0.0));
     }
 
     #[test]
