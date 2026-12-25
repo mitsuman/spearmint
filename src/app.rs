@@ -139,6 +139,7 @@ enum MenuKind {
     Places,
     Favorites,
     History,
+    Network,
 }
 
 impl MenuKind {
@@ -147,6 +148,7 @@ impl MenuKind {
             MenuKind::Places => "場所へジャンプ",
             MenuKind::Favorites => "登録先にジャンプ",
             MenuKind::History => "履歴へジャンプ",
+            MenuKind::Network => "ネットワークへ移動",
         }
     }
 
@@ -157,15 +159,29 @@ impl MenuKind {
             MenuKind::History => {
                 "最近開いたフォルダを選んでください。← / → で左右ペインの履歴を切り替えできます。"
             }
+            MenuKind::Network => "マウント済みのネットワークの場所、または接続先を選んでください。",
         }
     }
 }
 
 #[derive(Clone, Debug)]
+enum MenuTarget {
+    Location(PathBuf),
+    ConnectNetwork,
+}
+
+#[derive(Clone, Debug)]
 struct MenuEntry {
     label: String,
-    path: PathBuf,
     hint: String,
+    target: MenuTarget,
+}
+
+fn menu_target_action(target: &MenuTarget, side: Side) -> ModalAction {
+    match target {
+        MenuTarget::Location(path) => ModalAction::GotoLocation(path.clone(), side),
+        MenuTarget::ConnectNetwork => ModalAction::OpenNetworkConnect,
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -377,6 +393,11 @@ enum Modal {
         error: Option<String>,
         focus: bool,
     },
+    NetworkConnect {
+        input: String,
+        error: Option<String>,
+        focus: bool,
+    },
     Prompt {
         kind: PromptKind,
         value: String,
@@ -429,6 +450,7 @@ impl Modal {
             },
             Modal::Sort(_) => "ソート".to_owned(),
             Modal::Jump { .. } => "パスを入力".to_owned(),
+            Modal::NetworkConnect { .. } => "ネットワークに接続".to_owned(),
             Modal::Prompt { kind, .. } => match kind {
                 PromptKind::NewFolder => "新しいフォルダ".to_owned(),
                 PromptKind::Rename { .. } => "名前を変更".to_owned(),
@@ -462,6 +484,7 @@ impl Modal {
             Modal::Menu(_) => 640.0,
             Modal::Sort(_) => 560.0,
             Modal::Jump { .. } => 650.0,
+            Modal::NetworkConnect { .. } => 650.0,
             Modal::Prompt { .. } => 470.0,
             Modal::Pattern { .. } => 520.0,
             Modal::Conflict { .. } => 550.0,
@@ -485,6 +508,8 @@ enum ModalAction {
     SubmitJump,
     SubmitPrompt,
     SubmitPattern,
+    SubmitNetwork,
+    OpenNetworkConnect,
     ClearMarks,
     EditorSave,
     EditorDiscard,
@@ -568,6 +593,10 @@ pub(crate) enum AppEvent {
     ViewerReady {
         request_id: u64,
         result: Result<Preview, String>,
+    },
+    NetworkDone {
+        request_id: u64,
+        result: Result<JumpResult, String>,
     },
     #[cfg(target_os = "macos")]
     Menu(String),
@@ -939,6 +968,7 @@ pub struct SpearmintApp {
     transfer_progress: Option<TransferProgress>,
     next_job_id: u64,
     viewer_seq: u64,
+    network_seq: u64,
     pending_trash: bool,
     fs_refresh_due: [Option<Instant>; 2],
     watchers: [Option<RecommendedWatcher>; 2],
@@ -990,6 +1020,7 @@ impl SpearmintApp {
             transfer_progress: None,
             next_job_id: 1,
             viewer_seq: 0,
+            network_seq: 0,
             pending_trash: false,
             fs_refresh_due: [None, None],
             watchers: [None, None],
@@ -1264,6 +1295,11 @@ impl SpearmintApp {
                 AppEvent::ViewerReady { request_id, result } => {
                     self.handle_viewer_ready(request_id, result)
                 }
+                AppEvent::NetworkDone { request_id, result } => {
+                    if request_id == self.network_seq {
+                        self.handle_network_done(result);
+                    }
+                }
                 #[cfg(target_os = "macos")]
                 AppEvent::Menu(id) => self.handle_menu(&id),
             }
@@ -1421,6 +1457,7 @@ impl SpearmintApp {
             "history" => self.open_history(),
             "favorites" => self.open_favorites(),
             "places" => self.open_places(),
+            "network" => self.open_network(),
             "refresh" => {
                 self.refresh_both();
                 self.show_toast("再読み込みしました", false);
@@ -1503,6 +1540,18 @@ impl SpearmintApp {
         self.open_menu(MenuKind::Places);
     }
 
+    fn open_network(&mut self) {
+        self.open_menu(MenuKind::Network);
+    }
+
+    fn open_network_connect(&mut self) {
+        self.open_modal(Modal::NetworkConnect {
+            input: String::new(),
+            error: None,
+            focus: true,
+        });
+    }
+
     fn open_sort(&mut self) {
         let sort = self.active_pane().sort;
         self.open_modal(Modal::Sort(SortModal {
@@ -1537,7 +1586,7 @@ impl SpearmintApp {
             .map(|path| MenuEntry {
                 label: archive::location_name(path),
                 hint: archive::display_location(path),
-                path: path.clone(),
+                target: MenuTarget::Location(path.clone()),
             })
             .collect()
     }
@@ -1557,7 +1606,7 @@ impl SpearmintApp {
                     .map(|place| MenuEntry {
                         label: place.label,
                         hint: archive::display_location(&place.path),
-                        path: place.path,
+                        target: MenuTarget::Location(place.path),
                     })
                     .collect();
             }
@@ -1569,7 +1618,7 @@ impl SpearmintApp {
                     .map(|entry| MenuEntry {
                         label: entry.label.clone(),
                         hint: entry.path.clone(),
-                        path: PathBuf::from(&entry.path),
+                        target: MenuTarget::Location(PathBuf::from(&entry.path)),
                     })
                     .collect();
                 let real_current = !archive::is_virtual(&pane.path) && pane.path.is_dir();
@@ -1583,6 +1632,22 @@ impl SpearmintApp {
             }
             MenuKind::History => {
                 modal.entries = self.history_entries_for(side);
+            }
+            MenuKind::Network => {
+                let mut entries: Vec<MenuEntry> = fs::list_network_locations()
+                    .into_iter()
+                    .map(|location| MenuEntry {
+                        label: location.label,
+                        hint: location.detail,
+                        target: MenuTarget::Location(location.path),
+                    })
+                    .collect();
+                entries.push(MenuEntry {
+                    label: "接続先を入力…".to_owned(),
+                    hint: network_connect_hint().to_owned(),
+                    target: MenuTarget::ConnectNetwork,
+                });
+                modal.entries = entries;
             }
         }
         modal
@@ -2759,6 +2824,10 @@ impl SpearmintApp {
             self.open_places();
             return;
         }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::N)) {
+            self.open_network();
+            return;
+        }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::C)) {
             self.do_transfer(TransferOp::Copy);
             return;
@@ -2950,6 +3019,11 @@ impl SpearmintApp {
                 Modal::Jump { .. } => {
                     if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
                         action = Some(ModalAction::SubmitJump);
+                    }
+                }
+                Modal::NetworkConnect { .. } => {
+                    if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+                        action = Some(ModalAction::SubmitNetwork);
                     }
                 }
                 Modal::Prompt { .. } => {
@@ -3195,10 +3269,7 @@ impl SpearmintApp {
         }
         if jump {
             let entry = menu.entries.get(menu.selected)?;
-            return Some(ModalAction::GotoLocation(
-                entry.path.clone(),
-                menu.active_side,
-            ));
+            return Some(menu_target_action(&entry.target, menu.active_side));
         }
         None
     }
@@ -3388,7 +3459,7 @@ impl SpearmintApp {
             if ui.available_width() > 600.0 {
                 ui.add_space(8.0);
                 ui.label(
-                    RichText::new("H 履歴  J 登録先  L 場所")
+                    RichText::new("H 履歴  J 登録先  L 場所  N ネットワーク")
                         .font(body_font(10.5))
                         .color(p.text_dim),
                 );
@@ -4392,6 +4463,8 @@ impl SpearmintApp {
             ModalAction::SubmitJump => self.submit_jump(),
             ModalAction::SubmitPrompt => self.submit_prompt(),
             ModalAction::SubmitPattern => self.submit_pattern(),
+            ModalAction::SubmitNetwork => self.submit_network(),
+            ModalAction::OpenNetworkConnect => self.open_network_connect(),
             ModalAction::ClearMarks => {
                 self.pane_mut(self.active).clear_marks();
                 self.modal = None;
@@ -4472,6 +4545,51 @@ impl SpearmintApp {
             Err(err) => {
                 if let Some(Modal::Jump { error, .. }) = self.modal.as_mut() {
                     *error = Some(err);
+                }
+            }
+        }
+    }
+
+    fn submit_network(&mut self) {
+        let Some(input) = self.modal.as_ref().and_then(|m| match m {
+            Modal::NetworkConnect { input, .. } => Some(input.trim().to_owned()),
+            _ => None,
+        }) else {
+            return;
+        };
+        if input.is_empty() {
+            if let Some(Modal::NetworkConnect { error, .. }) = self.modal.as_mut() {
+                *error = Some("接続先を入力してください".to_owned());
+            }
+            return;
+        }
+        let base =
+            archive::real_anchor(&self.active_pane().path).unwrap_or_else(|| self.home.clone());
+        self.modal = None;
+        self.network_seq = self.network_seq.wrapping_add(1).max(1);
+        let request_id = self.network_seq;
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        let home = self.home.clone();
+        self.show_toast("ネットワークに接続しています…", false);
+        thread::spawn(move || {
+            let result = fs::connect_network(&input, &base, &home);
+            let _ = tx.send(AppEvent::NetworkDone { request_id, result });
+            ctx.request_repaint();
+        });
+    }
+
+    fn handle_network_done(&mut self, result: Result<JumpResult, String>) {
+        match result {
+            Ok(JumpResult { directory, select }) => {
+                self.navigate(self.active, directory, select);
+                self.show_toast("ネットワークに接続しました", false);
+            }
+            Err(err) => {
+                if self.modal.is_none() {
+                    self.show_alert("ネットワークに接続できません", err);
+                } else {
+                    self.show_toast(err, true);
                 }
             }
         }
@@ -5003,6 +5121,11 @@ impl SpearmintApp {
                             error,
                             focus,
                         } => draw_jump(ui, &p, input, focus, error, &mut action),
+                        Modal::NetworkConnect {
+                            input,
+                            error,
+                            focus,
+                        } => draw_network_connect(ui, &p, input, focus, error, &mut action),
                         Modal::Prompt {
                             kind,
                             value,
@@ -5087,7 +5210,7 @@ fn dialog_button(ui: &mut Ui, label: &str, kind: BtnKind, p: &Palette) -> bool {
     .clicked()
 }
 
-const HELP_SECTIONS: [(&str, &[(&str, &str)]); 9] = [
+const HELP_SECTIONS: [(&str, &[(&str, &str)]); 10] = [
     (
         "移動・ジャンプ",
         &[
@@ -5102,8 +5225,8 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 9] = [
             ("Shift+Enter", "フォルダ・書庫を反対側のペインで開く"),
             ("Shift+Backspace", "書庫から出る"),
             (
-                "H / J / L",
-                "履歴 / 登録先 / 場所へジャンプ（H は ← / → で左右の履歴）",
+                "H / J / L / N",
+                "履歴 / 登録先 / 場所 / ネットワークへジャンプ（H は ← / → で左右の履歴）",
             ),
             ("Alt+← / →", "履歴を戻る / 進む"),
             ("Alt+↑ / ↓", "ページ単位で移動"),
@@ -5183,6 +5306,14 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 9] = [
             ("G / Shift+G", "先頭 / 末尾へ"),
             ("+ / -", "画像を拡大・縮小"),
             ("[ / ]", "画像をフィット / 100% 表示"),
+        ],
+    ),
+    (
+        "ネットワーク",
+        &[
+            ("N", "マウント済みのネットワークの場所 / 接続先を選ぶ"),
+            ("smb://server/share", "共有の URL（macOS など）"),
+            (r"\\server\share", "UNC パス（Windows）"),
         ],
     ),
     (
@@ -5518,7 +5649,7 @@ fn draw_menu(
     } else {
         (max_h - 150.0).clamp(120.0, 430.0)
     };
-    let mut chosen: Option<(usize, PathBuf)> = None;
+    let mut chosen: Option<(usize, MenuTarget)> = None;
     let mut scroll = ScrollArea::vertical()
         .id_salt("spearmint-menu-scroll")
         .max_height(list_h)
@@ -5534,6 +5665,7 @@ fn draw_menu(
                     "このペインの履歴はありません。← / → で左右の履歴を切り替えできます。"
                 }
                 MenuKind::Places => "場所が見つかりません。",
+                MenuKind::Network => "ネットワークの場所はまだありません。",
             };
             ui.label(
                 RichText::new(text)
@@ -5610,13 +5742,13 @@ fn draw_menu(
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
             if response.clicked() {
-                chosen = Some((index, entry.path.clone()));
+                chosen = Some((index, entry.target.clone()));
             }
         }
     });
-    if let Some((index, path)) = chosen {
+    if let Some((index, target)) = chosen {
         menu.selected = index;
-        *action = Some(ModalAction::GotoLocation(path, menu.active_side));
+        *action = Some(menu_target_action(&target, menu.active_side));
     }
 
     if menu.kind == MenuKind::Favorites {
@@ -5685,6 +5817,7 @@ fn draw_menu(
         MenuKind::Favorites => "↑↓: 選択 ・ Enter / 0〜9: 移動 ・ Space: 登録/解除 ・ Esc: 閉じる",
         MenuKind::History => "↑↓: 選択 ・ ← / →: ペイン切替 ・ Enter / 0〜9: 移動 ・ Esc: 閉じる",
         MenuKind::Places => "↑↓: 選択 ・ Enter / 0〜9: 移動 ・ Esc: 閉じる",
+        MenuKind::Network => "↑↓: 選択 ・ Enter / 0〜9: 移動 / 接続 ・ Esc: 閉じる",
     };
     ui.add_space(8.0);
     ui.horizontal(|ui| {
@@ -5820,6 +5953,88 @@ fn draw_sort(ui: &mut Ui, p: &Palette, sort: &mut SortModal, action: &mut Option
                     side: sort.side,
                     sort: sort.spec(),
                 });
+            }
+            if dialog_button(ui, "キャンセル", BtnKind::Normal, p) {
+                *action = Some(ModalAction::Close);
+            }
+        });
+    });
+}
+
+fn network_connect_hint() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "smb://server/share など（OS の認証画面で接続）"
+    } else if cfg!(windows) {
+        r"\\server\share ・ smb://server/share"
+    } else {
+        "smb://server/share など（GVFS / マウント済みパス）"
+    }
+}
+
+fn network_input_example() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "例: smb://server/share ・ afp://server/share"
+    } else if cfg!(windows) {
+        r"例: \\server\share ・ smb://server/share"
+    } else {
+        "例: smb://server/share ・ /run/user/.../gvfs/..."
+    }
+}
+
+fn network_platform_hint() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "smb:// / afp:// / nfs:// / webdav:// の URL。OS の認証画面が開くことがあります。"
+    } else if cfg!(windows) {
+        r"UNC パス（\\server\share）または smb://。既存の資格情報で接続できる共有に使えます。"
+    } else {
+        "smb:// などは gio (GVFS) で接続します。マウント済みのパスも入力できます。"
+    }
+}
+
+fn draw_network_connect(
+    ui: &mut Ui,
+    p: &Palette,
+    input: &mut String,
+    focus: &mut bool,
+    error: &Option<String>,
+    action: &mut Option<ModalAction>,
+) {
+    ui.label(
+        RichText::new("ネットワークの共有やサーバー")
+            .font(body_font(12.0))
+            .color(p.text_muted),
+    );
+    ui.add_space(6.0);
+    let mut output = TextEdit::singleline(input)
+        .id(Id::unique("modal-network-input"))
+        .font(body_font(14.0))
+        .desired_width(f32::INFINITY)
+        .margin(Margin::symmetric(10, 9))
+        .hint_text(network_input_example())
+        .show(ui);
+    if *focus {
+        focus_text_edit(&mut output, ui, true);
+        *focus = false;
+    }
+    if let Some(err) = error {
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(err.as_str())
+                .font(body_font(12.0))
+                .color(p.danger),
+        );
+    }
+    ui.add_space(8.0);
+    ui.label(
+        RichText::new(network_platform_hint())
+            .font(body_font(11.0))
+            .color(p.text_muted),
+    );
+    ui.add_space(14.0);
+    ui.horizontal(|ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if dialog_button(ui, "接続", BtnKind::Primary, p) {
+                *action = Some(ModalAction::SubmitNetwork);
             }
             if dialog_button(ui, "キャンセル", BtnKind::Normal, p) {
                 *action = Some(ModalAction::Close);
@@ -6996,6 +7211,24 @@ mod tests {
         viewer.scroll_to_bottom = false;
         assert!(viewer.scroll_by(-1.0e9, -1.0e9));
         assert_eq!((viewer.scroll_x, viewer.scroll_y), (0.0, 0.0));
+    }
+
+    #[test]
+    fn network_menu_actions_are_targeted() {
+        assert_eq!(MenuKind::Network.title(), "ネットワークへ移動");
+        assert_eq!(
+            Modal::Menu(MenuModal::new(MenuKind::Network, Vec::new(), Side::Left)).title(),
+            "ネットワークへ移動"
+        );
+        assert_eq!(
+            menu_target_action(&MenuTarget::ConnectNetwork, Side::Left),
+            ModalAction::OpenNetworkConnect
+        );
+        let path = PathBuf::from("/Volumes/share");
+        assert_eq!(
+            menu_target_action(&MenuTarget::Location(path.clone()), Side::Right),
+            ModalAction::GotoLocation(path, Side::Right)
+        );
     }
 
     #[test]

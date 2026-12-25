@@ -556,6 +556,529 @@ pub fn list_places() -> Vec<Place> {
     places
 }
 
+// ---------------------------------------------------------------------------
+// Network locations
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NetworkLocation {
+    pub label: String,
+    pub path: PathBuf,
+    pub detail: String,
+}
+
+/// List mounted network filesystems (and GVFS shares on Linux), newest data
+/// straight from the OS so freshly mounted shares appear on the next `N`.
+pub fn list_network_locations() -> Vec<NetworkLocation> {
+    #[cfg(target_os = "macos")]
+    {
+        return list_macos_network_locations();
+    }
+    #[cfg(windows)]
+    {
+        return list_windows_network_locations();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        return list_linux_network_locations();
+    }
+    #[allow(unreachable_code)]
+    Vec::new()
+}
+
+#[cfg(target_os = "macos")]
+fn list_macos_network_locations() -> Vec<NetworkLocation> {
+    let Ok(output) = Command::new("/sbin/mount").output() else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut locations = parse_macos_mounts(&text);
+    locations.retain(|location| location.path.is_dir());
+    locations
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_mounts(text: &str) -> Vec<NetworkLocation> {
+    let mut seen = HashSet::new();
+    let mut locations = Vec::new();
+    for line in text.lines() {
+        let Some((mount_text, options)) = line.rsplit_once(" (") else {
+            continue;
+        };
+        let fs_type = options
+            .trim_end_matches(')')
+            .split(',')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let Some(protocol) = macos_network_protocol(fs_type) else {
+            continue;
+        };
+        let Some((source, mount_point)) = mount_text.rsplit_once(" on ") else {
+            continue;
+        };
+        let path = PathBuf::from(mount_point.trim());
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        let label = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| path.display().to_string());
+        let source = source.trim();
+        locations.push(NetworkLocation {
+            label,
+            path,
+            detail: format!("{protocol} ・ {source}"),
+        });
+    }
+    locations
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_network_protocol(fs_type: &str) -> Option<&'static str> {
+    let fs_type = fs_type.to_ascii_lowercase();
+    if fs_type.starts_with("smb") || fs_type == "cifs" {
+        Some("SMB")
+    } else if fs_type.starts_with("afp") {
+        Some("AFP")
+    } else if fs_type.starts_with("nfs") {
+        Some("NFS")
+    } else if fs_type.starts_with("webdav") || fs_type == "dav" {
+        Some("WebDAV")
+    } else if fs_type.starts_with("ftp") {
+        Some("FTP")
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn list_windows_network_locations() -> Vec<NetworkLocation> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+    use windows_sys::Win32::System::WindowsProgramming::DRIVE_REMOTE;
+
+    let mut locations = Vec::new();
+    for letter in b'A'..=b'Z' {
+        let drive = format!("{}:\\", letter as char);
+        let wide: Vec<u16> = std::ffi::OsStr::new(&drive)
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        // SAFETY: `wide` is NUL-terminated for the duration of the call.
+        let kind = unsafe { GetDriveTypeW(wide.as_ptr()) };
+        if kind == DRIVE_REMOTE {
+            locations.push(NetworkLocation {
+                label: format!("ネットワーク {}:", letter as char),
+                path: PathBuf::from(&drive),
+                detail: "ネットワーク ドライブ".to_owned(),
+            });
+        }
+    }
+    locations
+}
+
+#[cfg(target_os = "linux")]
+fn list_linux_network_locations() -> Vec<NetworkLocation> {
+    let mut locations = std::fs::read_to_string("/proc/self/mounts")
+        .ok()
+        .map(|text| parse_proc_mounts(&text))
+        .unwrap_or_default();
+    locations.retain(|location| location.path.is_dir());
+    let mut seen: HashSet<PathBuf> = locations
+        .iter()
+        .map(|location| location.path.clone())
+        .collect();
+    if let Some(root) = gvfs_root() {
+        if let Ok(read) = fs::read_dir(&root) {
+            let mut dirs: Vec<PathBuf> = read
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.is_dir())
+                .collect();
+            dirs.sort();
+            for path in dirs {
+                if !seen.insert(path.clone()) {
+                    continue;
+                }
+                let name = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let (label, detail) = gvfs_share_text(&name);
+                locations.push(NetworkLocation {
+                    label,
+                    path,
+                    detail,
+                });
+            }
+        }
+    }
+    locations
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_mounts(text: &str) -> Vec<NetworkLocation> {
+    let mut seen = HashSet::new();
+    let mut locations = Vec::new();
+    for line in text.lines() {
+        let mut fields = line.split_whitespace();
+        let Some(source) = fields.next() else {
+            continue;
+        };
+        let Some(mount_point) = fields.next() else {
+            continue;
+        };
+        let Some(fs_type) = fields.next() else {
+            continue;
+        };
+        let Some(protocol) = linux_network_protocol(fs_type) else {
+            continue;
+        };
+        let path = PathBuf::from(unescape_proc_path(mount_point));
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        let label = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| path.display().to_string());
+        let source = unescape_proc_path(source);
+        locations.push(NetworkLocation {
+            label,
+            path,
+            detail: format!("{protocol} ・ {source}"),
+        });
+    }
+    locations
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_network_protocol(fs_type: &str) -> Option<&'static str> {
+    let fs_type = fs_type.to_ascii_lowercase();
+    match fs_type.as_str() {
+        "nfs" | "nfs4" => Some("NFS"),
+        "cifs" | "smb3" | "smbfs" => Some("SMB"),
+        "afs" => Some("AFS"),
+        "ceph" => Some("Ceph"),
+        "glusterfs" => Some("GlusterFS"),
+        "davfs" | "davfs2" => Some("WebDAV"),
+        "sshfs" | "fuse.sshfs" => Some("SSHFS"),
+        "9p" => Some("9P"),
+        _ => None,
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn unescape_proc_path(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'\\' && index + 3 < bytes.len() {
+            let digits = &bytes[index + 1..index + 4];
+            if digits.iter().all(|byte| (b'0'..=b'7').contains(byte)) {
+                let value = (digits[0] - b'0') * 64 + (digits[1] - b'0') * 8 + (digits[2] - b'0');
+                out.push(value);
+                index += 4;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn gvfs_share_text(name: &str) -> (String, String) {
+    if let Some(rest) = name.strip_prefix("smb-share:") {
+        let mut server = None;
+        let mut share = None;
+        for field in rest.split(',') {
+            if let Some(value) = field.strip_prefix("server=") {
+                server = Some(value);
+            } else if let Some(value) = field.strip_prefix("share=") {
+                share = Some(value);
+            }
+        }
+        if let Some(share) = share {
+            let label = percent_decode(share);
+            let detail = match server {
+                Some(server) => format!("SMB ・ {}", percent_decode(server)),
+                None => "SMB".to_owned(),
+            };
+            return (label, detail);
+        }
+    }
+    (name.to_owned(), "GVFS".to_owned())
+}
+
+#[cfg(target_os = "linux")]
+fn gvfs_root() -> Option<PathBuf> {
+    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
+        let candidate = PathBuf::from(runtime).join("gvfs");
+        if candidate.is_dir() {
+            return Some(candidate);
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let uid = fs::metadata("/proc/self").ok()?.uid();
+        let candidate = PathBuf::from(format!("/run/user/{uid}/gvfs"));
+        if candidate.is_dir() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+#[cfg(any(windows, test))]
+fn smb_url_to_unc(input: &str) -> Result<String, String> {
+    let Some((scheme, rest)) = input.split_once("://") else {
+        return Err("smb:// の形式で入力してください".to_owned());
+    };
+    if !scheme.eq_ignore_ascii_case("smb") {
+        return Err("UNC パスに変換できるのは smb:// URL だけです".to_owned());
+    }
+    let rest = rest.split(['?', '#']).next().unwrap_or(rest);
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    if authority.is_empty() {
+        return Err("サーバー名がありません".to_owned());
+    }
+    if authority.contains('@') {
+        return Err("Windows ではユーザー名付き URL は使えません。UNC パスかユーザー名なしの smb:// を入力してください".to_owned());
+    }
+    if authority.contains(':') {
+        return Err("Windows の UNC パスではポート番号を指定できません".to_owned());
+    }
+    let mut segments = path.split('/').filter(|segment| !segment.is_empty());
+    let Some(share) = segments.next() else {
+        return Err("共有名がありません（smb://server/share）".to_owned());
+    };
+    let mut unc = format!(r"\\{}\{}", percent_decode(authority), percent_decode(share));
+    for segment in segments {
+        unc.push('\\');
+        unc.push_str(&percent_decode(segment));
+    }
+    Ok(unc)
+}
+
+#[cfg(any(target_os = "linux", windows, test))]
+fn percent_decode(input: &str) -> String {
+    fn hex(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            if let (Some(high), Some(low)) = (hex(bytes[index + 1]), hex(bytes[index + 2])) {
+                out.push(high * 16 + low);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn uri_scheme(input: &str) -> Option<String> {
+    let (scheme, _) = input.split_once("://")?;
+    if scheme.is_empty()
+        || !scheme
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.'))
+    {
+        return None;
+    }
+    Some(scheme.to_ascii_lowercase())
+}
+
+/// Resolve or mount a network destination. Blocking; call from a worker thread.
+/// `base` and `home` are used for direct filesystem paths and UNC paths.
+pub fn connect_network(input: &str, base: &Path, home: &Path) -> Result<JumpResult, String> {
+    let input = input.trim();
+    if input.is_empty() {
+        return Err("ネットワークの接続先を入力してください".to_owned());
+    }
+    if let Some(scheme) = uri_scheme(input) {
+        connect_network_uri(input, &scheme, base, home)
+    } else {
+        resolve_jump(input, base, home)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn connect_network_uri(
+    input: &str,
+    scheme: &str,
+    _base: &Path,
+    _home: &Path,
+) -> Result<JumpResult, String> {
+    if !matches!(
+        scheme,
+        "smb" | "cifs" | "afp" | "nfs" | "webdav" | "webdavs"
+    ) {
+        return Err(format!(
+            "対応していないネットワーク URL です（{scheme}://）。smb:// / afp:// / nfs:// / webdav:// を使えます"
+        ));
+    }
+    let url = if scheme == "cifs" {
+        let rest = input.split_once("://").map(|(_, rest)| rest).unwrap_or("");
+        format!("smb://{rest}")
+    } else {
+        input.to_owned()
+    };
+    let script = "on run argv\n    return POSIX path of (mount volume (item 1 of argv))\nend run";
+    let output = Command::new("/usr/bin/osascript")
+        .arg("-e")
+        .arg(script)
+        .arg(&url)
+        .output()
+        .map_err(|err| format!("osascript を起動できません: {err}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let message = stderr.trim();
+        return Err(if message.is_empty() {
+            "OS のネットワーク接続が失敗しました".to_owned()
+        } else {
+            message.to_owned()
+        });
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mounted = stdout.trim();
+    if mounted.is_empty() || mounted == "missing value" {
+        return Err("接続先のパスを取得できませんでした".to_owned());
+    }
+    let path = PathBuf::from(mounted);
+    let metadata = fs::metadata(&path).map_err(|err| fs_error(&path, &err))?;
+    if !metadata.is_dir() {
+        return Err(format!(
+            "接続先がフォルダではありません: {}",
+            path.display()
+        ));
+    }
+    Ok(JumpResult {
+        directory: path,
+        select: None,
+    })
+}
+
+#[cfg(windows)]
+fn connect_network_uri(
+    input: &str,
+    scheme: &str,
+    _base: &Path,
+    _home: &Path,
+) -> Result<JumpResult, String> {
+    if scheme != "smb" {
+        return Err(format!(
+            "Windows では {scheme}:// に直接接続できません。\\\\server\\share または smb://server/share を入力してください"
+        ));
+    }
+    let unc = smb_url_to_unc(input)?;
+    let path = PathBuf::from(&unc);
+    let metadata = fs::metadata(&path).map_err(|err| fs_error(&path, &err))?;
+    if metadata.is_dir() {
+        Ok(JumpResult {
+            directory: path,
+            select: None,
+        })
+    } else {
+        let parent = path
+            .parent()
+            .ok_or_else(|| format!("親フォルダを特定できません: {}", path.display()))?
+            .to_path_buf();
+        Ok(JumpResult {
+            directory: parent,
+            select: Some(path),
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn connect_network_uri(
+    input: &str,
+    _scheme: &str,
+    _base: &Path,
+    _home: &Path,
+) -> Result<JumpResult, String> {
+    let gvfs_before = gvfs_root();
+    let before = gvfs_before
+        .as_deref()
+        .map(list_gvfs_dirs)
+        .unwrap_or_default();
+    let output = Command::new("gio")
+        .args(["mount", input])
+        .output()
+        .map_err(|err| format!("gio を実行できません: {err}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let message = stderr.trim();
+        return Err(if message.is_empty() {
+            "ネットワークへの接続に失敗しました".to_owned()
+        } else {
+            message.to_owned()
+        });
+    }
+    let root = gvfs_before
+        .or_else(gvfs_root)
+        .ok_or_else(|| "GVFS のマウント先が見つかりません".to_owned())?;
+    let mut added: Vec<PathBuf> = list_gvfs_dirs(&root)
+        .into_iter()
+        .filter(|path| !before.contains(path))
+        .collect();
+    added.sort();
+    if let [path] = added.as_slice() {
+        return Ok(JumpResult {
+            directory: path.clone(),
+            select: None,
+        });
+    }
+    Err(
+        "接続しましたが、保存先のフォルダを特定できませんでした。N の一覧から選んでください"
+            .to_owned(),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn list_gvfs_dirs(root: &Path) -> Vec<PathBuf> {
+    let Ok(read) = fs::read_dir(root) else {
+        return Vec::new();
+    };
+    read.flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .collect()
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+fn connect_network_uri(
+    input: &str,
+    scheme: &str,
+    _base: &Path,
+    _home: &Path,
+) -> Result<JumpResult, String> {
+    Err(format!(
+        "この環境では {scheme}:// に直接接続できません。OS でマウントしてからパスを入力してください（{input}）"
+    ))
+}
+
 /// Resolve typed user input, including `~`, quoted paths, and paths relative
 /// to the active pane. If the target is a file, returns its parent and the
 /// file to select.
@@ -2164,6 +2687,65 @@ mod tests {
             _ => panic!("expected text preview"),
         }
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn macos_mount_parser_keeps_only_network_volumes() {
+        let text = "//user@nas/Share on /Volumes/My Share (smbfs, nodev, nosuid, mounted by user)\nserver:/export on /mnt/nfs (nfs, nodev)\n/dev/disk1s1 on / (apfs, local)\n";
+        let locations = parse_macos_mounts(text);
+        assert_eq!(locations.len(), 2);
+        assert_eq!(locations[0].label, "My Share");
+        assert_eq!(locations[0].path, PathBuf::from("/Volumes/My Share"));
+        assert_eq!(locations[0].detail, "SMB ・ //user@nas/Share");
+        assert_eq!(locations[1].label, "nfs");
+        assert_eq!(locations[1].detail, "NFS ・ server:/export");
+    }
+
+    #[test]
+    fn proc_mount_parser_handles_remote_types_and_escapes() {
+        let text = "//192.168.1.2/Team /mnt/my\\040share cifs rw,vers=3.0 0 0\nserver:/export /mnt/nfs nfs4 rw 0 0\n/dev/disk1 / ext4 rw 0 0\nnone /run/user/1000/gvfs fuse.gvfsd-fuse rw 0 0\n";
+        let locations = parse_proc_mounts(text);
+        assert_eq!(locations.len(), 2);
+        assert_eq!(locations[0].label, "my share");
+        assert_eq!(locations[0].path, PathBuf::from("/mnt/my share"));
+        assert_eq!(locations[0].detail, "SMB ・ //192.168.1.2/Team");
+        assert_eq!(locations[1].label, "nfs");
+        assert_eq!(locations[1].path, PathBuf::from("/mnt/nfs"));
+    }
+
+    #[test]
+    fn smb_urls_convert_to_unc_and_reject_unsupported_forms() {
+        assert_eq!(
+            smb_url_to_unc("smb://nas.local/Public/docs").unwrap(),
+            r"\\nas.local\Public\docs"
+        );
+        assert_eq!(
+            smb_url_to_unc("SMB://nas/My%20Share/a%20b").unwrap(),
+            r"\\nas\My Share\a b"
+        );
+        assert!(smb_url_to_unc("smb://user@nas/Public").is_err());
+        assert!(smb_url_to_unc("smb://nas:445/Public").is_err());
+        assert!(smb_url_to_unc("afp://nas/Public").is_err());
+    }
+
+    #[test]
+    fn gvfs_share_names_are_readable() {
+        assert_eq!(
+            gvfs_share_text("smb-share:server=nas.local,share=My%20Share"),
+            ("My Share".to_owned(), "SMB ・ nas.local".to_owned())
+        );
+        assert_eq!(
+            gvfs_share_text("sftp:host=nas"),
+            ("sftp:host=nas".to_owned(), "GVFS".to_owned())
+        );
+    }
+
+    #[test]
+    fn uri_scheme_is_recognized_case_insensitively() {
+        assert_eq!(uri_scheme("SMB://nas/Public"), Some("smb".to_owned()));
+        assert_eq!(uri_scheme("smb://nas/Public"), Some("smb".to_owned()));
+        assert_eq!(uri_scheme("/Volumes/Public"), None);
+        assert_eq!(uri_scheme("bad scheme://x"), None);
     }
 
     #[test]
