@@ -273,8 +273,8 @@ struct ViewerState {
     name: String,
     request_id: u64,
     content: ViewerContent,
-    /// Text content with line numbers, prepared when the preview arrives.
-    text_numbered: String,
+    /// Text content with colored line numbers, prepared when the preview arrives.
+    text_job: Option<Arc<egui::text::LayoutJob>>,
     scroll_x: f32,
     scroll_y: f32,
     max_scroll_x: f32,
@@ -1698,7 +1698,7 @@ impl SpearmintApp {
             name,
             request_id,
             content: ViewerContent::Loading,
-            text_numbered: String::new(),
+            text_job: None,
             scroll_x: 0.0,
             scroll_y: 0.0,
             max_scroll_x: 0.0,
@@ -1722,16 +1722,17 @@ impl SpearmintApp {
 
     fn handle_viewer_ready(&mut self, request_id: u64, result: Result<Preview, String>) {
         let ctx = self.ctx.clone();
+        let palette = self.palette;
         let Some(Modal::Viewer(viewer)) = self.modal.as_mut() else {
             return;
         };
         if viewer.request_id != request_id {
             return;
         }
-        let mut text_numbered = String::new();
+        let mut text_job = None;
         let content = match result {
             Ok(Preview::Text(text)) => {
-                text_numbered = number_text_lines(&text.text);
+                text_job = numbered_text_layout(&text.text, palette.accent, palette.text);
                 ViewerContent::Text(text)
             }
             Ok(Preview::Binary(binary)) => ViewerContent::Binary(binary),
@@ -1756,7 +1757,7 @@ impl SpearmintApp {
             Err(err) => ViewerContent::Failed(err),
         };
         viewer.content = content;
-        viewer.text_numbered = text_numbered;
+        viewer.text_job = text_job.map(Arc::new);
         viewer.scroll_x = 0.0;
         viewer.scroll_y = 0.0;
         viewer.max_scroll_x = 0.0;
@@ -6222,18 +6223,41 @@ fn draw_progress(
     });
 }
 
-fn number_text_lines(text: &str) -> String {
+fn numbered_text_layout(
+    text: &str,
+    number_color: Color32,
+    text_color: Color32,
+) -> Option<egui::text::LayoutJob> {
     let lines: Vec<&str> = text.lines().collect();
     if lines.is_empty() {
-        return String::new();
+        return None;
     }
     let width = lines.len().to_string().len();
-    let mut out = String::new();
+    let font = mono_font(12.5);
+    let number_format = egui::text::TextFormat {
+        font_id: font.clone(),
+        color: number_color,
+        ..Default::default()
+    };
+    let text_format = egui::text::TextFormat {
+        font_id: font,
+        color: text_color,
+        ..Default::default()
+    };
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = f32::INFINITY;
     for (index, line) in lines.iter().enumerate() {
-        out.push_str(&format!("{:>width$}  {line}\n", index + 1, width = width));
+        if index > 0 {
+            job.append("\n", 0.0, text_format.clone());
+        }
+        job.append(
+            &format!("{:>width$}  ", index + 1, width = width),
+            0.0,
+            number_format.clone(),
+        );
+        job.append(line, 0.0, text_format.clone());
     }
-    out.pop();
-    out
+    Some(job)
 }
 
 fn hex_dump(bytes: &[u8]) -> String {
@@ -6389,7 +6413,7 @@ fn draw_viewer(
                 }
                 ViewerContent::Text(text) => {
                     let empty = text.text.is_empty();
-                    let body = viewer.text_numbered.clone();
+                    let job = viewer.text_job.clone();
                     let mut scroll = ScrollArea::both()
                         .id_salt("viewer-text-scroll")
                         .auto_shrink([false, false])
@@ -6407,13 +6431,8 @@ fn draw_viewer(
                                     .font(body_font(12.0))
                                     .color(p.text_muted),
                             );
-                        } else {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(body).font(mono_font(12.5)).color(p.text),
-                                )
-                                .extend(),
-                            );
+                        } else if let Some(job) = job {
+                            ui.add(egui::Label::new(job).extend());
                         }
                     });
                     sync_viewer_scroll(viewer, &output, ui.ctx());
@@ -6853,17 +6872,21 @@ mod tests {
     }
 
     #[test]
-    fn text_lines_are_numbered_for_the_viewer() {
-        assert_eq!(number_text_lines(""), "");
-        assert_eq!(number_text_lines("one"), "1  one");
-        assert_eq!(number_text_lines("one\ntwo\n"), "1  one\n2  two");
+    fn viewer_line_numbers_use_a_distinct_color() {
+        let number_color = Color32::from_rgb(1, 255, 2);
+        let text_color = Color32::from_rgb(240, 240, 240);
+        assert!(numbered_text_layout("", number_color, text_color).is_none());
+        let job = numbered_text_layout("one\ntwo\n", number_color, text_color).unwrap();
+        assert_eq!(job.text, "1  one\n2  two");
+        let colors: Vec<_> = job.sections.iter().map(|s| s.format.color).collect();
+        assert_eq!(colors, [number_color, text_color, number_color, text_color]);
         let many = (1..=10)
             .map(|number| format!("line {number}"))
             .collect::<Vec<_>>()
             .join("\n");
-        let numbered = number_text_lines(&many);
-        assert!(numbered.contains(" 1  line 1\n"));
-        assert!(numbered.contains("\n10  line 10"));
+        let numbered = numbered_text_layout(&many, number_color, text_color).unwrap();
+        assert!(numbered.text.contains(" 1  line 1\n"));
+        assert!(numbered.text.contains("\n10  line 10"));
     }
 
     #[test]
@@ -6934,7 +6957,7 @@ mod tests {
             name: "test".to_owned(),
             request_id: 0,
             content: ViewerContent::Loading,
-            text_numbered: String::new(),
+            text_job: None,
             scroll_x: 0.0,
             scroll_y: 0.0,
             max_scroll_x: max_x,
