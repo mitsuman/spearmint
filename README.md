@@ -2,6 +2,11 @@
   <img src="assets/icons/icon_256.png" width="128" alt="Spearmint アイコン">
   <h1>Spearmint</h1>
   <p><strong>X68000 時代の 2 画面ファイラに憧れて作った、軽量・高速なネイティブファイルマネージャー。</strong></p>
+  <p>
+    <a href="https://github.com/mitsuman/spearmint/actions/workflows/ci.yml"><img src="https://github.com/mitsuman/spearmint/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
+    <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/rust-1.95%2B-orange.svg" alt="Rust 1.95+"></a>
+  </p>
 </div>
 
 ![Spearmint のメイン画面](docs/screenshots/main.png)
@@ -268,11 +273,13 @@ install -m 644 assets/icons/icon_128.png \
 
 ### GitHub Actions
 
-`.github/workflows/ci.yml` が macOS / Ubuntu / Windows でテスト・リリースビルドを行い、次の成果物をアップロードします。
+`.github/workflows/ci.yml` が `main` への push と pull request で macOS / Ubuntu / Windows のテスト・リリースビルドを行い、次の成果物をアップロードします。同じブランチの古い実行は自動的にキャンセルされます。
 
 - macOS: `Spearmint-macOS.zip`、`Spearmint-0.2.4-macOS-*.dmg`
 - Windows: `Spearmint-Windows.zip`
 - Linux: `Spearmint-Linux-x86_64.tar.gz`
+
+macOS のジョブは Intel ランナー（`macos-15-intel`）で実行します。Apple Silicon 向けの配布物はローカルで `./scripts/bundle-macos.sh` を実行して作成してください。
 
 ## 設定
 
