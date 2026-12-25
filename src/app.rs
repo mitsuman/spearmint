@@ -2465,8 +2465,14 @@ impl eframe::App for SpearmintApp {
         }
 
         let p = self.palette;
-        if matches!(self.modal, Some(Modal::Viewer(_))) {
-            self.draw_fullscreen_viewer(ui, &p);
+        if matches!(self.modal, Some(Modal::Viewer(_)))
+            || matches!(self.modal, Some(Modal::Help { .. }))
+        {
+            if matches!(self.modal, Some(Modal::Viewer(_))) {
+                self.draw_fullscreen_viewer(ui, &p);
+            } else {
+                self.draw_fullscreen_help(ui, &p);
+            }
             ctx.request_repaint_after(Duration::from_millis(1000));
             if ctx.input(|i| !i.events.is_empty()) {
                 ctx.request_repaint();
@@ -4751,54 +4757,7 @@ impl SpearmintApp {
         egui::CentralPanel::default()
             .frame(Frame::new().fill(p.bg).inner_margin(Margin::same(0)))
             .show(ui, |ui| {
-                Frame::new()
-                    .fill(p.panel_header)
-                    .stroke(Stroke::new(1.0, p.line_dim))
-                    .inner_margin(Margin {
-                        left: 18,
-                        right: 12,
-                        top: 8,
-                        bottom: 8,
-                    })
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            let title_w = (ui.available_width() - 104.0).max(80.0);
-                            ui.allocate_ui_with_layout(
-                                Vec2::new(title_w, 24.0),
-                                Layout::left_to_right(Align::Center),
-                                |ui| {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(&title)
-                                                .font(body_font(16.0))
-                                                .color(p.accent),
-                                        )
-                                        .truncate(),
-                                    );
-                                },
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if button(
-                                    ui,
-                                    "閉じる",
-                                    &body_font(12.5),
-                                    BtnKind::Normal,
-                                    false,
-                                    true,
-                                    32.0,
-                                    14.0,
-                                    84.0,
-                                    p,
-                                )
-                                .on_hover_text("閉じる (Enter / Esc / V / Q)")
-                                .clicked()
-                                {
-                                    action = Some(ModalAction::Close);
-                                }
-                            });
-                        });
-                    });
+                draw_fullscreen_header(ui, p, &title, "閉じる (Enter / Esc / V / Q)", &mut action);
                 Frame::new()
                     .fill(p.bg)
                     .inner_margin(Margin {
@@ -4810,6 +4769,51 @@ impl SpearmintApp {
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         draw_viewer(ui, p, viewer, &mut action);
+                    });
+            });
+        self.modal = Some(modal);
+        if let Some(action) = action {
+            self.perform_modal_action(action, &ctx);
+        }
+    }
+
+    fn draw_fullscreen_help(&mut self, ui: &mut Ui, p: &Palette) {
+        let Some(mut modal) = self.modal.take() else {
+            return;
+        };
+        let Modal::Help {
+            scroll_y,
+            scroll_dirty,
+            scroll_to_bottom,
+        } = &mut modal
+        else {
+            self.modal = Some(modal);
+            return;
+        };
+        let ctx = ui.ctx().clone();
+        let mut action = None;
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(p.bg).inner_margin(Margin::same(0)))
+            .show(ui, |ui| {
+                draw_fullscreen_header(
+                    ui,
+                    p,
+                    "ヘルプ / ショートカット",
+                    "閉じる (Enter / Esc)",
+                    &mut action,
+                );
+                Frame::new()
+                    .fill(p.bg)
+                    .inner_margin(Margin {
+                        left: 20,
+                        right: 20,
+                        top: 16,
+                        bottom: 16,
+                    })
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        let max_h = ui.available_height();
+                        draw_help(ui, p, max_h, scroll_y, scroll_dirty, scroll_to_bottom);
                     });
             });
         self.modal = Some(modal);
@@ -4906,18 +4910,7 @@ impl SpearmintApp {
                         bottom: 16,
                     })
                     .show(ui, |ui| match &mut modal {
-                        Modal::Help {
-                            scroll_y,
-                            scroll_dirty,
-                            scroll_to_bottom,
-                        } => draw_help(
-                            ui,
-                            &p,
-                            max_content_h,
-                            scroll_y,
-                            scroll_dirty,
-                            scroll_to_bottom,
-                        ),
+                        Modal::Help { .. } => {}
                         Modal::Settings => draw_settings(
                             ui,
                             &p,
@@ -5144,6 +5137,61 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 9] = [
     ),
 ];
 
+fn draw_fullscreen_header(
+    ui: &mut Ui,
+    p: &Palette,
+    title: &str,
+    close_hint: &str,
+    action: &mut Option<ModalAction>,
+) {
+    Frame::new()
+        .fill(p.panel_header)
+        .stroke(Stroke::new(1.0, p.line_dim))
+        .inner_margin(Margin {
+            left: 18,
+            right: 12,
+            top: 8,
+            bottom: 8,
+        })
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let title_w = (ui.available_width() - 104.0).max(80.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(title_w, 24.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(title).font(body_font(16.0)).color(p.accent),
+                            )
+                            .truncate(),
+                        );
+                    },
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if button(
+                        ui,
+                        "閉じる",
+                        &body_font(12.5),
+                        BtnKind::Normal,
+                        false,
+                        true,
+                        32.0,
+                        14.0,
+                        84.0,
+                        p,
+                    )
+                    .on_hover_text(close_hint)
+                    .clicked()
+                    {
+                        *action = Some(ModalAction::Close);
+                    }
+                });
+            });
+        });
+}
+
 fn draw_help(
     ui: &mut Ui,
     p: &Palette,
@@ -5162,39 +5210,39 @@ fn draw_help(
     let output = scroll.show(ui, |ui| {
         ui.label(
             RichText::new("キーボードだけで、速く。")
-                .font(display_font(12.0))
+                .font(display_font(13.0))
                 .color(p.accent),
         );
         ui.label(
             RichText::new("↑↓ / PgUp・PgDn: スクロール ・ Enter / Esc: 閉じる")
-                .font(body_font(10.5))
+                .font(body_font(11.0))
                 .color(p.text_muted),
         );
-        ui.add_space(8.0);
+        ui.add_space(10.0);
         for (section, rows) in HELP_SECTIONS {
-            ui.label(RichText::new(section).font(body_font(12.0)).color(p.mark));
-            ui.add_space(3.0);
+            ui.label(RichText::new(section).font(body_font(13.0)).color(p.mark));
+            ui.add_space(4.0);
             for &(key, desc) in rows {
                 ui.horizontal(|ui| {
                     ui.add_sized(
-                        [172.0, 19.0],
+                        [196.0, 21.0],
                         egui::Label::new(
-                            RichText::new(key).font(mono_font(11.0)).color(p.accent),
+                            RichText::new(key).font(mono_font(12.0)).color(p.accent),
                         )
                         .truncate(),
                     );
                     ui.add(egui::Label::new(
-                        RichText::new(desc).font(body_font(12.0)).color(p.text),
+                        RichText::new(desc).font(body_font(13.0)).color(p.text),
                     ));
                 });
             }
-            ui.add_space(10.0);
+            ui.add_space(12.0);
         }
         ui.label(
             RichText::new(
                 "Mac では F キーを押すとき、Fn キーも一緒に押します。書庫内の項目は読み取り専用です。",
             )
-            .font(body_font(11.0))
+            .font(body_font(11.5))
             .color(p.text_muted),
         );
     });
