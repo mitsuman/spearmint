@@ -1,0 +1,701 @@
+//! External command plugins and the built-in audio playback plugin.
+//!
+//! Plugins are intentionally process-based so that adding one never requires
+//! rebuilding Spearmint or loading native code into the process. Each plugin
+//! maps file extensions to either the built-in audio player or an argv-style
+//! external command.
+
+use std::collections::HashSet;
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
+
+use serde::Deserialize;
+
+/// File extensions handled by the built-in audio plugin.
+pub const AUDIO_EXTENSIONS: &[&str] = &[
+    "mp3", "mp2", "wma", "wav", "flac", "m4a", "aac", "ogg", "oga", "opus", "aiff", "aif", "caf",
+    "ape", "wv", "mka",
+];
+
+/// Extensions that macOS's bundled `afplay` can open without FFmpeg.
+#[cfg(target_os = "macos")]
+const AFPLAY_EXTENSIONS: &[&str] = &[
+    "mp3", "wav", "aiff", "aif", "caf", "m4a", "aac", "flac", "opus",
+];
+
+#[derive(Clone, Debug)]
+pub enum PluginAction {
+    Audio,
+    /// Program and fixed arguments. Placeholders are expanded per launch.
+    Command(Vec<String>),
+}
+
+#[derive(Clone, Debug)]
+pub struct Plugin {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub extensions: Vec<String>,
+    pub action: PluginAction,
+    pub builtin: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct PluginStore {
+    pub dir: Option<PathBuf>,
+    pub plugins: Vec<Plugin>,
+    pub errors: Vec<String>,
+}
+
+impl PluginStore {
+    pub fn load() -> Self {
+        Self::load_from(crate::config::plugins_dir())
+    }
+
+    /// Load all `*.json` plugin manifests from `dir`, then append the built-in
+    /// audio plugin. External plugins are tried before the built-in one, so a
+    /// user can override an audio extension with another player.
+    pub fn load_from(dir: Option<PathBuf>) -> Self {
+        let mut plugins = Vec::new();
+        let mut errors = Vec::new();
+        if let Some(dir) = dir.as_deref() {
+            if let Err(err) = fs::create_dir_all(dir) {
+                errors.push(format!(
+                    "プラグインフォルダを作成できません: {} ({err})",
+                    dir.display()
+                ));
+            }
+            let mut paths: Vec<PathBuf> = Vec::new();
+            match fs::read_dir(dir) {
+                Ok(entries) => {
+                    for entry in entries {
+                        match entry {
+                            Ok(entry) => {
+                                let path = entry.path();
+                                if path.is_file()
+                                    && path
+                                        .extension()
+                                        .and_then(|ext| ext.to_str())
+                                        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+                                {
+                                    paths.push(path);
+                                }
+                            }
+                            Err(err) => errors.push(format!(
+                                "プラグインフォルダを読み取れません: {} ({err})",
+                                dir.display()
+                            )),
+                        }
+                    }
+                }
+                Err(err) if err.kind() != std::io::ErrorKind::NotFound => errors.push(format!(
+                    "プラグインフォルダを読み取れません: {} ({err})",
+                    dir.display()
+                )),
+                Err(_) => {}
+            }
+            paths.sort_by_key(|path| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().to_ascii_lowercase())
+                    .unwrap_or_default()
+            });
+            let mut seen_ids = HashSet::new();
+            for path in paths {
+                let label = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string());
+                let text = match fs::read_to_string(&path) {
+                    Ok(text) => text,
+                    Err(err) => {
+                        errors.push(format!("{label}: 読み込めません: {err}"));
+                        continue;
+                    }
+                };
+                let manifest: Manifest = match serde_json::from_str(&text) {
+                    Ok(manifest) => manifest,
+                    Err(err) => {
+                        errors.push(format!("{label}: JSON を解釈できません: {err}"));
+                        continue;
+                    }
+                };
+                match manifest.into_plugin(&path, &mut seen_ids) {
+                    Ok(plugin) => plugins.push(plugin),
+                    Err(err) => errors.push(format!("{label}: {err}")),
+                }
+            }
+        }
+        plugins.push(builtin_audio_plugin());
+        Self {
+            dir,
+            plugins,
+            errors,
+        }
+    }
+
+    pub fn reload(&mut self) {
+        *self = Self::load();
+    }
+
+    pub fn find_for_path(&self, path: &Path) -> Option<&Plugin> {
+        let ext = extension_lower(path)?;
+        self.plugins
+            .iter()
+            .find(|plugin| plugin.extensions.iter().any(|wanted| wanted == &ext))
+    }
+}
+
+fn builtin_audio_plugin() -> Plugin {
+    Plugin {
+        id: "audio".to_owned(),
+        name: "オーディオ再生".to_owned(),
+        description: Some(
+            "音声ファイルを再生します。ffplay を優先し、環境に応じて afplay / mpv / VLC などを使います。"
+                .to_owned(),
+        ),
+        extensions: AUDIO_EXTENSIONS.iter().map(|ext| (*ext).to_owned()).collect(),
+        action: PluginAction::Audio,
+        builtin: true,
+    }
+}
+
+#[derive(Deserialize)]
+struct Manifest {
+    #[serde(default)]
+    id: Option<String>,
+    name: String,
+    #[serde(default)]
+    description: Option<String>,
+    extensions: Vec<String>,
+    command: Vec<String>,
+}
+
+impl Manifest {
+    fn into_plugin(self, path: &Path, seen_ids: &mut HashSet<String>) -> Result<Plugin, String> {
+        let name = self.name.trim().to_owned();
+        if name.is_empty() {
+            return Err("name を入力してください".to_owned());
+        }
+        let id = self
+            .id
+            .map(|id| id.trim().to_owned())
+            .filter(|id| !id.is_empty())
+            .or_else(|| {
+                path.file_stem()
+                    .map(|stem| stem.to_string_lossy().into_owned())
+            })
+            .unwrap_or_default();
+        if id.is_empty() {
+            return Err("id を入力してください".to_owned());
+        }
+        if id == "audio" {
+            return Err("id 'audio' は内蔵プラグインで予約されています".to_owned());
+        }
+        let mut extensions: Vec<String> = Vec::new();
+        for raw in self.extensions {
+            match normalize_extension(&raw) {
+                Some(ext) => {
+                    if !extensions.contains(&ext) {
+                        extensions.push(ext);
+                    }
+                }
+                None => return Err(format!("拡張子が不正です: {raw:?}")),
+            }
+        }
+        if extensions.is_empty() {
+            return Err("extensions を 1 つ以上指定してください".to_owned());
+        }
+        if self.command.is_empty() {
+            return Err("command を 1 つ以上指定してください".to_owned());
+        }
+        if self.command[0].trim().is_empty() {
+            return Err("command の実行ファイルが空です".to_owned());
+        }
+        if !seen_ids.insert(id.clone()) {
+            return Err(format!("id が重複しています: {id}"));
+        }
+        let description = self
+            .description
+            .map(|text| text.trim().to_owned())
+            .filter(|text| !text.is_empty());
+        Ok(Plugin {
+            id,
+            name,
+            description,
+            extensions,
+            action: PluginAction::Command(self.command),
+            builtin: false,
+        })
+    }
+}
+
+fn normalize_extension(raw: &str) -> Option<String> {
+    let mut ext = raw.trim();
+    if let Some(rest) = ext.strip_prefix("*.") {
+        ext = rest;
+    } else {
+        ext = ext.strip_prefix('.').unwrap_or(ext);
+    }
+    ext = ext.trim();
+    if ext.is_empty()
+        || ext
+            .chars()
+            .any(|ch| matches!(ch, '.' | '*' | '?' | '/' | '\\' | ' ' | '\t'))
+    {
+        return None;
+    }
+    Some(ext.to_ascii_lowercase())
+}
+
+fn extension_lower(path: &Path) -> Option<String> {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.to_ascii_lowercase())
+}
+
+fn target_name(target: &Path) -> String {
+    target
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| target.to_string_lossy().into_owned())
+}
+
+/// Expand `{file}`, `{name}`, `{dir}`, and `{ext}` in one pass so placeholder
+/// text inside a filename is never expanded again.
+pub fn expand_placeholders(template: &str, target: &Path) -> String {
+    let file = target.to_string_lossy().into_owned();
+    let name = target_name(target);
+    let dir = target
+        .parent()
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let ext = target
+        .extension()
+        .map(|ext| ext.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut output = String::with_capacity(template.len() + file.len());
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        output.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        if let Some(close) = after.find('}') {
+            let value = match &after[..close] {
+                "file" => Some(file.as_str()),
+                "name" => Some(name.as_str()),
+                "dir" => Some(dir.as_str()),
+                "ext" => Some(ext.as_str()),
+                _ => None,
+            };
+            if let Some(value) = value {
+                output.push_str(value);
+                rest = &after[close + 1..];
+                continue;
+            }
+        }
+        output.push('{');
+        rest = after;
+    }
+    output.push_str(rest);
+    output
+}
+
+/// Launch a non-audio plugin command. The process runs in the target file's
+/// parent directory and is reaped on a detached waiter thread.
+pub fn launch_plugin(plugin: &Plugin, target: &Path) -> Result<(), String> {
+    let command = match &plugin.action {
+        PluginAction::Command(command) => command,
+        PluginAction::Audio => {
+            return Err("内蔵オーディオプラグインは直接起動できません".to_owned())
+        }
+    };
+    if command.is_empty() {
+        return Err("プラグインの command が空です".to_owned());
+    }
+    let args: Vec<String> = command
+        .iter()
+        .map(|arg| expand_placeholders(arg, target))
+        .collect();
+    let program = &args[0];
+    if program.trim().is_empty() {
+        return Err("プラグインの実行ファイルが空です".to_owned());
+    }
+    let mut process = Command::new(program);
+    process.args(&args[1..]);
+    if let Some(dir) = target.parent() {
+        process.current_dir(dir);
+    }
+    process.stdin(Stdio::null());
+    let mut child = process
+        .spawn()
+        .map_err(|err| format!("プラグイン「{}」を起動できません: {err}", plugin.name))?;
+    thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+pub struct ManagedAudio {
+    pub player: String,
+    pub child: Child,
+}
+
+#[allow(dead_code)] // `Detached` is constructed only on Windows
+pub enum AudioStart {
+    Managed(ManagedAudio),
+    /// Used only by the Windows default-association fallback, which cannot be
+    /// tied to a child process or stopped from Spearmint.
+    Detached {
+        player: String,
+    },
+}
+
+fn executable_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        path.is_file()
+            && path
+                .metadata()
+                .map(|meta| meta.permissions().mode() & 0o111 != 0)
+                .unwrap_or(false)
+    }
+    #[cfg(windows)]
+    {
+        path.is_file()
+            && path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "exe" | "com"))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        path.is_file()
+    }
+}
+
+fn find_program(name: &str) -> Option<PathBuf> {
+    let names: Vec<String> = if cfg!(windows) {
+        vec![format!("{name}.exe"), format!("{name}.com")]
+    } else {
+        vec![name.to_owned()]
+    };
+    #[cfg_attr(target_os = "windows", allow(unused_mut))]
+    let mut dirs: Vec<PathBuf> = env::var_os("PATH")
+        .map(|path| env::split_paths(&path).collect())
+        .unwrap_or_default();
+    #[cfg(target_os = "macos")]
+    {
+        for dir in [
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "/usr/bin",
+            "/bin",
+            "/Applications/VLC.app/Contents/MacOS",
+            "/Applications/mpv.app/Contents/MacOS",
+        ] {
+            dirs.push(PathBuf::from(dir));
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        for dir in ["/usr/local/bin", "/usr/bin", "/bin", "/snap/bin"] {
+            dirs.push(PathBuf::from(dir));
+        }
+    }
+    let mut seen = HashSet::new();
+    for dir in dirs {
+        if dir.as_os_str().is_empty() || !seen.insert(dir.clone()) {
+            continue;
+        }
+        for name in &names {
+            let candidate = dir.join(name);
+            if executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn is_afplay_extension(ext: &str) -> bool {
+    AFPLAY_EXTENSIONS.contains(&ext)
+}
+
+fn spawn_managed(mut command: Command, player: &str, path: &Path) -> Result<AudioStart, String> {
+    if let Some(dir) = path.parent() {
+        command.current_dir(dir);
+    }
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let child = command
+        .spawn()
+        .map_err(|err| format!("{player} を起動できません: {err}"))?;
+    Ok(AudioStart::Managed(ManagedAudio {
+        player: player.to_owned(),
+        child,
+    }))
+}
+
+fn audio_missing_message(ext: &str) -> String {
+    if ext == "wma" {
+        "WMA を再生するには ffplay（FFmpeg）、mpv、または VLC が必要です。Shift+P のプラグイン一覧から独自の再生プラグインも追加できます。".to_owned()
+    } else {
+        "再生できるオーディオプレーヤーが見つかりません。ffplay（FFmpeg）、mpv、または VLC をインストールしてください。".to_owned()
+    }
+}
+
+/// Spawn the best available player for `path`.
+pub fn start_audio(path: &Path) -> Result<AudioStart, String> {
+    let ext = extension_lower(path).unwrap_or_default();
+    if let Some(ffplay) = find_program("ffplay") {
+        let mut command = Command::new(ffplay);
+        command
+            .arg("-nodisp")
+            .arg("-autoexit")
+            .arg("-hide_banner")
+            .arg("-loglevel")
+            .arg("error")
+            .arg(path);
+        return spawn_managed(command, "ffplay", path);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if is_afplay_extension(&ext) && Path::new("/usr/bin/afplay").is_file() {
+            let mut command = Command::new("/usr/bin/afplay");
+            command.arg(path);
+            return spawn_managed(command, "afplay", path);
+        }
+    }
+    if let Some(mpv) = find_program("mpv") {
+        let mut command = Command::new(mpv);
+        command.arg("--no-video").arg("--really-quiet").arg(path);
+        return spawn_managed(command, "mpv", path);
+    }
+    if let Some(vlc) = find_program("vlc").or_else(|| find_program("cvlc")) {
+        let mut command = Command::new(vlc);
+        command
+            .arg("--intf")
+            .arg("dummy")
+            .arg("--play-and-exit")
+            .arg("--quiet")
+            .arg(path);
+        return spawn_managed(command, "VLC", path);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if matches!(ext.as_str(), "mp1" | "mp2" | "mp3") {
+            if let Some(mpg123) = find_program("mpg123") {
+                let mut command = Command::new(mpg123);
+                command.arg("-q").arg(path);
+                return spawn_managed(command, "mpg123", path);
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        match crate::fs::open_path(path) {
+            Ok(()) => Ok(AudioStart::Detached {
+                player: "既定のアプリ".to_owned(),
+            }),
+            Err(err) => Err(format!("{err}。{}", audio_missing_message(&ext))),
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err(audio_missing_message(&ext))
+    }
+}
+
+/// Wait for a managed player process. Returns `true` when playback was
+/// cancelled by Spearmint.
+pub fn wait_audio(mut child: Child, cancel: &AtomicBool) -> Result<bool, String> {
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(true);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if status.success() {
+                    return Ok(false);
+                }
+                return Err(format!(
+                    "オーディオプレーヤーが異常終了しました（終了コード {}）",
+                    status
+                        .code()
+                        .map(|code| code.to_string())
+                        .unwrap_or_else(|| "不明".to_owned())
+                ));
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(50)),
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("オーディオプレーヤーを待機できません: {err}"));
+            }
+        }
+    }
+}
+
+/// Human-readable list of detected audio backends for the plugin manager.
+pub fn audio_backend_summary() -> String {
+    let mut names: Vec<&str> = Vec::new();
+    if find_program("ffplay").is_some() {
+        names.push("ffplay");
+    }
+    #[cfg(target_os = "macos")]
+    if Path::new("/usr/bin/afplay").is_file() {
+        names.push("afplay");
+    }
+    if find_program("mpv").is_some() {
+        names.push("mpv");
+    }
+    if find_program("vlc").is_some() || find_program("cvlc").is_some() {
+        names.push("VLC");
+    }
+    #[cfg(target_os = "linux")]
+    if find_program("mpg123").is_some() {
+        names.push("mpg123");
+    }
+    if names.is_empty() {
+        #[cfg(target_os = "windows")]
+        {
+            return "OS の既定のアプリ".to_owned();
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            return "見つかりません".to_owned();
+        }
+    }
+    names.join(" / ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn test_dir(name: &str) -> PathBuf {
+        let dir = env::temp_dir().join(format!(
+            "spearmint-plugin-{name}-{}-{}",
+            std::process::id(),
+            TEST_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn plugin_manifests_load_and_extensions_match() {
+        let dir = test_dir("load");
+        fs::write(
+            dir.join("10-second.json"),
+            r#"{
+              "id": "second",
+              "name": "Second Plugin",
+              "extensions": ["*.FOO", ".bar"],
+              "command": ["my-tool", "{file}", "{name}", "{dir}", "{ext}"]
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("00-first.json"),
+            r#"{"name":"First Plugin","extensions":["foo"],"command":["first"]}"#,
+        )
+        .unwrap();
+        let store = PluginStore::load_from(Some(dir.clone()));
+        assert!(store.errors.is_empty(), "{:?}", store.errors);
+        let names: Vec<&str> = store
+            .plugins
+            .iter()
+            .map(|plugin| plugin.name.as_str())
+            .collect();
+        assert_eq!(names, ["First Plugin", "Second Plugin", "オーディオ再生"]);
+        assert!(store.plugins[0].id == "00-first");
+        assert_eq!(
+            store.find_for_path(Path::new("/tmp/a.foo")).unwrap().name,
+            "First Plugin"
+        );
+        assert_eq!(
+            store.find_for_path(Path::new("/tmp/a.BAR")).unwrap().name,
+            "Second Plugin"
+        );
+        assert_eq!(
+            store.find_for_path(Path::new("/tmp/a.WMA")).unwrap().id,
+            "audio"
+        );
+        assert!(store.find_for_path(Path::new("/tmp/a.unknown")).is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn invalid_plugin_manifests_are_reported_without_hiding_audio() {
+        let dir = test_dir("errors");
+        fs::write(dir.join("bad.json"), "{not json").unwrap();
+        fs::write(
+            dir.join("reserved.json"),
+            r#"{"id":"audio","name":"Mine","extensions":["mp3"],"command":["x"]}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("bad-ext.json"),
+            r#"{"name":"Bad","extensions":["*.tar.gz"],"command":["x"]}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("dupe-a.json"),
+            r#"{"id":"same","name":"A","extensions":["a"],"command":["x"]}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("dupe-b.json"),
+            r#"{"id":"same","name":"B","extensions":["b"],"command":["x"]}"#,
+        )
+        .unwrap();
+        let store = PluginStore::load_from(Some(dir.clone()));
+        assert!(store.errors.len() >= 4, "{:?}", store.errors);
+        // The first plugin using a duplicated id is valid; the later one is
+        // reported and skipped. The built-in audio plugin is always present.
+        assert_eq!(store.plugins.len(), 2);
+        assert_eq!(store.plugins[0].id, "same");
+        assert_eq!(store.plugins[1].id, "audio");
+        assert!(store.find_for_path(Path::new("x.wma")).is_some());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn placeholder_expansion_does_not_recurse_into_the_path() {
+        let target = env::temp_dir().join("%n name.test");
+        assert_eq!(
+            expand_placeholders("{file}|{name}|{dir}|{ext}|{unknown}", &target),
+            format!(
+                "{}|{}|{}|test|{{unknown}}",
+                target.to_string_lossy(),
+                "%n name.test",
+                target.parent().unwrap().to_string_lossy()
+            )
+        );
+    }
+
+    #[test]
+    fn builtin_audio_plugin_covers_mp3_and_wma() {
+        let store = PluginStore::load_from(None);
+        assert_eq!(store.plugins.len(), 1);
+        let audio = &store.plugins[0];
+        assert!(audio.builtin);
+        assert!(audio.extensions.contains(&"mp3".to_owned()));
+        assert!(audio.extensions.contains(&"wma".to_owned()));
+    }
+}

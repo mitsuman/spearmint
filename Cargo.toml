@@ -1,6 +1,6 @@
 [package]
 name = "spearmint"
-version = "0.3.7"
+version = "0.3.8"
 edition = "2021"
 rust-version = "1.95"
 description = "A lightweight, keyboard-first two-pane filer inspired by X68000 file managers"

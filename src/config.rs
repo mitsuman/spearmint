@@ -119,6 +119,10 @@ pub fn config_path() -> Option<PathBuf> {
     config_dir().map(|dir| dir.join("config.json"))
 }
 
+pub fn plugins_dir() -> Option<PathBuf> {
+    config_dir().map(|dir| dir.join("plugins"))
+}
+
 pub fn load_config() -> Config {
     let Some(path) = config_path() else {
         return Config::default();

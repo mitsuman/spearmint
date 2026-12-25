@@ -19,6 +19,7 @@ use crate::fs::{
     self, build_rows, BinaryPreview, DiskInfo, EditorPreset, Entry, EntryKind, JumpResult, Listing,
     Preview, SortKey, SortSpec, TextPreview, TransferOp, TransferOutcome, TransferProgress,
 };
+use crate::plugin::{self, Plugin, PluginAction};
 use crate::shell;
 use crate::sprites;
 use crate::theme::{self, body_font, display_bold_font, display_font, mono_font, Palette};
@@ -502,6 +503,14 @@ struct CommandJob {
     cancel_requested: bool,
 }
 
+struct AudioPlayback {
+    id: u64,
+    name: String,
+    player: String,
+    cancel: Arc<AtomicBool>,
+    handle: thread::JoinHandle<()>,
+}
+
 #[derive(Clone)]
 enum Modal {
     Help {
@@ -577,6 +586,7 @@ enum Modal {
         title: String,
         message: String,
     },
+    Plugins,
     CommandInput(Box<CommandInputState>),
     CommandOutput(Box<CommandOutputState>),
 }
@@ -623,6 +633,7 @@ impl Modal {
             Modal::ConfirmDelete { paths } => format!("{} 件をゴミ箱へ移動", paths.len()),
             Modal::ConfirmQuit => "終了しますか？".to_owned(),
             Modal::Alert { title, .. } => title.clone(),
+            Modal::Plugins => "プラグイン".to_owned(),
             Modal::CommandInput(_) => "コマンドを実行".to_owned(),
             Modal::CommandOutput(state) => {
                 if state.running {
@@ -654,6 +665,7 @@ impl Modal {
             Modal::ConfirmDelete { .. } => 520.0,
             Modal::ConfirmQuit => 420.0,
             Modal::Alert { .. } => 540.0,
+            Modal::Plugins => 760.0,
             Modal::CommandInput(_) => 700.0,
             Modal::CommandOutput(_) => 900.0,
         }
@@ -683,6 +695,9 @@ enum ModalAction {
     ToggleCommandAppend,
     SubmitNetwork,
     OpenNetworkConnect,
+    ReloadPlugins,
+    OpenPluginsFolder,
+    StopAudio,
     ClearMarks,
     EditorSave,
     EditorDiscard,
@@ -783,6 +798,10 @@ pub(crate) enum AppEvent {
     CommandDone {
         job_id: u64,
         result: Result<shell::CommandResult, String>,
+    },
+    AudioDone {
+        id: u64,
+        result: Result<bool, String>,
     },
     TrashDone {
         side: Option<Side>,
@@ -1208,6 +1227,8 @@ pub struct SpearmintApp {
     archive_job: Option<ArchiveJob>,
     archive_progress: Option<TransferProgress>,
     command_job: Option<CommandJob>,
+    plugins: plugin::PluginStore,
+    audio_playback: Option<AudioPlayback>,
     next_job_id: u64,
     viewer_seq: u64,
     network_seq: u64,
@@ -1243,6 +1264,8 @@ impl SpearmintApp {
 
         let left_path = initial_path(config.left_path.as_deref(), &home);
         let right_path = initial_path(config.right_path.as_deref(), &home);
+        let plugins = plugin::PluginStore::load();
+        let plugin_errors = plugins.errors.len();
         let (tx, rx) = mpsc::channel();
 
         let mut app = Self {
@@ -1265,6 +1288,8 @@ impl SpearmintApp {
             archive_job: None,
             archive_progress: None,
             command_job: None,
+            plugins,
+            audio_playback: None,
             next_job_id: 1,
             viewer_seq: 0,
             network_seq: 0,
@@ -1291,6 +1316,12 @@ impl SpearmintApp {
         app.right.mask = right_mask;
         app.request_listing(Side::Left, left_path, LoadPurpose::Initial);
         app.request_listing(Side::Right, right_path, LoadPurpose::Initial);
+        if plugin_errors > 0 {
+            app.show_toast(
+                format!("プラグイン定義に {plugin_errors} 件のエラーがあります（Shift+P）"),
+                true,
+            );
+        }
         #[cfg(target_os = "macos")]
         {
             app._menu = crate::menu::build(app.tx.clone(), app.ctx.clone());
@@ -1726,6 +1757,7 @@ impl SpearmintApp {
                 AppEvent::CommandDone { job_id, result } => {
                     self.handle_command_done(job_id, result)
                 }
+                AppEvent::AudioDone { id, result } => self.handle_audio_done(id, result),
                 AppEvent::TrashDone { side, results } => self.handle_trash_done(side, results),
                 AppEvent::ViewerReady { request_id, result } => {
                     self.handle_viewer_ready(request_id, result)
@@ -2257,7 +2289,129 @@ impl SpearmintApp {
             self.show_toast("フォルダは閲覧できません", false);
             return;
         }
+        if !archive::is_virtual(&entry.path) {
+            if let Some(plugin) = self.plugins.find_for_path(&entry.path).cloned() {
+                self.run_plugin(plugin, entry.path, entry.name);
+                return;
+            }
+        }
         self.open_viewer(entry.path, entry.name);
+    }
+
+    fn run_plugin(&mut self, plugin: Plugin, path: PathBuf, name: String) {
+        match plugin.action.clone() {
+            PluginAction::Audio => self.start_audio_file(path, name),
+            PluginAction::Command(_) => match plugin::launch_plugin(&plugin, &path) {
+                Ok(()) => self.show_toast(
+                    format!("プラグイン「{}」を起動しました: {name}", plugin.name),
+                    false,
+                ),
+                Err(err) => self.show_toast(err, true),
+            },
+        }
+    }
+
+    fn start_audio_file(&mut self, path: PathBuf, name: String) {
+        match plugin::start_audio(&path) {
+            Ok(plugin::AudioStart::Managed(audio)) => {
+                let plugin::ManagedAudio { player, child } = audio;
+                let _ = self.stop_audio_playback();
+                let id = self.next_job_id;
+                self.next_job_id += 1;
+                let cancel = Arc::new(AtomicBool::new(false));
+                let worker_cancel = cancel.clone();
+                let tx = self.tx.clone();
+                let ctx = self.ctx.clone();
+                let handle = thread::spawn(move || {
+                    let result = plugin::wait_audio(child, &worker_cancel);
+                    let _ = tx.send(AppEvent::AudioDone { id, result });
+                    ctx.request_repaint();
+                });
+                self.audio_playback = Some(AudioPlayback {
+                    id,
+                    name: name.clone(),
+                    player: player.clone(),
+                    cancel,
+                    handle,
+                });
+                self.show_toast(
+                    format!("再生中: {name}（{player}） ・ 停止は Shift+P"),
+                    false,
+                );
+            }
+            Ok(plugin::AudioStart::Detached { player }) => {
+                let _ = self.stop_audio_playback();
+                self.show_toast(format!("{player} で再生を開始しました: {name}"), false);
+            }
+            Err(err) => self.show_toast(err, true),
+        }
+    }
+
+    fn stop_audio_playback(&mut self) -> bool {
+        let Some(playback) = self.audio_playback.take() else {
+            return false;
+        };
+        playback.cancel.store(true, Ordering::Relaxed);
+        let _ = playback.handle.join();
+        true
+    }
+
+    fn handle_audio_done(&mut self, id: u64, result: Result<bool, String>) {
+        if !self
+            .audio_playback
+            .as_ref()
+            .is_some_and(|playback| playback.id == id)
+        {
+            return;
+        }
+        self.audio_playback = None;
+        if let Err(err) = result {
+            self.show_toast(err, true);
+        }
+        self.ctx.request_repaint();
+    }
+
+    fn open_plugins(&mut self) {
+        self.plugins.reload();
+        self.open_modal(Modal::Plugins);
+    }
+
+    fn reload_plugins(&mut self) {
+        self.plugins.reload();
+        if self.plugins.errors.is_empty() {
+            let external = self
+                .plugins
+                .plugins
+                .iter()
+                .filter(|plugin| !plugin.builtin)
+                .count();
+            self.show_toast(
+                format!("プラグインを再読み込みしました（外部 {external} 件）"),
+                false,
+            );
+        } else {
+            self.show_toast(
+                format!(
+                    "プラグイン定義に {} 件のエラーがあります",
+                    self.plugins.errors.len()
+                ),
+                true,
+            );
+        }
+    }
+
+    fn open_plugins_folder(&mut self) {
+        let Some(dir) = self.plugins.dir.clone() else {
+            self.show_toast("プラグインフォルダを特定できません", true);
+            return;
+        };
+        if let Err(err) = std::fs::create_dir_all(&dir) {
+            self.show_toast(format!("プラグインフォルダを作成できません: {err}"), true);
+            return;
+        }
+        if let Err(err) = fs::open_path(&dir) {
+            self.show_toast(err, true);
+        }
     }
 
     fn open_viewer(&mut self, path: PathBuf, name: String) {
@@ -3616,6 +3770,8 @@ impl eframe::App for SpearmintApp {
                     }
                 }
                 ctx.request_repaint();
+            } else if self.audio_playback.is_some() {
+                self.stop_audio_playback();
             }
         }
 
@@ -3857,6 +4013,10 @@ impl SpearmintApp {
         }
 
         // AFX-style single-key commands.
+        if ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::P)) {
+            self.open_plugins();
+            return;
+        }
         if consume_file_mask_shortcut(ctx) {
             self.open_file_mask();
             return;
@@ -4102,6 +4262,7 @@ impl SpearmintApp {
         }
 
         let mut action: Option<ModalAction> = None;
+        let has_audio = self.audio_playback.is_some();
         if let Some(modal) = self.modal.as_ref() {
             match modal {
                 Modal::Editor { .. } => {
@@ -4201,6 +4362,16 @@ impl SpearmintApp {
                     if !state.running
                         && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter))
                     {
+                        action = Some(ModalAction::Close);
+                    }
+                }
+                Modal::Plugins => {
+                    if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::R)) {
+                        action = Some(ModalAction::ReloadPlugins);
+                    } else if has_audio && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::S))
+                    {
+                        action = Some(ModalAction::StopAudio);
+                    } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
                         action = Some(ModalAction::Close);
                     }
                 }
@@ -4614,7 +4785,9 @@ impl SpearmintApp {
         } else if entry.is_dir_like() {
             self.navigate(side, entry.path.clone(), None);
         } else if !archive::is_virtual(&entry.path) {
-            if let Some(root) = archive::archive_root(&entry.path) {
+            if let Some(plugin) = self.plugins.find_for_path(&entry.path).cloned() {
+                self.run_plugin(plugin, entry.path.clone(), entry.name.clone());
+            } else if let Some(root) = archive::archive_root(&entry.path) {
                 self.navigate(side, root, None);
             } else {
                 self.open_viewer(entry.path.clone(), entry.name.clone());
@@ -5747,6 +5920,13 @@ impl SpearmintApp {
             ModalAction::ClearFileMask => self.clear_file_mask(),
             ModalAction::SubmitNetwork => self.submit_network(),
             ModalAction::OpenNetworkConnect => self.open_network_connect(),
+            ModalAction::ReloadPlugins => self.reload_plugins(),
+            ModalAction::OpenPluginsFolder => self.open_plugins_folder(),
+            ModalAction::StopAudio => {
+                if self.stop_audio_playback() {
+                    self.show_toast("再生を停止しました", false);
+                }
+            }
             ModalAction::ClearMarks => {
                 self.pane_mut(self.active).clear_marks();
                 self.modal = None;
@@ -6382,6 +6562,12 @@ impl SpearmintApp {
             .command_job
             .as_ref()
             .is_some_and(|job| job.cancel_requested);
+        let plugin_store = self.plugins.clone();
+        let audio_playing = self
+            .audio_playback
+            .as_ref()
+            .map(|playback| (playback.name.clone(), playback.player.clone()));
+        let audio_backends = plugin::audio_backend_summary();
 
         let mut action: Option<ModalAction> = None;
         let mut close_clicked = false;
@@ -6570,6 +6756,15 @@ impl SpearmintApp {
                             command_cancel_requested,
                             &mut action,
                         ),
+                        Modal::Plugins => draw_plugins(
+                            ui,
+                            &p,
+                            &plugin_store,
+                            audio_playing.as_ref(),
+                            &audio_backends,
+                            max_content_h,
+                            &mut action,
+                        ),
                     });
             });
 
@@ -6606,7 +6801,7 @@ fn dialog_button(ui: &mut Ui, label: &str, kind: BtnKind, p: &Palette) -> bool {
     .clicked()
 }
 
-const HELP_SECTIONS: [(&str, &[(&str, &str)]); 10] = [
+const HELP_SECTIONS: [(&str, &[(&str, &str)]); 11] = [
     (
         "移動・ジャンプ",
         &[
@@ -6651,6 +6846,10 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 10] = [
             (":", "カレントペインのファイルマスク（空欄・*・*.* で解除）"),
             ("X", "カーソル位置の項目に任意のコマンドを実行（%f / %n）"),
             ("Shift+X", "カレントフォルダでシェルを開く"),
+            (
+                "Shift+P",
+                "プラグイン一覧（音声停止・再読み込み・フォルダ）",
+            ),
             ("P", "選択項目を ZIP / 7z に圧縮"),
             ("R", "名前を変更"),
             ("S", "ソートメニュー"),
@@ -6660,6 +6859,32 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 10] = [
             ("V", "内蔵ビューアで開く"),
             ("Q", "終了"),
             (";", "現在のフォルダを登録先に追加・解除"),
+        ],
+    ),
+    (
+        "プラグイン / オーディオ",
+        &[
+            ("Shift+P", "プラグイン一覧（R: 再読み込み ・ S: 再生停止）"),
+            (
+                "Enter / V",
+                "拡張子に対応するプラグインを起動（実ファイルのみ）",
+            ),
+            (
+                "内蔵オーディオ",
+                "mp3 / wma / wav / flac / m4a / aac / ogg / opus など",
+            ),
+            (
+                "WMA",
+                "ffplay (FFmpeg) / mpv / VLC が必要（afplay は非対応）",
+            ),
+            (
+                "plugins/*.json",
+                "設定フォルダの plugins に外部プラグイン定義を置き、Shift+P の R で再読み込み",
+            ),
+            (
+                "{file} / {name} / {dir} / {ext}",
+                "外部プラグインの command 引数で使える置換",
+            ),
         ],
     ),
     (
@@ -9161,6 +9386,172 @@ fn draw_command_output(
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if dialog_button(ui, "閉じる", BtnKind::Normal, p) {
                 *action = Some(ModalAction::Close);
+            }
+        });
+    });
+}
+
+fn draw_plugins(
+    ui: &mut Ui,
+    p: &Palette,
+    store: &plugin::PluginStore,
+    audio_playing: Option<&(String, String)>,
+    audio_backends: &str,
+    max_content_h: f32,
+    action: &mut Option<ModalAction>,
+) {
+    ui.label(
+        RichText::new("外部プラグインは plugins フォルダの *.json で定義します。")
+            .font(body_font(11.0))
+            .color(p.text_muted),
+    );
+    if let Some(dir) = &store.dir {
+        ui.add(
+            egui::Label::new(
+                RichText::new(dir.to_string_lossy())
+                    .font(mono_font(10.5))
+                    .color(p.text_dim),
+            )
+            .wrap(),
+        );
+    } else {
+        ui.label(
+            RichText::new("プラグインフォルダを特定できません")
+                .font(body_font(11.0))
+                .color(p.danger),
+        );
+    }
+    ui.label(
+        RichText::new(format!(
+            "オーディオの利用可能なバックエンド: {audio_backends}"
+        ))
+        .font(body_font(11.0))
+        .color(p.text_muted),
+    );
+    if let Some((name, player)) = audio_playing {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("♪ 再生中: {name}（{player}）"))
+                    .font(body_font(12.0))
+                    .color(p.accent),
+            );
+        });
+    }
+    ui.add_space(6.0);
+    let list_h = (max_content_h - 220.0).max(100.0);
+    let scroll = ScrollArea::vertical()
+        .id_salt("modal-plugins-list")
+        .max_height(list_h)
+        .auto_shrink([false, false]);
+    scroll.show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(
+            RichText::new(format!(
+                "読み込み済み: 外部 {} 件 ・ 同じ拡張子は一覧の上にあるプラグインが優先",
+                store
+                    .plugins
+                    .iter()
+                    .filter(|plugin| !plugin.builtin)
+                    .count()
+            ))
+            .font(body_font(11.0))
+            .color(p.text_muted),
+        );
+        for plugin in &store.plugins {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(&plugin.name)
+                        .font(body_font(12.5))
+                        .color(p.text),
+                );
+                if plugin.builtin {
+                    ui.label(RichText::new("内蔵").font(body_font(10.0)).color(p.info));
+                }
+                ui.label(
+                    RichText::new(format!("[{}]", plugin.id))
+                        .font(mono_font(10.0))
+                        .color(p.text_dim),
+                );
+            });
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("拡張子: {}", plugin.extensions.join(", ")))
+                        .font(mono_font(10.5))
+                        .color(p.text_muted),
+                )
+                .wrap(),
+            );
+            if let Some(description) = &plugin.description {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(description)
+                            .font(body_font(11.0))
+                            .color(p.text_muted),
+                    )
+                    .wrap(),
+                );
+            }
+            match &plugin.action {
+                PluginAction::Audio => {
+                    ui.label(
+                        RichText::new("内蔵プレーヤー（ffplay / afplay / mpv / VLC・OS 既定）")
+                            .font(body_font(10.5))
+                            .color(p.text_dim),
+                    );
+                }
+                PluginAction::Command(command) => {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("コマンド: {}", command.join(" ")))
+                                .font(mono_font(10.5))
+                                .color(p.text_dim),
+                        )
+                        .wrap(),
+                    );
+                }
+            }
+        }
+        if !store.errors.is_empty() {
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new("読み込みエラー")
+                    .font(body_font(12.0))
+                    .color(p.danger),
+            );
+            for error in &store.errors {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("・{error}"))
+                            .font(body_font(11.0))
+                            .color(p.danger),
+                    )
+                    .wrap(),
+                );
+            }
+        }
+    });
+    ui.add_space(10.0);
+    ui.label(
+        RichText::new("R: 再読み込み ・ S: 再生停止 ・ Enter / Esc: 閉じる")
+            .font(body_font(11.0))
+            .color(p.text_muted),
+    );
+    ui.add_space(10.0);
+    ui.horizontal(|ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if dialog_button(ui, "閉じる", BtnKind::Normal, p) {
+                *action = Some(ModalAction::Close);
+            }
+            if dialog_button(ui, "再読み込み", BtnKind::Normal, p) {
+                *action = Some(ModalAction::ReloadPlugins);
+            }
+            if dialog_button(ui, "フォルダを開く", BtnKind::Normal, p) {
+                *action = Some(ModalAction::OpenPluginsFolder);
+            }
+            if audio_playing.is_some() && dialog_button(ui, "停止", BtnKind::Normal, p) {
+                *action = Some(ModalAction::StopAudio);
             }
         });
     });
