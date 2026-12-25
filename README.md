@@ -327,7 +327,7 @@ ditto -c -k --sequesterRsrc --keepParent dist/Spearmint.app dist/Spearmint-macOS
 ```
 
 - `dist/Spearmint.app` — アイコン入りのアプリバンドル
-- `dist/Spearmint-0.3.5-macOS-<arch>.dmg` — アプリケーションへドラッグしてインストールできる DMG（アーキテクチャ名は環境により `arm64` / `x86_64`）
+- `dist/Spearmint-0.3.6-macOS-<arch>.dmg` — アプリケーションへドラッグしてインストールできる DMG（アーキテクチャ名は環境により `arm64` / `x86_64`）
 - `dist/Spearmint-macOS.zip` — `.app` をそのまま固めた zip
 
 バンドルはローカル利用向けに ad-hoc 署名します。配布する場合は Apple Developer ID での署名と公証（notarization）を行ってください。
@@ -364,7 +364,7 @@ install -m 644 assets/icons/icon_128.png \
 
 `.github/workflows/ci.yml` が `main` への push と pull request で macOS / Ubuntu / Windows のテスト・リリースビルドを行い、次の成果物をアップロードします。同じブランチの古い実行は自動的にキャンセルされます。
 
-- macOS: `Spearmint-macOS.zip`、`Spearmint-0.3.5-macOS-*.dmg`
+- macOS: `Spearmint-macOS.zip`、`Spearmint-0.3.6-macOS-*.dmg`
 - Windows: `Spearmint-Windows.zip`
 - Linux: `Spearmint-Linux-x86_64.tar.gz`
 

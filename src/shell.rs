@@ -299,7 +299,6 @@ pub fn open_terminal(cwd: &Path) -> Result<(), String> {
         if let Some(terminal) = env::var_os("TERMINAL").filter(|value| !value.is_empty()) {
             candidates.push((terminal, Vec::new()));
         }
-        candidates.push((OsString::from("x-terminal-emulator"), Vec::new()));
         let mut arg = OsString::from("--working-directory=");
         arg.push(cwd);
         candidates.push((OsString::from("gnome-terminal"), vec![arg]));
@@ -332,6 +331,7 @@ pub fn open_terminal(cwd: &Path) -> Result<(), String> {
                 cwd.as_os_str().to_os_string(),
             ],
         ));
+        candidates.push((OsString::from("x-terminal-emulator"), Vec::new()));
         candidates.push((OsString::from("xterm"), Vec::new()));
         let mut last_error = None;
         for (program, args) in candidates {
