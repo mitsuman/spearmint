@@ -609,6 +609,23 @@ impl Pane {
         self.rows.iter().filter(|e| !e.is_parent()).count()
     }
 
+    /// One-based position of the cursor among real items, and the item count.
+    /// The parent (`..`) row is not counted; when it is selected, position is 0.
+    fn cursor_position(&self) -> (usize, usize) {
+        let total = self.real_count();
+        let Some(current) = self.rows.get(self.cursor) else {
+            return (0, total);
+        };
+        if current.is_parent() {
+            return (0, total);
+        }
+        let position = self.rows[..=self.cursor]
+            .iter()
+            .filter(|entry| !entry.is_parent())
+            .count();
+        (position, total)
+    }
+
     fn marked_count(&self) -> usize {
         self.rows
             .iter()
@@ -3858,7 +3875,8 @@ fn draw_pane(
     let footer_font = body_font(11.0);
     let footer_y = footer.center().y;
     let mut left_text = if pane.loaded {
-        format!("{} 項目", pane.real_count())
+        let (position, total) = pane.cursor_position();
+        format!("{position}/{total} 項目")
     } else {
         "—".to_owned()
     };
@@ -6725,6 +6743,29 @@ mod tests {
         sort.move_selection(1);
         assert_eq!(sort.key, SortKey::Size);
         assert_eq!(sort.spec(), SortSpec::new(SortKey::Size, true));
+    }
+
+    #[test]
+    fn cursor_position_skips_parent_row_and_is_one_based() {
+        let mut pane = Pane::new(PathBuf::from("/tmp"), SortSpec::default());
+        let first = test_entry("a.txt", EntryKind::File, "/tmp/a.txt");
+        let second = test_entry("b.txt", EntryKind::File, "/tmp/b.txt");
+        pane.rows = vec![
+            Entry::parent_row(Path::new("/")),
+            first.clone(),
+            second.clone(),
+        ];
+        pane.cursor = 0;
+        assert_eq!(pane.cursor_position(), (0, 2));
+        pane.cursor = 1;
+        assert_eq!(pane.cursor_position(), (1, 2));
+        pane.cursor = 2;
+        assert_eq!(pane.cursor_position(), (2, 2));
+        pane.rows = vec![first, second];
+        pane.cursor = 0;
+        assert_eq!(pane.cursor_position(), (1, 2));
+        pane.rows.clear();
+        assert_eq!(pane.cursor_position(), (0, 0));
     }
 
     #[test]
