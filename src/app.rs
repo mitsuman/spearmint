@@ -5805,9 +5805,11 @@ fn format_playback_position(elapsed: Duration, duration: Option<Duration>) -> St
     let Some(total) = duration.filter(|duration| !duration.is_zero()) else {
         return elapsed_text;
     };
-    let percent = (elapsed.as_secs() as f64 / total.as_secs_f64() * 100.0).clamp(0.0, 100.0);
+    let percent = (elapsed.as_secs() as f64 / total.as_secs_f64() * 100.0)
+        .clamp(0.0, 100.0)
+        .round() as u32;
     format!(
-        "{elapsed_text} / {} ({percent:.0}%)",
+        "{elapsed_text} / {} ({percent:>2}%)",
         format_playback_elapsed(total)
     )
 }
@@ -10516,6 +10518,14 @@ mod tests {
 
     #[test]
     fn playback_position_shows_total_and_percent_when_known() {
+        assert_eq!(
+            format_playback_position(Duration::from_secs(0), Some(Duration::from_secs(100))),
+            "00:00 / 01:40 ( 0%)"
+        );
+        assert_eq!(
+            format_playback_position(Duration::from_secs(5), Some(Duration::from_secs(100))),
+            "00:05 / 01:40 ( 5%)"
+        );
         assert_eq!(
             format_playback_position(Duration::from_secs(30), Some(Duration::from_secs(120))),
             "00:30 / 02:00 (25%)"
