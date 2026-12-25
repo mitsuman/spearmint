@@ -23,10 +23,10 @@ const AUDIO_FADE_SECS: f64 = 0.3;
 
 pub const AUDIO_EXTENSIONS: &[&str] = &[
     "mp3", "mp2", "wma", "wav", "flac", "m4a", "aac", "ogg", "oga", "opus", "aiff", "aif", "caf",
-    "ape", "wv", "mka", "mod", "s3m", "xm",
+    "ape", "wv", "mka", "mod", "s3m", "xm", "it",
 ];
 
-const TRACKER_EXTENSIONS: &[&str] = &["mod", "s3m", "xm"];
+const TRACKER_EXTENSIONS: &[&str] = &["mod", "s3m", "xm", "it"];
 
 /// Extensions that macOS's bundled `afplay` can open without FFmpeg.
 #[cfg(target_os = "macos")]
@@ -161,7 +161,7 @@ fn builtin_audio_plugin() -> Plugin {
         id: "audio".to_owned(),
         name: "オーディオ再生".to_owned(),
         description: Some(
-            "音声ファイルを再生します。ffplay を優先し、環境に応じて openmpt123 / afplay / mpv / VLC などを使います。MOD / S3M / XM は openmpt123 を使います。"
+            "音声ファイルを再生します。ffplay を優先し、環境に応じて openmpt123 / afplay / mpv / VLC などを使います。MOD / S3M / XM / IT は openmpt123 を使います。"
                 .to_owned(),
         ),
         extensions: AUDIO_EXTENSIONS.iter().map(|ext| (*ext).to_owned()).collect(),
@@ -456,7 +456,7 @@ fn spawn_managed(mut command: Command, player: &str, path: &Path) -> Result<Audi
 
 fn audio_missing_message(ext: &str) -> String {
     if is_tracker_extension(ext) {
-        "MOD / S3M / XM を再生するには openmpt123（libopenmpt）が必要です。Shift+P のプラグイン一覧から独自の再生プラグインも追加できます。".to_owned()
+        "MOD / S3M / XM / IT を再生するには openmpt123（libopenmpt）が必要です。Shift+P のプラグイン一覧から独自の再生プラグインも追加できます。".to_owned()
     } else if ext == "wma" {
         "WMA を再生するには ffplay（FFmpeg）、mpv、または VLC が必要です。Shift+P のプラグイン一覧から独自の再生プラグインも追加できます。".to_owned()
     } else {
@@ -1238,5 +1238,8 @@ mod tests {
         assert!(audio.extensions.contains(&"mod".to_owned()));
         assert!(audio.extensions.contains(&"s3m".to_owned()));
         assert!(audio.extensions.contains(&"xm".to_owned()));
+        assert!(audio.extensions.contains(&"it".to_owned()));
+        assert!(store.find_for_path(Path::new("song.it")).is_some());
+        assert!(store.find_for_path(Path::new("SONG.IT")).is_some());
     }
 }

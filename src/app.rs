@@ -7784,7 +7784,7 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 11] = [
                 "内蔵オーディオ",
                 "mp3 / wma / wav / flac / m4a / aac / ogg / opus など",
             ),
-            ("MOD / S3M / XM", "openmpt123（libopenmpt）が必要"),
+            ("MOD / S3M / XM / IT", "openmpt123（libopenmpt）が必要"),
             (
                 "WMA",
                 "ffplay (FFmpeg) / mpv / VLC が必要（afplay は非対応）",
