@@ -100,8 +100,8 @@ pub(crate) enum LoadPurpose {
 enum FunctionKey {
     Help,
     Rename,
-    View,
-    Edit,
+    CopyPath,
+    CopyFilePath,
     Copy,
     Move,
     NewFolder,
@@ -114,8 +114,8 @@ impl FunctionKey {
     const ALL: [(FunctionKey, &'static str, &'static str); 10] = [
         (FunctionKey::Help, "F1", "ヘルプ"),
         (FunctionKey::Rename, "F2", "名前変更"),
-        (FunctionKey::View, "F3", "閲覧"),
-        (FunctionKey::Edit, "F4", "編集"),
+        (FunctionKey::CopyPath, "F3", "パス"),
+        (FunctionKey::CopyFilePath, "F4", "フルパス"),
         (FunctionKey::Copy, "F5", "コピー"),
         (FunctionKey::Move, "F6", "移動"),
         (FunctionKey::NewFolder, "F7", "新規フォルダ"),
@@ -123,6 +123,14 @@ impl FunctionKey {
         (FunctionKey::Pattern, "F9", "選択"),
         (FunctionKey::Quit, "F10", "終了"),
     ];
+
+    fn tooltip(self) -> Option<&'static str> {
+        match self {
+            FunctionKey::CopyPath => Some("カレントパス（現在のフォルダ）をコピー (F3)"),
+            FunctionKey::CopyFilePath => Some("カーソル位置の項目のフルパスをコピー (F4)"),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1885,6 +1893,21 @@ impl SpearmintApp {
         self.ctx.request_repaint();
     }
 
+    fn copy_current_path(&mut self) {
+        let text = pane_path_for_clipboard(self.active_pane());
+        self.ctx.copy_text(text);
+        self.show_toast("カレントパスをコピーしました", false);
+    }
+
+    fn copy_current_file_path(&mut self) {
+        let Some(text) = current_file_path_for_clipboard(self.active_pane()) else {
+            self.show_toast("コピーする項目がありません", false);
+            return;
+        };
+        self.ctx.copy_text(text);
+        self.show_toast("フルパスをコピーしました", false);
+    }
+
     fn do_edit(&mut self) {
         if archive::is_virtual(&self.active_pane().path) {
             self.show_toast("書庫内は読み取り専用です（閲覧は V / Enter）", false);
@@ -2593,6 +2616,15 @@ fn consume_external_open_shortcut(ctx: &egui::Context) -> bool {
     })
 }
 
+fn pane_path_for_clipboard(pane: &Pane) -> String {
+    archive::display_location(&pane.path)
+}
+
+fn current_file_path_for_clipboard(pane: &Pane) -> Option<String> {
+    let entry = pane.current()?;
+    (!entry.is_parent()).then(|| archive::display_location(&entry.path))
+}
+
 // ---------------------------------------------------------------------------
 // Frame entry point
 // ---------------------------------------------------------------------------
@@ -2791,11 +2823,11 @@ impl SpearmintApp {
             return;
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F3)) {
-            self.do_preview();
+            self.copy_current_path();
             return;
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F4)) {
-            self.do_edit();
+            self.copy_current_file_path();
             return;
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F5)) {
@@ -3493,8 +3525,8 @@ impl SpearmintApp {
         match key {
             FunctionKey::Help => self.open_help(),
             FunctionKey::Rename => self.start_rename(),
-            FunctionKey::View => self.do_preview(),
-            FunctionKey::Edit => self.do_edit(),
+            FunctionKey::CopyPath => self.copy_current_path(),
+            FunctionKey::CopyFilePath => self.copy_current_file_path(),
             FunctionKey::Copy => self.do_transfer(TransferOp::Copy),
             FunctionKey::Move => self.do_transfer(TransferOp::Move),
             FunctionKey::NewFolder => self.open_new_folder(),
@@ -3641,7 +3673,12 @@ impl SpearmintApp {
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 3.0;
             for (function, key, label) in FunctionKey::ALL {
-                if fkey_button(ui, key, label, p).clicked() {
+                let response = fkey_button(ui, key, label, p);
+                let response = match function.tooltip() {
+                    Some(tip) => response.on_hover_text(tip),
+                    None => response,
+                };
+                if response.clicked() {
                     clicked = Some(function);
                 }
             }
@@ -5349,8 +5386,8 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 10] = [
         &[
             ("F1", "ヘルプ"),
             ("F2", "名前を変更"),
-            ("F3", "内蔵ビューア"),
-            ("F4", "編集"),
+            ("F3", "カレントパスをコピー"),
+            ("F4", "カーソル位置の項目のフルパスをコピー"),
             ("F5 / F6", "反対側へコピー / 移動"),
             ("F7", "新しいフォルダ"),
             ("F8", "ゴミ箱へ移動"),
@@ -5710,7 +5747,7 @@ fn draw_settings(
     );
     ui.add_space(4.0);
     ui.label(
-        RichText::new("E / F4 の編集で使用。空欄なら内蔵エディタ。")
+        RichText::new("E または右クリックの「編集」で使用。空欄なら内蔵エディタ。")
             .font(body_font(11.0))
             .color(p.text_muted),
     );
@@ -7485,6 +7522,36 @@ mod tests {
         assert!(consumed(Modifiers::CTRL));
         assert!(!consumed(Modifiers::NONE));
         assert!(!consumed(Modifiers::SHIFT));
+    }
+
+    #[test]
+    fn clipboard_paths_use_the_pane_and_current_item() {
+        let mut pane = Pane::new(PathBuf::from("/tmp/left"), SortSpec::default());
+        assert_eq!(pane_path_for_clipboard(&pane), "/tmp/left");
+        let file = test_entry("a.txt", EntryKind::File, "/tmp/left/a.txt");
+        let dir = test_entry("sub", EntryKind::Directory, "/tmp/left/sub");
+        pane.rows = vec![
+            Entry::parent_row(Path::new("/tmp")),
+            file.clone(),
+            dir.clone(),
+        ];
+        pane.cursor = 0;
+        assert_eq!(current_file_path_for_clipboard(&pane), None);
+        pane.cursor = 1;
+        assert_eq!(
+            current_file_path_for_clipboard(&pane),
+            Some("/tmp/left/a.txt".to_owned())
+        );
+        pane.cursor = 2;
+        assert_eq!(
+            current_file_path_for_clipboard(&pane),
+            Some("/tmp/left/sub".to_owned())
+        );
+        pane.marked.insert(PathBuf::from("/tmp/left/other.txt"));
+        assert_eq!(
+            current_file_path_for_clipboard(&pane),
+            Some("/tmp/left/sub".to_owned())
+        );
     }
 
     #[test]
