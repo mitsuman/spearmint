@@ -1308,6 +1308,7 @@ pub struct SpearmintApp {
     audio_playback: Option<AudioPlayback>,
     audio_loop_one: bool,
     filename_search: Option<FilenameSearch>,
+    viewer_fullscreen: bool,
     next_job_id: u64,
     viewer_seq: u64,
     network_seq: u64,
@@ -1372,6 +1373,7 @@ impl SpearmintApp {
             audio_playback: None,
             audio_loop_one,
             filename_search: None,
+            viewer_fullscreen: false,
             next_job_id: 1,
             viewer_seq: 0,
             network_seq: 0,
@@ -4267,6 +4269,23 @@ fn consume_help_shortcut(ctx: &egui::Context) -> bool {
     consume_text_event(ctx, "?")
 }
 
+fn consume_viewer_search_shortcut(ctx: &egui::Context) -> bool {
+    // `consume_key` ignores extra Shift/Alt modifiers; do not treat Shift+Slash
+    // or Alt+Slash as the `/` shortcut.
+    let modified = ctx.input_mut(|i| {
+        i.consume_key(Modifiers::SHIFT, Key::Slash) || i.consume_key(Modifiers::ALT, Key::Slash)
+    });
+    if modified {
+        return false;
+    }
+    let by_key = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Slash));
+    if by_key {
+        consume_text_event(ctx, "/");
+        return true;
+    }
+    consume_text_event(ctx, "/")
+}
+
 fn adjacent_image_index(rows: &[Entry], current_index: usize, delta: isize) -> Option<usize> {
     if delta == 0 {
         return None;
@@ -4351,6 +4370,10 @@ impl eframe::App for SpearmintApp {
         self.handle_modal_keys(&ctx);
         self.handle_global_keys(&ctx);
         self.handle_dropped_files(&ctx);
+        if self.viewer_fullscreen && !matches!(self.modal, Some(Modal::Viewer(_))) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            self.viewer_fullscreen = false;
+        }
 
         if let Some(toast) = &self.toast {
             let ttl = if toast.error { 5.5 } else { 3.2 };
@@ -5053,6 +5076,12 @@ impl SpearmintApp {
             }
             return false;
         }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F)) {
+            let fullscreen = !ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(fullscreen));
+            self.viewer_fullscreen = fullscreen;
+            return false;
+        }
         let searchable = matches!(
             self.modal.as_ref(),
             Some(Modal::Viewer(viewer))
@@ -5061,7 +5090,7 @@ impl SpearmintApp {
                     ViewerContent::Text(_) | ViewerContent::Binary(_)
                 )
         );
-        if searchable && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F)) {
+        if searchable && consume_viewer_search_shortcut(ctx) {
             if let Some(Modal::Viewer(viewer)) = self.modal.as_mut() {
                 viewer.search.open = true;
                 viewer.search.focus = true;
@@ -7842,7 +7871,8 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 11] = [
                 "Enter / V / Q / Esc",
                 "閉じる（検索バー表示中は Esc で検索を閉じる）",
             ),
-            ("F", "検索バーを開く（テキスト / バイナリ）"),
+            ("/", "検索バーを開く（テキスト / バイナリ）"),
+            ("F", "全画面表示の切替（テキスト / バイナリ / 画像）"),
             ("Enter / Shift+Enter", "検索バー内: 次へ / 前へ"),
             (
                 "↑ / ↓",
@@ -9819,15 +9849,17 @@ fn draw_viewer(
         "検索: Enter 次へ ・ Shift+Enter 前へ ・ Esc で検索を閉じる"
     } else {
         match &viewer.content {
-            ViewerContent::Loading | ViewerContent::Failed(_) => "Enter / V / Q / Esc: 閉じる",
+            ViewerContent::Loading | ViewerContent::Failed(_) => {
+                "F: 全画面 ・ Enter / V / Q / Esc: 閉じる"
+            }
             ViewerContent::Text(_) => {
-                "F: 検索 ・ HJKL / 矢印: スクロール ・ PgUp/PgDn ・ Home/End ・ Enter / V / Q / Esc: 閉じる"
+                "/: 検索 ・ F: 全画面 ・ HJKL / 矢印: スクロール ・ PgUp/PgDn ・ Home/End ・ Enter / V / Q / Esc: 閉じる"
             }
             ViewerContent::Binary(_) => {
-                "F: 検索 ・ ↑↓ / J K: 1 行 ・ PgUp/PgDn ・ Home/End ・ Enter / V / Q / Esc: 閉じる"
+                "/: 検索 ・ F: 全画面 ・ ↑↓ / J K: 1 行 ・ PgUp/PgDn ・ Home/End ・ Enter / V / Q / Esc: 閉じる"
             }
             ViewerContent::Image(_) => {
-                "↑↓: 前後の画像 ・ HJKL / ←→: 移動 ・ +/-: ズーム ・ [ ]: Fit / 100% ・ Enter / V / Q / Esc: 閉じる"
+                "↑↓: 前後の画像 ・ HJKL / ←→: 移動 ・ +/-: ズーム ・ [ ]: Fit / 100% ・ F: 全画面 ・ Enter / V / Q / Esc: 閉じる"
             }
         }
     };
@@ -11041,6 +11073,37 @@ mod tests {
         assert!(consumed(vec![key(Key::Questionmark, Modifiers::NONE)]));
         assert!(consumed(vec![egui::Event::Text("?".to_owned())]));
         assert!(!consumed(vec![key(Key::Slash, Modifiers::NONE)]));
+    }
+
+    #[test]
+    fn viewer_search_shortcut_accepts_slash_key_and_text() {
+        fn consumed(events: Vec<egui::Event>) -> bool {
+            let ctx = egui::Context::default();
+            let raw = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut consumed = false;
+            let output = ctx.run_ui(raw, |ui| {
+                consumed |= consume_viewer_search_shortcut(ui.ctx());
+            });
+            output.drop_without_applying_deltas();
+            consumed
+        }
+        fn key(key: Key, modifiers: Modifiers) -> egui::Event {
+            egui::Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }
+        }
+        assert!(consumed(vec![key(Key::Slash, Modifiers::NONE)]));
+        assert!(consumed(vec![egui::Event::Text("/".to_owned())]));
+        assert!(!consumed(vec![key(Key::F, Modifiers::NONE)]));
+        assert!(!consumed(vec![key(Key::Slash, Modifiers::SHIFT)]));
+        assert!(!consumed(vec![key(Key::Slash, Modifiers::ALT)]));
     }
 
     #[test]
