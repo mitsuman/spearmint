@@ -1311,6 +1311,11 @@ impl SpearmintApp {
         self.active = self.active.other();
     }
 
+    fn follow_other_pane(&mut self) {
+        let target = self.pane(self.active.other()).path.clone();
+        self.navigate(self.active, target, None);
+    }
+
     /// Plain left/right arrows move toward the pane on that side. When the
     /// arrow points outward from the active pane, move to the parent folder.
     fn horizontal_arrow(&mut self, direction: Side) {
@@ -3534,6 +3539,10 @@ impl SpearmintApp {
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::P)) {
             self.open_compress_modal();
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::O)) {
+            self.follow_other_pane();
             return;
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::C)) {
@@ -6162,6 +6171,7 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 10] = [
         "AFX 操作キー",
         &[
             ("C / M", "反対側へコピー / 移動"),
+            ("O", "カレントペインを反対側ペインのフォルダへ移動"),
             ("P", "選択項目を ZIP / 7z に圧縮"),
             ("R", "名前を変更"),
             ("S", "ソートメニュー"),
