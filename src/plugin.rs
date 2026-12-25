@@ -19,6 +19,8 @@ use encoding_rs::SHIFT_JIS;
 use serde::Deserialize;
 
 /// File extensions handled by the built-in audio plugin.
+const AUDIO_FADE_SECS: f64 = 0.3;
+
 pub const AUDIO_EXTENSIONS: &[&str] = &[
     "mp3", "mp2", "wma", "wav", "flac", "m4a", "aac", "ogg", "oga", "opus", "aiff", "aif", "caf",
     "ape", "wv", "mka",
@@ -454,8 +456,33 @@ fn audio_missing_message(ext: &str) -> String {
     }
 }
 
+fn audio_fade_filter(duration: Option<Duration>, fade_in: bool, fade_out: bool) -> Option<String> {
+    let total = duration
+        .map(|duration| duration.as_secs_f64())
+        .filter(|seconds| seconds.is_finite() && *seconds > 0.0);
+    let fade = total
+        .map(|seconds| seconds.min(AUDIO_FADE_SECS))
+        .unwrap_or(AUDIO_FADE_SECS);
+    let mut filters = Vec::new();
+    if fade_in {
+        filters.push(format!("afade=t=in:st=0:d={fade:.3}"));
+    }
+    if fade_out {
+        if let Some(total) = total {
+            let start = (total - fade).max(0.0);
+            filters.push(format!("afade=t=out:st={start:.3}:d={fade:.3}"));
+        }
+    }
+    (!filters.is_empty()).then(|| filters.join(","))
+}
+
 /// Spawn the best available player for `path`.
-pub fn start_audio(path: &Path) -> Result<AudioStart, String> {
+pub fn start_audio(
+    path: &Path,
+    duration: Option<Duration>,
+    fade_in: bool,
+    fade_out: bool,
+) -> Result<AudioStart, String> {
     let ext = extension_lower(path).unwrap_or_default();
     if let Some(ffplay) = find_program("ffplay") {
         let mut command = Command::new(ffplay);
@@ -464,8 +491,11 @@ pub fn start_audio(path: &Path) -> Result<AudioStart, String> {
             .arg("-autoexit")
             .arg("-hide_banner")
             .arg("-loglevel")
-            .arg("error")
-            .arg(path);
+            .arg("error");
+        if let Some(filter) = audio_fade_filter(duration, fade_in, fade_out) {
+            command.arg("-af").arg(filter);
+        }
+        command.arg(path);
         return spawn_managed(command, "ffplay", path);
     }
     #[cfg(target_os = "macos")]
@@ -1044,6 +1074,31 @@ mod tests {
         assert_eq!(
             clean_metadata_text("今井　美樹").as_deref(),
             Some("今井　美樹")
+        );
+    }
+
+    #[test]
+    fn audio_fade_filter_uses_300ms_at_track_edges() {
+        assert_eq!(
+            audio_fade_filter(Some(Duration::from_secs(10)), true, true).as_deref(),
+            Some("afade=t=in:st=0:d=0.300,afade=t=out:st=9.700:d=0.300")
+        );
+        assert_eq!(
+            audio_fade_filter(Some(Duration::from_secs(10)), false, true).as_deref(),
+            Some("afade=t=out:st=9.700:d=0.300")
+        );
+        assert_eq!(
+            audio_fade_filter(Some(Duration::from_secs(10)), true, false).as_deref(),
+            Some("afade=t=in:st=0:d=0.300")
+        );
+        assert_eq!(
+            audio_fade_filter(None, true, false).as_deref(),
+            Some("afade=t=in:st=0:d=0.300")
+        );
+        assert_eq!(audio_fade_filter(None, false, true), None);
+        assert_eq!(
+            audio_fade_filter(Some(Duration::from_millis(200)), true, true).as_deref(),
+            Some("afade=t=in:st=0:d=0.200,afade=t=out:st=0.000:d=0.200")
         );
     }
 

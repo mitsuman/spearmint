@@ -828,12 +828,6 @@ pub(crate) enum AppEvent {
         id: u64,
         result: Result<bool, String>,
     },
-    AudioMetadata {
-        id: u64,
-        title: Option<String>,
-        artist: Option<String>,
-        duration: Option<Duration>,
-    },
     DeleteDone {
         side: Option<Side>,
         direct: bool,
@@ -1852,12 +1846,6 @@ impl SpearmintApp {
                     self.handle_command_done(job_id, result)
                 }
                 AppEvent::AudioDone { id, result } => self.handle_audio_done(id, result),
-                AppEvent::AudioMetadata {
-                    id,
-                    title,
-                    artist,
-                    duration,
-                } => self.handle_audio_metadata(id, title, artist, duration),
                 AppEvent::DeleteDone {
                     side,
                     direct,
@@ -2652,7 +2640,24 @@ impl SpearmintApp {
         queue_index: usize,
         announce: bool,
     ) {
-        match plugin::start_audio(&path) {
+        let metadata = plugin::read_audio_metadata(&path);
+        let title = metadata
+            .as_ref()
+            .and_then(|metadata| metadata.title.clone())
+            .unwrap_or_else(|| initial_title.clone());
+        let artist = metadata
+            .as_ref()
+            .and_then(|metadata| metadata.artist.clone())
+            .unwrap_or_default();
+        let duration = metadata.as_ref().and_then(|metadata| metadata.duration);
+        let display_title = audio_display_title(&title, &artist);
+        let fade_in = self.audio_playback.is_some() || !announce;
+        let fade_out = self.audio_loop_one
+            || queue
+                .iter()
+                .skip(queue_index.saturating_add(1))
+                .any(|candidate| candidate.is_file());
+        match plugin::start_audio(&path, duration, fade_in, fade_out) {
             Ok(plugin::AudioStart::Managed(audio)) => {
                 let plugin::ManagedAudio { player, child } = audio;
                 let _ = self.stop_audio_playback();
@@ -2667,25 +2672,11 @@ impl SpearmintApp {
                     let _ = tx.send(AppEvent::AudioDone { id, result });
                     ctx.request_repaint();
                 });
-                let meta_tx = self.tx.clone();
-                let meta_ctx = self.ctx.clone();
-                let meta_path = path.clone();
-                thread::spawn(move || {
-                    if let Some(metadata) = plugin::read_audio_metadata(&meta_path) {
-                        let _ = meta_tx.send(AppEvent::AudioMetadata {
-                            id,
-                            title: metadata.title,
-                            artist: metadata.artist,
-                            duration: metadata.duration,
-                        });
-                    }
-                    meta_ctx.request_repaint();
-                });
                 self.audio_playback = Some(AudioPlayback {
                     id,
-                    title: initial_title.clone(),
-                    artist: String::new(),
-                    duration: None,
+                    title,
+                    artist,
+                    duration,
                     path,
                     queue,
                     queue_index,
@@ -2696,7 +2687,7 @@ impl SpearmintApp {
                 });
                 if announce {
                     self.show_toast(
-                        format!("再生中: {initial_title}（{player}） ・ 停止は Shift+P"),
+                        format!("再生中: {display_title}（{player}） ・ 停止は Shift+P"),
                         false,
                     );
                 }
@@ -2705,7 +2696,7 @@ impl SpearmintApp {
                 let _ = self.stop_audio_playback();
                 if announce {
                     self.show_toast(
-                        format!("{player} で再生を開始しました: {initial_title}"),
+                        format!("{player} で再生を開始しました: {display_title}"),
                         false,
                     );
                 }
@@ -2746,9 +2737,15 @@ impl SpearmintApp {
                         false,
                     );
                     if let Some(restarted) = self.audio_playback.as_mut() {
-                        restarted.artist = artist;
-                        restarted.duration = duration;
-                        restarted.title = title;
+                        if restarted.artist.is_empty() {
+                            restarted.artist = artist;
+                        }
+                        if restarted.duration.is_none() {
+                            restarted.duration = duration;
+                        }
+                        if restarted.title.is_empty() {
+                            restarted.title = title;
+                        }
                     }
                     self.ctx.request_repaint();
                     return;
@@ -2770,37 +2767,6 @@ impl SpearmintApp {
             }
             Ok(true) => {}
             Err(err) => self.show_toast(err, true),
-        }
-        self.ctx.request_repaint();
-    }
-
-    fn handle_audio_metadata(
-        &mut self,
-        id: u64,
-        title: Option<String>,
-        artist: Option<String>,
-        duration: Option<Duration>,
-    ) {
-        let Some(playback) = self.audio_playback.as_mut() else {
-            return;
-        };
-        if playback.id != id {
-            return;
-        }
-        if let Some(title) = title {
-            let title = title.trim();
-            if !title.is_empty() {
-                playback.title = title.to_owned();
-            }
-        }
-        if let Some(artist) = artist {
-            let artist = artist.trim();
-            if !artist.is_empty() {
-                playback.artist = artist.to_owned();
-            }
-        }
-        if let Some(duration) = duration {
-            playback.duration = Some(duration);
         }
         self.ctx.request_repaint();
     }
@@ -4245,6 +4211,20 @@ fn consume_file_mask_shortcut(ctx: &egui::Context) -> bool {
     consume_text_event(ctx, ":")
 }
 
+/// `?` is Shift+Slash on many layouts, but some layouts deliver a logical
+/// `Key::Questionmark` or only the text event.
+fn consume_help_shortcut(ctx: &egui::Context) -> bool {
+    let by_key = ctx.input_mut(|i| {
+        i.consume_key(Modifiers::SHIFT, Key::Slash)
+            || i.consume_key(Modifiers::NONE, Key::Questionmark)
+    });
+    if by_key {
+        consume_text_event(ctx, "?");
+        return true;
+    }
+    consume_text_event(ctx, "?")
+}
+
 fn adjacent_image_index(rows: &[Entry], current_index: usize, delta: isize) -> Option<usize> {
     if delta == 0 {
         return None;
@@ -4525,6 +4505,10 @@ impl SpearmintApp {
 
         // Function keys.
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F1)) {
+            self.open_help();
+            return;
+        }
+        if consume_help_shortcut(ctx) {
             self.open_help();
             return;
         }
@@ -7728,6 +7712,10 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 11] = [
                 "同じ一覧の次の音声へ自動で進む（末尾で停止、1曲ループ中は同じ曲）",
             ),
             (
+                "自動次曲 / ループ",
+                "ffplay では前の曲を 0.3 秒フェードアウトし、次の曲を 0.3 秒フェードイン",
+            ),
+            (
                 "曲名 / 長さ",
                 "ffprobe で artist - title と全体長を取得（長さがあれば % も表示）",
             ),
@@ -7756,7 +7744,7 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 11] = [
     (
         "F キー",
         &[
-            ("F1", "ヘルプ"),
+            ("F1 / ?", "ヘルプ"),
             ("F2", "名前を変更"),
             ("F3", "カレントパスをコピー"),
             ("F4", "カーソル位置の項目のフルパスをコピー"),
@@ -10937,6 +10925,36 @@ mod tests {
         assert!(consumed(Modifiers::CTRL));
         assert!(!consumed(Modifiers::NONE));
         assert!(!consumed(Modifiers::SHIFT));
+    }
+
+    #[test]
+    fn help_shortcut_accepts_question_mark_variants() {
+        fn consumed(events: Vec<egui::Event>) -> bool {
+            let ctx = egui::Context::default();
+            let raw = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut consumed = false;
+            let output = ctx.run_ui(raw, |ui| {
+                consumed |= consume_help_shortcut(ui.ctx());
+            });
+            output.drop_without_applying_deltas();
+            consumed
+        }
+        fn key(key: Key, modifiers: Modifiers) -> egui::Event {
+            egui::Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }
+        }
+        assert!(consumed(vec![key(Key::Slash, Modifiers::SHIFT)]));
+        assert!(consumed(vec![key(Key::Questionmark, Modifiers::NONE)]));
+        assert!(consumed(vec![egui::Event::Text("?".to_owned())]));
+        assert!(!consumed(vec![key(Key::Slash, Modifiers::NONE)]));
     }
 
     #[test]
