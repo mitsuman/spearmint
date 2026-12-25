@@ -209,6 +209,8 @@ struct ViewerState {
     name: String,
     request_id: u64,
     content: ViewerContent,
+    /// Text content with line numbers, prepared when the preview arrives.
+    text_numbered: String,
     scroll_x: f32,
     scroll_y: f32,
     scroll_dirty: bool,
@@ -1569,6 +1571,7 @@ impl SpearmintApp {
             name,
             request_id,
             content: ViewerContent::Loading,
+            text_numbered: String::new(),
             scroll_x: 0.0,
             scroll_y: 0.0,
             scroll_dirty: false,
@@ -1596,8 +1599,12 @@ impl SpearmintApp {
         if viewer.request_id != request_id {
             return;
         }
+        let mut text_numbered = String::new();
         let content = match result {
-            Ok(Preview::Text(text)) => ViewerContent::Text(text),
+            Ok(Preview::Text(text)) => {
+                text_numbered = number_text_lines(&text.text);
+                ViewerContent::Text(text)
+            }
             Ok(Preview::Binary(binary)) => ViewerContent::Binary(binary),
             Ok(Preview::Image(image)) => {
                 let color = egui::ColorImage::from_rgba_unmultiplied(
@@ -1620,6 +1627,7 @@ impl SpearmintApp {
             Err(err) => ViewerContent::Failed(err),
         };
         viewer.content = content;
+        viewer.text_numbered = text_numbered;
         viewer.scroll_x = 0.0;
         viewer.scroll_y = 0.0;
         viewer.scroll_dirty = true;
@@ -2375,6 +2383,14 @@ impl eframe::App for SpearmintApp {
         }
 
         let p = self.palette;
+        if matches!(self.modal, Some(Modal::Viewer(_))) {
+            self.draw_fullscreen_viewer(ui, &p);
+            ctx.request_repaint_after(Duration::from_millis(1000));
+            if ctx.input(|i| !i.events.is_empty()) {
+                ctx.request_repaint();
+            }
+            return;
+        }
         let top_actions = egui::Panel::top("spearmint-topbar")
             .exact_size(TOPBAR_H)
             .show_separator_line(false)
@@ -2856,7 +2872,9 @@ impl SpearmintApp {
             return false;
         };
         if ctx.input_mut(|i| {
-            i.consume_key(Modifiers::NONE, Key::V) || i.consume_key(Modifiers::NONE, Key::Q)
+            i.consume_key(Modifiers::NONE, Key::Enter)
+                || i.consume_key(Modifiers::NONE, Key::V)
+                || i.consume_key(Modifiers::NONE, Key::Q)
         }) {
             return true;
         }
@@ -4581,6 +4599,87 @@ fn reveal_label() -> &'static str {
 // ---------------------------------------------------------------------------
 
 impl SpearmintApp {
+    fn draw_fullscreen_viewer(&mut self, ui: &mut Ui, p: &Palette) {
+        let Some(mut modal) = self.modal.take() else {
+            return;
+        };
+        let Modal::Viewer(viewer) = &mut modal else {
+            self.modal = Some(modal);
+            return;
+        };
+        let ctx = ui.ctx().clone();
+        let title = format!("閲覧: {}", viewer.name);
+        let mut action = None;
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(p.bg).inner_margin(Margin::same(0)))
+            .show(ui, |ui| {
+                Frame::new()
+                    .fill(p.panel_header)
+                    .stroke(Stroke::new(1.0, p.line_dim))
+                    .inner_margin(Margin {
+                        left: 18,
+                        right: 12,
+                        top: 8,
+                        bottom: 8,
+                    })
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            let title_w = (ui.available_width() - 104.0).max(80.0);
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(title_w, 24.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&title)
+                                                .font(body_font(16.0))
+                                                .color(p.accent),
+                                        )
+                                        .truncate(),
+                                    );
+                                },
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if button(
+                                    ui,
+                                    "閉じる",
+                                    &body_font(12.5),
+                                    BtnKind::Normal,
+                                    false,
+                                    true,
+                                    32.0,
+                                    14.0,
+                                    84.0,
+                                    p,
+                                )
+                                .on_hover_text("閉じる (Enter / Esc / V / Q)")
+                                .clicked()
+                                {
+                                    action = Some(ModalAction::Close);
+                                }
+                            });
+                        });
+                    });
+                Frame::new()
+                    .fill(p.bg)
+                    .inner_margin(Margin {
+                        left: 16,
+                        right: 16,
+                        top: 10,
+                        bottom: 12,
+                    })
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        draw_viewer(ui, p, viewer, &mut action);
+                    });
+            });
+        self.modal = Some(modal);
+        if let Some(action) = action {
+            self.perform_modal_action(action, &ctx);
+        }
+    }
+
     fn draw_modal(&mut self, ctx: &egui::Context) {
         let Some(mut modal) = self.modal.take() else {
             return;
@@ -4720,9 +4819,7 @@ impl SpearmintApp {
                             cancel_requested,
                             &mut action,
                         ),
-                        Modal::Viewer(viewer) => {
-                            draw_viewer(ui, &p, viewer, max_content_h, &mut action)
-                        }
+                        Modal::Viewer(_) => {}
                         Modal::Editor {
                             path,
                             original,
@@ -4856,7 +4953,7 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 8] = [
     (
         "ビューア",
         &[
-            ("V / Q / Esc", "閉じる"),
+            ("Enter / V / Q / Esc", "閉じる"),
             ("H J K L / 矢印", "テキスト: スクロール・画像: 移動"),
             ("PgUp / PgDn", "ページ単位でスクロール"),
             ("G / Shift+G", "先頭 / 末尾へ"),
@@ -5710,6 +5807,20 @@ fn draw_progress(
     });
 }
 
+fn number_text_lines(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+    let width = lines.len().to_string().len();
+    let mut out = String::new();
+    for (index, line) in lines.iter().enumerate() {
+        out.push_str(&format!("{:>width$}  {line}\n", index + 1, width = width));
+    }
+    out.pop();
+    out
+}
+
 fn hex_dump(bytes: &[u8]) -> String {
     let mut out = String::new();
     for (line, chunk) in bytes.chunks(16).enumerate() {
@@ -5761,12 +5872,8 @@ fn draw_viewer(
     ui: &mut Ui,
     p: &Palette,
     viewer: &mut ViewerState,
-    max_h: f32,
     action: &mut Option<ModalAction>,
 ) {
-    let view_h = (max_h * 0.80).clamp(160.0, 500.0);
-    viewer.view_height = view_h;
-
     let meta = match &viewer.content {
         ViewerContent::Loading | ViewerContent::Failed(_) => String::new(),
         ViewerContent::Text(text) => {
@@ -5810,6 +5917,10 @@ fn draw_viewer(
             .color(p.text_dim),
     );
     ui.add_space(6.0);
+
+    // Leave room for the hint line and button row below the content.
+    let view_h = (ui.available_height() - 86.0).max(100.0);
+    viewer.view_height = view_h;
 
     Frame::new()
         .fill(p.bg_deep)
@@ -5857,7 +5968,7 @@ fn draw_viewer(
                 }
                 ViewerContent::Text(text) => {
                     let empty = text.text.is_empty();
-                    let body = text.text.clone();
+                    let body = viewer.text_numbered.clone();
                     let mut scroll = ScrollArea::both()
                         .id_salt("viewer-text-scroll")
                         .auto_shrink([false, false])
@@ -5955,12 +6066,12 @@ fn draw_viewer(
 
     let image_mode = matches!(viewer.content, ViewerContent::Image(_));
     let hint = match &viewer.content {
-        ViewerContent::Loading | ViewerContent::Failed(_) => "V / Q / Esc: 閉じる",
+        ViewerContent::Loading | ViewerContent::Failed(_) => "Enter / V / Q / Esc: 閉じる",
         ViewerContent::Text(_) | ViewerContent::Binary(_) => {
-            "HJKL / 矢印: スクロール ・ PgUp/PgDn ・ G / s-G: 先頭・末尾 ・ V / Q / Esc: 閉じる"
+            "HJKL / 矢印: スクロール ・ PgUp/PgDn ・ G / s-G: 先頭・末尾 ・ Enter / V / Q / Esc: 閉じる"
         }
         ViewerContent::Image(_) => {
-            "HJKL / 矢印: 移動 ・ +/-: ズーム ・ [ ]: Fit / 100% ・ V / Q / Esc: 閉じる"
+            "HJKL / 矢印: 移動 ・ +/-: ズーム ・ [ ]: Fit / 100% ・ Enter / V / Q / Esc: 閉じる"
         }
     };
     ui.add_space(8.0);
@@ -6318,6 +6429,20 @@ mod tests {
             horizontal_arrow_policy(Side::Right, Side::Right),
             HorizontalArrow::Parent
         );
+    }
+
+    #[test]
+    fn text_lines_are_numbered_for_the_viewer() {
+        assert_eq!(number_text_lines(""), "");
+        assert_eq!(number_text_lines("one"), "1  one");
+        assert_eq!(number_text_lines("one\ntwo\n"), "1  one\n2  two");
+        let many = (1..=10)
+            .map(|number| format!("line {number}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let numbered = number_text_lines(&many);
+        assert!(numbered.contains(" 1  line 1\n"));
+        assert!(numbered.contains("\n10  line 10"));
     }
 
     #[test]
