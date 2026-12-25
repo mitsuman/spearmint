@@ -417,6 +417,18 @@ enum Modal {
         error: Option<String>,
         focus: bool,
     },
+    ArchiveCreate {
+        format: archive::CompressionFormat,
+        name: String,
+        dest: PathBuf,
+        origin: Side,
+        targets: Vec<PathBuf>,
+        error: Option<String>,
+        focus: bool,
+    },
+    ArchiveProgress {
+        format: archive::CompressionFormat,
+    },
     Conflict {
         op: TransferOp,
         sources: Vec<PathBuf>,
@@ -464,6 +476,8 @@ impl Modal {
                 PromptKind::Rename { .. } => "名前を変更".to_owned(),
             },
             Modal::Pattern { .. } => "パターンで選択".to_owned(),
+            Modal::ArchiveCreate { .. } => "アーカイブを作成".to_owned(),
+            Modal::ArchiveProgress { format } => format!("{}…", format.verb()),
             Modal::Conflict { op, .. } => match op {
                 TransferOp::Copy => "同名の項目があります（コピー）".to_owned(),
                 TransferOp::Move => "同名の項目があります（移動）".to_owned(),
@@ -495,6 +509,8 @@ impl Modal {
             Modal::NetworkConnect { .. } => 650.0,
             Modal::Prompt { .. } => 470.0,
             Modal::Pattern { .. } => 520.0,
+            Modal::ArchiveCreate { .. } => 620.0,
+            Modal::ArchiveProgress { .. } => 560.0,
             Modal::Conflict { .. } => 550.0,
             Modal::Progress { .. } => 560.0,
             Modal::Viewer(_) => 1040.0,
@@ -506,7 +522,7 @@ impl Modal {
     }
 
     fn dismissible(&self) -> bool {
-        !matches!(self, Modal::Progress { .. })
+        !matches!(self, Modal::Progress { .. } | Modal::ArchiveProgress { .. })
     }
 }
 
@@ -516,6 +532,9 @@ enum ModalAction {
     SubmitJump,
     SubmitPrompt,
     SubmitPattern,
+    SubmitArchive,
+    SetArchiveFormat(archive::CompressionFormat),
+    CancelArchive,
     SubmitNetwork,
     OpenNetworkConnect,
     ClearMarks,
@@ -575,6 +594,15 @@ struct ActiveJob {
 }
 
 #[derive(Clone, Debug)]
+struct ArchiveJob {
+    id: u64,
+    origin: Side,
+    output: PathBuf,
+    cancel: Arc<AtomicBool>,
+    cancel_requested: bool,
+}
+
+#[derive(Clone, Debug)]
 struct ContextMenuState {
     pos: Pos2,
     side: Side,
@@ -596,6 +624,14 @@ pub(crate) enum AppEvent {
     TransferDone {
         job_id: u64,
         result: Result<TransferOutcome, String>,
+    },
+    ArchiveProgress {
+        job_id: u64,
+        progress: TransferProgress,
+    },
+    ArchiveDone {
+        job_id: u64,
+        result: Result<archive::ArchiveOutcome, String>,
     },
     TrashDone {
         side: Option<Side>,
@@ -977,6 +1013,8 @@ pub struct SpearmintApp {
     toast: Option<Toast>,
     active_job: Option<ActiveJob>,
     transfer_progress: Option<TransferProgress>,
+    archive_job: Option<ArchiveJob>,
+    archive_progress: Option<TransferProgress>,
     next_job_id: u64,
     viewer_seq: u64,
     network_seq: u64,
@@ -1031,6 +1069,8 @@ impl SpearmintApp {
             toast: None,
             active_job: None,
             transfer_progress: None,
+            archive_job: None,
+            archive_progress: None,
             next_job_id: 1,
             viewer_seq: 0,
             network_seq: 0,
@@ -1290,7 +1330,10 @@ impl SpearmintApp {
                     result,
                 } => self.handle_listing_event(side, seq, purpose, result),
                 AppEvent::FsChanged(side) => {
-                    if self.active_job.is_none() && !self.pending_trash {
+                    if self.active_job.is_none()
+                        && self.archive_job.is_none()
+                        && !self.pending_trash
+                    {
                         let idx = side.index();
                         if self.fs_refresh_due[idx].is_none() {
                             self.fs_refresh_due[idx] =
@@ -1305,6 +1348,14 @@ impl SpearmintApp {
                 }
                 AppEvent::TransferDone { job_id, result } => {
                     self.handle_transfer_done(job_id, result)
+                }
+                AppEvent::ArchiveProgress { job_id, progress } => {
+                    if self.archive_job.as_ref().is_some_and(|j| j.id == job_id) {
+                        self.archive_progress = Some(progress);
+                    }
+                }
+                AppEvent::ArchiveDone { job_id, result } => {
+                    self.handle_archive_done(job_id, result)
                 }
                 AppEvent::TrashDone { side, results } => self.handle_trash_done(side, results),
                 AppEvent::ViewerReady { request_id, result } => {
@@ -1322,7 +1373,7 @@ impl SpearmintApp {
     }
 
     fn process_due_refreshes(&mut self, ctx: &egui::Context) {
-        if self.active_job.is_some() || self.pending_trash {
+        if self.active_job.is_some() || self.archive_job.is_some() || self.pending_trash {
             self.fs_refresh_due = [None, None];
             return;
         }
@@ -1540,7 +1591,7 @@ impl SpearmintApp {
             return;
         };
         match modal {
-            Modal::Progress { .. } => {}
+            Modal::Progress { .. } | Modal::ArchiveProgress { .. } => {}
             Modal::Editor {
                 original,
                 text,
@@ -1939,9 +1990,211 @@ impl SpearmintApp {
         }
     }
 
+    fn open_compress_modal(&mut self) {
+        if self.active_job.is_some() {
+            self.show_toast("別の転送が完了するまでお待ちください", true);
+            return;
+        }
+        if self.archive_job.is_some() {
+            self.show_toast("別の圧縮が完了するまでお待ちください", true);
+            return;
+        }
+        let pane = self.active_pane();
+        if archive::is_virtual(&pane.path) {
+            self.show_toast("書庫内の項目は圧縮できません", false);
+            return;
+        }
+        let targets = pane.targets();
+        if targets.is_empty() {
+            self.show_toast("圧縮する項目がありません", false);
+            return;
+        }
+        let dest = pane.path.clone();
+        let origin = self.active;
+        let format = archive::CompressionFormat::Zip;
+        let name = archive::default_archive_name(&targets, &dest, format);
+        self.open_modal(Modal::ArchiveCreate {
+            format,
+            name,
+            dest,
+            origin,
+            targets,
+            error: None,
+            focus: true,
+        });
+    }
+
+    fn set_archive_error(&mut self, message: impl Into<String>) {
+        if let Some(Modal::ArchiveCreate { error, .. }) = self.modal.as_mut() {
+            *error = Some(message.into());
+        }
+    }
+
+    fn set_archive_format(&mut self, format: archive::CompressionFormat) {
+        if let Some(Modal::ArchiveCreate {
+            format: current,
+            name,
+            error,
+            ..
+        }) = self.modal.as_mut()
+        {
+            if *current != format {
+                *name = archive::display_archive_name(name, format);
+                *current = format;
+                *error = None;
+            }
+        }
+    }
+
+    fn submit_archive(&mut self) {
+        if self.active_job.is_some() {
+            self.set_archive_error("別の転送が完了するまでお待ちください");
+            return;
+        }
+        if self.archive_job.is_some() {
+            self.set_archive_error("別の圧縮が完了するまでお待ちください");
+            return;
+        }
+        let Some(Modal::ArchiveCreate {
+            format,
+            name,
+            dest,
+            origin,
+            targets,
+            ..
+        }) = self.modal.as_ref()
+        else {
+            return;
+        };
+        let format = *format;
+        let raw_name = name.clone();
+        let dest = dest.clone();
+        let origin = *origin;
+        let targets = targets.clone();
+        let normalized = match archive::normalize_archive_name(&raw_name, format) {
+            Ok(name) => name,
+            Err(err) => {
+                self.set_archive_error(err);
+                return;
+            }
+        };
+        if let Some(Modal::ArchiveCreate { name, error, .. }) = self.modal.as_mut() {
+            *name = normalized.clone();
+            *error = None;
+        }
+        if archive::is_virtual(&dest) {
+            self.set_archive_error("書庫内にはアーカイブを作成できません");
+            return;
+        }
+        let output = dest.join(&normalized);
+        if std::fs::symlink_metadata(&output).is_ok() {
+            self.set_archive_error(format!("同じ名前のファイルが既にあります: {normalized}"));
+            return;
+        }
+        let job_id = self.next_job_id;
+        self.next_job_id += 1;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.archive_job = Some(ArchiveJob {
+            id: job_id,
+            origin,
+            output: output.clone(),
+            cancel: cancel.clone(),
+            cancel_requested: false,
+        });
+        self.archive_progress = Some(TransferProgress {
+            phase: fs::TransferPhase::Scanning,
+            current: String::new(),
+            items_done: 0,
+            items_total: 0,
+            bytes_done: 0,
+            bytes_total: 0,
+        });
+        self.fs_refresh_due = [None, None];
+        self.open_modal(Modal::ArchiveProgress { format });
+
+        let tx = self.tx.clone();
+        let tx_progress = self.tx.clone();
+        let ctx = self.ctx.clone();
+        let ctx_progress = self.ctx.clone();
+        thread::spawn(move || {
+            let result =
+                archive::create_archive(format, &targets, &output, &cancel, move |progress| {
+                    let _ = tx_progress.send(AppEvent::ArchiveProgress { job_id, progress });
+                    ctx_progress.request_repaint();
+                });
+            let _ = tx.send(AppEvent::ArchiveDone { job_id, result });
+            ctx.request_repaint();
+        });
+    }
+
+    fn handle_archive_done(
+        &mut self,
+        job_id: u64,
+        result: Result<archive::ArchiveOutcome, String>,
+    ) {
+        if !self
+            .archive_job
+            .as_ref()
+            .is_some_and(|job| job.id == job_id)
+        {
+            return;
+        }
+        let Some(job) = self.archive_job.take() else {
+            return;
+        };
+        self.archive_progress = None;
+        if matches!(self.modal, Some(Modal::ArchiveProgress { .. })) {
+            self.modal = None;
+        }
+        match result {
+            Ok(archive::ArchiveOutcome::Done {
+                files,
+                dirs,
+                bytes,
+                skipped,
+            }) => {
+                self.pane_mut(job.origin).clear_marks();
+                let name = job
+                    .output
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| job.output.display().to_string());
+                let mut detail = format!("{files} ファイル");
+                if dirs > 0 {
+                    detail.push_str(&format!("・{dirs} フォルダ"));
+                }
+                detail.push_str(&format!("・{}", format_size(bytes)));
+                let mut message = format!("{name} を作成しました（{detail}）");
+                if skipped > 0 {
+                    message.push_str(&format!("（{skipped} 件スキップ）"));
+                }
+                self.show_toast(message, false);
+                let output_parent = job.output.parent().map(Path::to_path_buf);
+                if output_parent.as_deref() == Some(self.pane(job.origin).path.as_path()) {
+                    self.pending_focus = Some((job.origin, job.output.clone()));
+                    self.refresh_pane(job.origin);
+                } else {
+                    self.refresh_both();
+                }
+            }
+            Ok(archive::ArchiveOutcome::Cancelled) => {
+                self.show_toast("圧縮を中止しました", false);
+                self.refresh_both();
+            }
+            Err(err) => {
+                self.show_alert("圧縮できません", err);
+                self.refresh_both();
+            }
+        }
+    }
+
     fn do_transfer(&mut self, op: TransferOp) {
         if self.active_job.is_some() {
             self.show_toast("別の転送が完了するまでお待ちください", true);
+            return;
+        }
+        if self.archive_job.is_some() {
+            self.show_toast("圧縮が完了するまでお待ちください", true);
             return;
         }
         if archive::is_virtual(&self.active_pane().path) {
@@ -1970,6 +2223,10 @@ impl SpearmintApp {
     ) {
         if self.active_job.is_some() {
             self.show_toast("別の転送が完了するまでお待ちください", true);
+            return;
+        }
+        if self.archive_job.is_some() {
+            self.show_toast("圧縮が完了するまでお待ちください", true);
             return;
         }
         match fs::check_transfer(op, &sources, &dest, &self.home) {
@@ -2004,6 +2261,10 @@ impl SpearmintApp {
     ) {
         if self.active_job.is_some() {
             self.show_toast("別の転送が完了するまでお待ちください", true);
+            return;
+        }
+        if self.archive_job.is_some() {
+            self.show_toast("圧縮が完了するまでお待ちください", true);
             return;
         }
         let job_id = self.next_job_id;
@@ -2639,10 +2900,16 @@ impl eframe::App for SpearmintApp {
                 &self.modal,
                 Some(Modal::Editor { original, text, .. }) if original != text
             );
-            if self.active_job.is_some() || self.pending_trash || editor_dirty {
+            if self.active_job.is_some()
+                || self.archive_job.is_some()
+                || self.pending_trash
+                || editor_dirty
+            {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 if self.active_job.is_some() {
                     self.show_toast("転送中は終了できません。中止してから閉じてください", true);
+                } else if self.archive_job.is_some() {
+                    self.show_toast("圧縮中は終了できません。中止してから閉じてください", true);
                 } else if self.pending_trash {
                     self.show_toast("ゴミ箱への移動が終わるまでお待ちください", true);
                 } else if let Some(Modal::Editor {
@@ -2929,6 +3196,10 @@ impl SpearmintApp {
             self.open_settings();
             return;
         }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::P)) {
+            self.open_compress_modal();
+            return;
+        }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::C)) {
             self.do_transfer(TransferOp::Copy);
             return;
@@ -3137,6 +3408,26 @@ impl SpearmintApp {
                         action = Some(ModalAction::SubmitPattern);
                     }
                 }
+                Modal::ArchiveCreate { .. } => {
+                    if ctx.input_mut(|i| {
+                        i.consume_key(Modifiers::COMMAND, Key::Num1)
+                            || i.consume_key(Modifiers::CTRL, Key::Num1)
+                    }) {
+                        action = Some(ModalAction::SetArchiveFormat(
+                            archive::CompressionFormat::Zip,
+                        ));
+                    } else if ctx.input_mut(|i| {
+                        i.consume_key(Modifiers::COMMAND, Key::Num2)
+                            || i.consume_key(Modifiers::CTRL, Key::Num2)
+                    }) {
+                        action = Some(ModalAction::SetArchiveFormat(
+                            archive::CompressionFormat::SevenZ,
+                        ));
+                    } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+                        action = Some(ModalAction::SubmitArchive);
+                    }
+                }
+                Modal::ArchiveProgress { .. } => {}
                 Modal::Alert { .. } => {
                     if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
                         action = Some(ModalAction::Close);
@@ -4617,6 +4908,14 @@ impl SpearmintApp {
                     job.cancel.store(true, Ordering::Relaxed);
                 }
             }
+            ModalAction::SubmitArchive => self.submit_archive(),
+            ModalAction::SetArchiveFormat(format) => self.set_archive_format(format),
+            ModalAction::CancelArchive => {
+                if let Some(job) = self.archive_job.as_mut() {
+                    job.cancel_requested = true;
+                    job.cancel.store(true, Ordering::Relaxed);
+                }
+            }
             ModalAction::SetTheme(theme) => self.set_theme(theme),
             ModalAction::ToggleHidden => self.toggle_hidden(),
             ModalAction::ToggleScanlines => self.toggle_scanlines(),
@@ -5143,13 +5442,21 @@ impl SpearmintApp {
         let width = modal.width().min((viewport.width() - 36.0).max(320.0));
         let dismissible = modal.dismissible();
         let title = modal.title();
-        let is_progress = matches!(modal, Modal::Progress { .. });
+        let is_progress = matches!(
+            modal,
+            Modal::Progress { .. } | Modal::ArchiveProgress { .. }
+        );
         let max_content_h = (viewport.height() * 0.68).clamp(180.0, 620.0);
         let show_hidden = self.show_hidden;
         let scanlines = self.scanlines;
         let current_theme = self.theme;
         let progress = self.transfer_progress.clone();
         let cancel_requested = self.active_job.as_ref().is_some_and(|j| j.cancel_requested);
+        let archive_progress = self.archive_progress.clone();
+        let archive_cancel_requested = self
+            .archive_job
+            .as_ref()
+            .is_some_and(|job| job.cancel_requested);
 
         let mut action: Option<ModalAction> = None;
         let mut close_clicked = false;
@@ -5257,6 +5564,33 @@ impl SpearmintApp {
                             error,
                             focus,
                         } => draw_pattern(ui, &p, input, focus, error, &mut action),
+                        Modal::ArchiveCreate {
+                            format,
+                            name,
+                            dest,
+                            targets,
+                            error,
+                            focus,
+                            ..
+                        } => draw_archive_create(
+                            ui,
+                            &p,
+                            *format,
+                            name,
+                            dest,
+                            targets,
+                            error.as_deref(),
+                            focus,
+                            &mut action,
+                        ),
+                        Modal::ArchiveProgress { format } => draw_progress(
+                            ui,
+                            &p,
+                            ProgressTask::Archive(*format),
+                            archive_progress.as_ref(),
+                            archive_cancel_requested,
+                            &mut action,
+                        ),
                         Modal::Conflict {
                             op,
                             dest,
@@ -5266,7 +5600,7 @@ impl SpearmintApp {
                         Modal::Progress { op } => draw_progress(
                             ui,
                             &p,
-                            *op,
+                            ProgressTask::Transfer(*op),
                             progress.as_ref(),
                             cancel_requested,
                             &mut action,
@@ -5371,6 +5705,7 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 10] = [
         "AFX 操作キー",
         &[
             ("C / M", "反対側へコピー / 移動"),
+            ("P", "選択項目を ZIP / 7z に圧縮"),
             ("R", "名前を変更"),
             ("S", "ソートメニュー"),
             ("D", "ゴミ箱へ移動"),
@@ -5448,6 +5783,7 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 10] = [
             ("1 / 2 / 3", "テーマ切替（設定）"),
             ("H / C", "隠しファイル / スキャンライン（設定）"),
             ("Enter", "パス・名前・パターンを確定"),
+            ("Cmd/Ctrl+1 / 2", "圧縮形式を ZIP / 7z に切替"),
         ],
     ),
     (
@@ -6594,10 +6930,167 @@ fn paint_progress_bar(ui: &Ui, rect: Rect, fraction: f32, indeterminate: bool, p
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn draw_archive_create(
+    ui: &mut Ui,
+    p: &Palette,
+    format: archive::CompressionFormat,
+    name: &mut String,
+    dest: &Path,
+    targets: &[PathBuf],
+    error: Option<&str>,
+    focus: &mut bool,
+    action: &mut Option<ModalAction>,
+) {
+    ui.label(RichText::new("形式").font(body_font(12.0)).color(p.mark));
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        for (candidate, shortcut) in [
+            (archive::CompressionFormat::Zip, "Cmd/Ctrl+1"),
+            (archive::CompressionFormat::SevenZ, "Cmd/Ctrl+2"),
+        ] {
+            if button(
+                ui,
+                candidate.label(),
+                &body_font(12.0),
+                BtnKind::Normal,
+                format == candidate,
+                true,
+                30.0,
+                14.0,
+                92.0,
+                p,
+            )
+            .on_hover_text(format!("{} 形式 ({shortcut})", candidate.label()))
+            .clicked()
+            {
+                *action = Some(ModalAction::SetArchiveFormat(candidate));
+            }
+        }
+    });
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new("ZIP は汎用、7z は LZMA2 で高圧縮。")
+            .font(body_font(11.0))
+            .color(p.text_muted),
+    );
+    ui.add_space(14.0);
+    ui.label(
+        RichText::new("ファイル名")
+            .font(body_font(12.0))
+            .color(p.mark),
+    );
+    ui.add_space(4.0);
+    let mut output = TextEdit::singleline(name)
+        .id(Id::unique("archive-create-name"))
+        .font(body_font(14.0))
+        .desired_width(f32::INFINITY)
+        .margin(Margin::symmetric(10, 9))
+        .hint_text("例: archive.zip")
+        .show(ui);
+    if *focus {
+        focus_text_edit(&mut output, ui, true);
+        *focus = false;
+    }
+    ui.add_space(6.0);
+    let dest_text = format!("保存先: {}", dest.display());
+    ui.add(
+        egui::Label::new(
+            RichText::new(&dest_text)
+                .font(body_font(11.0))
+                .color(p.text_muted),
+        )
+        .truncate(),
+    )
+    .on_hover_text(&dest_text);
+    let names: Vec<String> = targets
+        .iter()
+        .filter_map(|path| path.file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .collect();
+    let target_summary = if targets.len() == 1 {
+        format!(
+            "対象: {}",
+            names.first().map(String::as_str).unwrap_or("(項目)")
+        )
+    } else {
+        format!("対象: {} 件", targets.len())
+    };
+    let target_detail = format!(
+        "対象:
+{}",
+        names.join(
+            "
+"
+        )
+    );
+    ui.add(
+        egui::Label::new(
+            RichText::new(&target_summary)
+                .font(body_font(11.0))
+                .color(p.text_muted),
+        )
+        .truncate(),
+    )
+    .on_hover_text(&target_detail);
+    if let Some(err) = error {
+        ui.add_space(6.0);
+        ui.add(egui::Label::new(RichText::new(err).font(body_font(12.0)).color(p.danger)).wrap());
+    }
+    ui.add_space(8.0);
+    ui.label(
+        RichText::new(
+            "マークした項目をまとめます（マークがなければカーソル位置）。\n拡張子は形式に合わせて自動で付きます。",
+        )
+        .font(body_font(11.0))
+        .color(p.text_muted),
+    );
+    ui.add_space(6.0);
+    ui.label(
+        RichText::new("Cmd/Ctrl+1: ZIP ・ Cmd/Ctrl+2: 7z ・ Enter: 圧縮 ・ Esc: キャンセル")
+            .font(body_font(11.0))
+            .color(p.text_muted),
+    );
+    ui.add_space(14.0);
+    ui.horizontal(|ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if dialog_button(ui, "圧縮", BtnKind::Primary, p) {
+                *action = Some(ModalAction::SubmitArchive);
+            }
+            if dialog_button(ui, "キャンセル", BtnKind::Normal, p) {
+                *action = Some(ModalAction::Close);
+            }
+        });
+    });
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ProgressTask {
+    Transfer(TransferOp),
+    Archive(archive::CompressionFormat),
+}
+
+impl ProgressTask {
+    fn verb(self) -> &'static str {
+        match self {
+            ProgressTask::Transfer(op) => op.verb(),
+            ProgressTask::Archive(format) => format.verb(),
+        }
+    }
+
+    fn cancel_action(self) -> ModalAction {
+        match self {
+            ProgressTask::Transfer(_) => ModalAction::CancelTransfer,
+            ProgressTask::Archive(_) => ModalAction::CancelArchive,
+        }
+    }
+}
+
 fn draw_progress(
     ui: &mut Ui,
     p: &Palette,
-    op: TransferOp,
+    task: ProgressTask,
     progress: Option<&TransferProgress>,
     cancel_requested: bool,
     action: &mut Option<ModalAction>,
@@ -6695,10 +7188,10 @@ fn draw_progress(
             )
             .clicked()
             {
-                *action = Some(ModalAction::CancelTransfer);
+                *action = Some(task.cancel_action());
             }
             ui.label(
-                RichText::new(format!("{}を実行中", op.verb()))
+                RichText::new(format!("{}を実行中", task.verb()))
                     .font(body_font(11.0))
                     .color(p.text_muted),
             );

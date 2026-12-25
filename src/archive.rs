@@ -1,23 +1,26 @@
-//! Read-only archive browsing exposed as virtual directories.
+//! Archive browsing exposed as virtual directories, plus ZIP / 7z creation.
 //!
 //! A virtual location is encoded into a `PathBuf` (so the rest of the filer can
 //! keep using `PathBuf` for cursor and mark identity) and decoded whenever a
-//! folder listing or a file preview needs the bytes behind it. Nothing in this
-//! module writes to an archive.
+//! folder listing or a file preview needs the bytes behind it. Existing
+//! archives are never modified; creation writes a new ZIP or 7z file.
 
-use std::collections::BTreeMap;
-use std::fs::File;
-use std::io::Read;
+use std::collections::{BTreeMap, HashSet};
+use std::fs::{File, Metadata, OpenOptions};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use chrono::{Local, TimeZone};
+use chrono::{Datelike, Local, TimeZone, Timelike};
 use encoding_rs::SHIFT_JIS;
 use serde::{Deserialize, Serialize};
 
-use crate::fs::{natural_sort_key, Entry, EntryKind, Listing};
+use crate::fs::{
+    natural_sort_key, validate_name, Entry, EntryKind, Listing, TransferPhase, TransferProgress,
+};
 
 const VFS_PREFIX: &str = "spearmint-vfs://";
 
@@ -604,6 +607,671 @@ pub fn read_entry(location: &VirtualLocation, max_bytes: usize) -> Result<Archiv
     }
 }
 
+// ---------------------------------------------------------------------------
+// Archive creation
+// ---------------------------------------------------------------------------
+
+/// The archive formats the filer can create.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompressionFormat {
+    Zip,
+    SevenZ,
+}
+
+impl CompressionFormat {
+    pub fn extension(self) -> &'static str {
+        match self {
+            CompressionFormat::Zip => "zip",
+            CompressionFormat::SevenZ => "7z",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CompressionFormat::Zip => "ZIP",
+            CompressionFormat::SevenZ => "7z",
+        }
+    }
+
+    pub fn verb(self) -> &'static str {
+        match self {
+            CompressionFormat::Zip => "ZIP 圧縮",
+            CompressionFormat::SevenZ => "7z 圧縮",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum ArchiveOutcome {
+    Done {
+        files: usize,
+        dirs: usize,
+        bytes: u64,
+        skipped: usize,
+    },
+    Cancelled,
+}
+
+struct ArchiveInput {
+    source: PathBuf,
+    name: String,
+    is_dir: bool,
+    size: u64,
+    modified: Option<SystemTime>,
+    mode: Option<u32>,
+}
+
+struct ScanResult {
+    inputs: Vec<ArchiveInput>,
+    files: usize,
+    dirs: usize,
+    bytes: u64,
+    skipped: usize,
+}
+
+struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn strip_archive_extension(name: &str) -> &str {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".zip") {
+        &name[..name.len() - 4]
+    } else if lower.ends_with(".7z") {
+        &name[..name.len() - 3]
+    } else {
+        name
+    }
+}
+
+/// Rewrites the extension shown in the filename field when the format changes.
+pub fn display_archive_name(name: &str, format: CompressionFormat) -> String {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let base = strip_archive_extension(trimmed);
+    if base.is_empty() {
+        return String::new();
+    }
+    format!("{base}.{}", format.extension())
+}
+
+/// Validates the filename field and appends the selected format's extension.
+pub fn normalize_archive_name(input: &str, format: CompressionFormat) -> Result<String, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err("ファイル名を入力してください".to_owned());
+    }
+    let base = strip_archive_extension(trimmed);
+    if base.is_empty() {
+        return Err("ファイル名を入力してください".to_owned());
+    }
+    let name = format!("{base}.{}", format.extension());
+    validate_name(&name)?;
+    Ok(name)
+}
+
+/// Chooses a non-colliding default name in `destination`.
+pub fn default_archive_name(
+    targets: &[PathBuf],
+    destination: &Path,
+    format: CompressionFormat,
+) -> String {
+    let base = if targets.len() == 1 {
+        let target = &targets[0];
+        let file_name = target
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if target.is_dir() {
+            file_name
+        } else {
+            let stem = target
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if stem.is_empty() {
+                file_name
+            } else {
+                stem
+            }
+        }
+    } else {
+        destination
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    let base = if base.is_empty() {
+        "archive".to_owned()
+    } else {
+        base
+    };
+    let extension = format.extension();
+    let mut candidate = format!("{base}.{extension}");
+    let mut counter = 2u32;
+    while std::fs::symlink_metadata(destination.join(&candidate)).is_ok() {
+        candidate = format!("{base} ({counter}).{extension}");
+        counter += 1;
+    }
+    candidate
+}
+
+fn archive_mode(metadata: &Metadata) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        Some(metadata.permissions().mode())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        None
+    }
+}
+
+fn scan_archive_inputs<F>(
+    targets: &[PathBuf],
+    cancel: &AtomicBool,
+    on_progress: &mut F,
+) -> Result<Option<ScanResult>, String>
+where
+    F: FnMut(TransferProgress),
+{
+    let mut inputs = Vec::new();
+    let mut visited_dirs = HashSet::new();
+    let mut files = 0usize;
+    let mut dirs = 0usize;
+    let mut bytes = 0u64;
+    let mut skipped = 0usize;
+    let mut last_emit = Instant::now();
+
+    on_progress(TransferProgress {
+        phase: TransferPhase::Scanning,
+        current: String::new(),
+        items_done: 0,
+        items_total: 0,
+        bytes_done: 0,
+        bytes_total: 0,
+    });
+
+    for target in targets {
+        let Some(top_name) = target.file_name() else {
+            skipped += 1;
+            continue;
+        };
+        let top_name = top_name.to_string_lossy().into_owned();
+        let mut stack = vec![(target.clone(), top_name)];
+        while let Some((source, name)) = stack.pop() {
+            let progress_name = name.clone();
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+            let metadata = match std::fs::metadata(&source) {
+                Ok(metadata) => metadata,
+                Err(_) => {
+                    skipped += 1;
+                    continue;
+                }
+            };
+            if metadata.is_dir() {
+                let canonical = match std::fs::canonicalize(&source) {
+                    Ok(path) => path,
+                    Err(_) => {
+                        skipped += 1;
+                        continue;
+                    }
+                };
+                if !visited_dirs.insert(canonical) {
+                    skipped += 1;
+                    continue;
+                }
+                let mode = archive_mode(&metadata);
+                inputs.push(ArchiveInput {
+                    source: source.clone(),
+                    name: name.clone(),
+                    is_dir: true,
+                    size: 0,
+                    modified: metadata.modified().ok(),
+                    mode,
+                });
+                dirs += 1;
+                let read = match std::fs::read_dir(&source) {
+                    Ok(read) => read,
+                    Err(err) => {
+                        return Err(format!(
+                            "フォルダを読み取れません: {} ({err})",
+                            source.display()
+                        ));
+                    }
+                };
+                let mut children: Vec<(PathBuf, String, String)> = Vec::new();
+                for child in read {
+                    let child = match child {
+                        Ok(child) => child,
+                        Err(err) => {
+                            return Err(format!(
+                                "フォルダを読み取れません: {} ({err})",
+                                source.display()
+                            ));
+                        }
+                    };
+                    let child_name = child.file_name().to_string_lossy().into_owned();
+                    let child_path = child.path();
+                    let child_archive = format!("{name}/{child_name}");
+                    children.push((child_path, child_archive, child_name));
+                }
+                children.sort_by_cached_key(|(_, _, child_name)| natural_sort_key(child_name));
+                for (child_path, child_archive, _) in children.into_iter().rev() {
+                    stack.push((child_path, child_archive));
+                }
+            } else if metadata.is_file() {
+                let size = metadata.len();
+                let mode = archive_mode(&metadata);
+                inputs.push(ArchiveInput {
+                    source,
+                    name,
+                    is_dir: false,
+                    size,
+                    modified: metadata.modified().ok(),
+                    mode,
+                });
+                files += 1;
+                bytes = bytes.saturating_add(size);
+            } else {
+                skipped += 1;
+            }
+            if last_emit.elapsed() >= Duration::from_millis(120) {
+                on_progress(TransferProgress {
+                    phase: TransferPhase::Scanning,
+                    current: progress_name,
+                    items_done: 0,
+                    items_total: files + dirs,
+                    bytes_done: 0,
+                    bytes_total: bytes,
+                });
+                last_emit = Instant::now();
+            }
+        }
+    }
+    Ok(Some(ScanResult {
+        inputs,
+        files,
+        dirs,
+        bytes,
+        skipped,
+    }))
+}
+
+fn zip_datetime(modified: SystemTime) -> Option<zip::DateTime> {
+    let local = chrono::DateTime::<Local>::from(modified);
+    let year: u16 = local.year().try_into().ok()?;
+    zip::DateTime::from_date_and_time(
+        year,
+        local.month() as u8,
+        local.day() as u8,
+        local.hour() as u8,
+        local.minute() as u8,
+        local.second() as u8,
+    )
+    .ok()
+}
+
+fn zip_options(input: &ArchiveInput) -> zip::write::SimpleFileOptions {
+    let mut options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated)
+        .compression_level(Some(6));
+    if !input.is_dir {
+        options = options.large_file(input.size >= u64::from(u32::MAX));
+    }
+    if let Some(modified) = input.modified.and_then(zip_datetime) {
+        options = options.last_modified_time(modified);
+    }
+    if let Some(mode) = input.mode {
+        options = options.unix_permissions(mode);
+    }
+    options
+}
+
+struct CopyProgressReader<'a, F: FnMut(TransferProgress)> {
+    file: File,
+    cancel: &'a AtomicBool,
+    on_progress: &'a mut F,
+    current: String,
+    items_done: usize,
+    items_total: usize,
+    bytes_done: &'a mut u64,
+    bytes_total: u64,
+    last_emit: Instant,
+}
+
+impl<F: FnMut(TransferProgress)> CopyProgressReader<'_, F> {
+    fn emit(&mut self) {
+        let progress = TransferProgress {
+            phase: TransferPhase::Working,
+            current: self.current.clone(),
+            items_done: self.items_done,
+            items_total: self.items_total,
+            bytes_done: *self.bytes_done,
+            bytes_total: self.bytes_total,
+        };
+        (self.on_progress)(progress);
+    }
+}
+
+impl<F: FnMut(TransferProgress)> Read for CopyProgressReader<'_, F> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(io::Error::other("spearmint archive cancelled"));
+        }
+        let read = self.file.read(buf)?;
+        if read > 0 {
+            *self.bytes_done = (*self.bytes_done).saturating_add(read as u64);
+            if self.last_emit.elapsed() >= Duration::from_millis(100) {
+                self.emit();
+                self.last_emit = Instant::now();
+            }
+        }
+        Ok(read)
+    }
+}
+
+fn create_temp_file(parent: &Path) -> Result<(PathBuf, File), String> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    for _ in 0..32 {
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = parent.join(format!(".spearmint-archive-{pid}-{nanos}-{seq}.tmp"));
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(format!(
+                    "一時ファイルを作成できません: {} ({err})",
+                    parent.display()
+                ));
+            }
+        }
+    }
+    Err("一時ファイルを作成できません".to_owned())
+}
+
+fn write_zip<F>(
+    inputs: &[ArchiveInput],
+    file: File,
+    cancel: &AtomicBool,
+    items_done: &mut usize,
+    bytes_done: &mut u64,
+    bytes_total: u64,
+    on_progress: &mut F,
+) -> Result<bool, String>
+where
+    F: FnMut(TransferProgress),
+{
+    let items_total = inputs.len();
+    let mut writer = zip::ZipWriter::new(file);
+    for input in inputs {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(true);
+        }
+        let options = zip_options(input);
+        if input.is_dir {
+            writer
+                .add_directory(input.name.as_str(), options)
+                .map_err(|err| format!("ZIP に追加できません: {} ({err})", input.name))?;
+        } else {
+            writer
+                .start_file(input.name.as_str(), options)
+                .map_err(|err| format!("ZIP に追加できません: {} ({err})", input.name))?;
+            let file = File::open(&input.source)
+                .map_err(|err| format!("読み取れません: {} ({err})", input.source.display()))?;
+            let mut reader = CopyProgressReader {
+                file,
+                cancel,
+                on_progress,
+                current: input.name.clone(),
+                items_done: *items_done,
+                items_total,
+                bytes_done,
+                bytes_total,
+                last_emit: Instant::now(),
+            };
+            let mut buffer = [0u8; 64 * 1024];
+            loop {
+                let read = match reader.read(&mut buffer) {
+                    Ok(read) => read,
+                    Err(err) => {
+                        let cancelled = cancel.load(Ordering::Relaxed);
+                        drop(reader);
+                        if cancelled {
+                            return Ok(true);
+                        }
+                        return Err(format!(
+                            "読み取れません: {} ({err})",
+                            input.source.display()
+                        ));
+                    }
+                };
+                if read == 0 {
+                    break;
+                }
+                writer
+                    .write_all(&buffer[..read])
+                    .map_err(|err| format!("ZIP に書き込めません: {} ({err})", input.name))?;
+            }
+            drop(reader);
+        }
+        *items_done += 1;
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(true);
+        }
+        on_progress(TransferProgress {
+            phase: TransferPhase::Working,
+            current: input.name.clone(),
+            items_done: *items_done,
+            items_total,
+            bytes_done: *bytes_done,
+            bytes_total,
+        });
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(true);
+    }
+    let file = writer
+        .finish()
+        .map_err(|err| format!("ZIP を完了できません ({err})"))?;
+    drop(file);
+    Ok(false)
+}
+
+fn write_sevenz<F>(
+    inputs: &[ArchiveInput],
+    file: File,
+    cancel: &AtomicBool,
+    items_done: &mut usize,
+    bytes_done: &mut u64,
+    bytes_total: u64,
+    on_progress: &mut F,
+) -> Result<bool, String>
+where
+    F: FnMut(TransferProgress),
+{
+    let items_total = inputs.len();
+    let mut writer = sevenz_rust2::ArchiveWriter::new(file)
+        .map_err(|err| format!("7z を作成できません ({err})"))?;
+    for input in inputs {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(true);
+        }
+        let entry = sevenz_rust2::ArchiveEntry::from_path(&input.source, input.name.clone());
+        if input.is_dir {
+            writer
+                .push_archive_entry(entry, None::<File>)
+                .map_err(|err| format!("7z に追加できません: {} ({err})", input.name))?;
+        } else {
+            let file = File::open(&input.source)
+                .map_err(|err| format!("読み取れません: {} ({err})", input.source.display()))?;
+            let reader = CopyProgressReader {
+                file,
+                cancel,
+                on_progress,
+                current: input.name.clone(),
+                items_done: *items_done,
+                items_total,
+                bytes_done,
+                bytes_total,
+                last_emit: Instant::now(),
+            };
+            let result = {
+                let mut reader = reader;
+                writer
+                    .push_archive_entry(entry, Some(&mut reader))
+                    .map(|_| ())
+            };
+            if let Err(err) = result {
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(true);
+                }
+                return Err(format!("7z に追加できません: {} ({err})", input.name));
+            }
+        }
+        *items_done += 1;
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(true);
+        }
+        on_progress(TransferProgress {
+            phase: TransferPhase::Working,
+            current: input.name.clone(),
+            items_done: *items_done,
+            items_total,
+            bytes_done: *bytes_done,
+            bytes_total,
+        });
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(true);
+    }
+    writer
+        .finish()
+        .map_err(|err| format!("7z を完了できません ({err})"))?;
+    Ok(false)
+}
+
+/// Creates a ZIP or 7z archive in the background-callable core.
+///
+/// `cancel` is polled while scanning and while each file is read. The output
+/// is written to a temporary file in the destination directory and moved into
+/// place only after a complete, non-cancelled write.
+pub fn create_archive<F>(
+    format: CompressionFormat,
+    targets: &[PathBuf],
+    output: &Path,
+    cancel: &AtomicBool,
+    mut on_progress: F,
+) -> Result<ArchiveOutcome, String>
+where
+    F: FnMut(TransferProgress),
+{
+    if targets.is_empty() {
+        return Err("圧縮する項目がありません".to_owned());
+    }
+    if std::fs::symlink_metadata(output).is_ok() {
+        return Err(format!(
+            "同じ名前のファイルが既にあります: {}",
+            output.display()
+        ));
+    }
+    let parent = match output.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    if !parent.is_dir() {
+        return Err(format!(
+            "保存先のフォルダがありません: {}",
+            parent.display()
+        ));
+    }
+    if output.file_name().is_none() {
+        return Err("出力ファイル名が不正です".to_owned());
+    }
+    let Some(scan) = scan_archive_inputs(targets, cancel, &mut on_progress)? else {
+        return Ok(ArchiveOutcome::Cancelled);
+    };
+    if scan.inputs.is_empty() {
+        return Err("圧縮できる項目がありません".to_owned());
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(ArchiveOutcome::Cancelled);
+    }
+    let (temp_path, file) = create_temp_file(parent)?;
+    let mut guard = TempFileGuard {
+        path: temp_path,
+        armed: true,
+    };
+    let mut items_done = 0usize;
+    let mut bytes_done = 0u64;
+    on_progress(TransferProgress {
+        phase: TransferPhase::Working,
+        current: String::new(),
+        items_done: 0,
+        items_total: scan.inputs.len(),
+        bytes_done: 0,
+        bytes_total: scan.bytes,
+    });
+    let cancelled = match format {
+        CompressionFormat::Zip => write_zip(
+            &scan.inputs,
+            file,
+            cancel,
+            &mut items_done,
+            &mut bytes_done,
+            scan.bytes,
+            &mut on_progress,
+        )?,
+        CompressionFormat::SevenZ => write_sevenz(
+            &scan.inputs,
+            file,
+            cancel,
+            &mut items_done,
+            &mut bytes_done,
+            scan.bytes,
+            &mut on_progress,
+        )?,
+    };
+    if cancelled || cancel.load(Ordering::Relaxed) {
+        return Ok(ArchiveOutcome::Cancelled);
+    }
+    if std::fs::symlink_metadata(output).is_ok() {
+        return Err(format!(
+            "同じ名前のファイルが既にあります: {}",
+            output.display()
+        ));
+    }
+    std::fs::rename(&guard.path, output)
+        .map_err(|err| format!("アーカイブを保存できません: {} ({err})", output.display()))?;
+    guard.armed = false;
+    Ok(ArchiveOutcome::Done {
+        files: scan.files,
+        dirs: scan.dirs,
+        bytes: scan.bytes,
+        skipped: scan.skipped,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -818,6 +1486,246 @@ mod tests {
         let pref = read_entry(&location, 3).unwrap();
         assert!(pref.truncated);
         assert_eq!(pref.data.len(), 3);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn zip_creation_round_trips_and_reports_progress() {
+        let dir = tmpdir("create-zip");
+        let notes = dir.join("notes.txt");
+        fs::write(&notes, "メモ").unwrap();
+        let sub = dir.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("a.txt"), "alpha").unwrap();
+        fs::write(sub.join("zero.txt"), "").unwrap();
+        let empty = dir.join("empty");
+        fs::create_dir(&empty).unwrap();
+        let output = dir.join("bundle.zip");
+        let cancel = AtomicBool::new(false);
+        let mut events = Vec::new();
+        let outcome = create_archive(
+            CompressionFormat::Zip,
+            &[notes.clone(), sub.clone(), empty.clone()],
+            &output,
+            &cancel,
+            |progress| events.push(progress),
+        )
+        .unwrap();
+        let expected_bytes = "メモ".len() as u64 + "alpha".len() as u64;
+        match outcome {
+            ArchiveOutcome::Done {
+                files,
+                dirs,
+                bytes,
+                skipped,
+            } => {
+                assert_eq!(files, 3);
+                assert_eq!(dirs, 2);
+                assert_eq!(bytes, expected_bytes);
+                assert_eq!(skipped, 0);
+            }
+            ArchiveOutcome::Cancelled => panic!("unexpected cancellation"),
+        }
+        assert!(events.iter().any(|p| p.phase == TransferPhase::Scanning));
+        assert_eq!(
+            events
+                .iter()
+                .rfind(|p| p.phase == TransferPhase::Working)
+                .map(|p| (p.items_done, p.items_total, p.bytes_total)),
+            Some((5, 5, expected_bytes))
+        );
+        assert!(output.is_file());
+        assert!(!fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".spearmint-archive-")));
+
+        let root = list_virtual(&encode_virtual(&output, &[])).unwrap();
+        let mut names: Vec<_> = root.entries.iter().map(|e| e.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["empty", "notes.txt", "sub"]);
+        let notes_chunk = read_entry(
+            &VirtualLocation {
+                archive: output.clone(),
+                inner: vec!["notes.txt".into()],
+            },
+            1024,
+        )
+        .unwrap();
+        assert_eq!(notes_chunk.data, "メモ".as_bytes());
+        let sub_chunk = read_entry(
+            &VirtualLocation {
+                archive: output.clone(),
+                inner: vec!["sub".into(), "a.txt".into()],
+            },
+            1024,
+        )
+        .unwrap();
+        assert_eq!(sub_chunk.data, b"alpha");
+        let zero = read_entry(
+            &VirtualLocation {
+                archive: output.clone(),
+                inner: vec!["sub".into(), "zero.txt".into()],
+            },
+            1024,
+        )
+        .unwrap();
+        assert!(zero.data.is_empty());
+        assert!(list_virtual(&encode_virtual(&output, &["empty".into()]))
+            .unwrap()
+            .entries
+            .is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sevenz_creation_round_trips() {
+        let dir = tmpdir("create-7z");
+        let src = dir.join("src");
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::write(src.join("日本語.txt"), "七十五").unwrap();
+        fs::write(src.join("zero.txt"), "").unwrap();
+        let output = dir.join("bundle.7z");
+        let cancel = AtomicBool::new(false);
+        let outcome = create_archive(
+            CompressionFormat::SevenZ,
+            std::slice::from_ref(&src),
+            &output,
+            &cancel,
+            |_| {},
+        )
+        .unwrap();
+        match outcome {
+            ArchiveOutcome::Done {
+                files,
+                dirs,
+                bytes,
+                skipped,
+            } => {
+                assert_eq!(files, 2);
+                assert_eq!(dirs, 2);
+                assert_eq!(bytes, "七十五".len() as u64);
+                assert_eq!(skipped, 0);
+            }
+            ArchiveOutcome::Cancelled => panic!("unexpected cancellation"),
+        }
+        let root = list_virtual(&encode_virtual(&output, &[])).unwrap();
+        assert_eq!(root.entries.len(), 1);
+        assert_eq!(root.entries[0].name, "src");
+        let inner = list_virtual(&encode_virtual(&output, &["src".into()])).unwrap();
+        let mut names: Vec<_> = inner.entries.iter().map(|e| e.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["sub", "zero.txt", "日本語.txt"]);
+        let chunk = read_entry(
+            &VirtualLocation {
+                archive: output,
+                inner: vec!["src".into(), "日本語.txt".into()],
+            },
+            1024,
+        )
+        .unwrap();
+        assert_eq!(chunk.data, "七十五".as_bytes());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn archive_names_follow_format_and_avoid_collisions() {
+        let dir = tmpdir("create-names");
+        let notes = dir.join("notes.txt");
+        fs::write(&notes, "x").unwrap();
+        assert_eq!(
+            default_archive_name(std::slice::from_ref(&notes), &dir, CompressionFormat::Zip),
+            "notes.zip"
+        );
+        assert_eq!(
+            default_archive_name(
+                std::slice::from_ref(&notes),
+                &dir,
+                CompressionFormat::SevenZ
+            ),
+            "notes.7z"
+        );
+        fs::write(dir.join("notes.zip"), "old").unwrap();
+        assert_eq!(
+            default_archive_name(std::slice::from_ref(&notes), &dir, CompressionFormat::Zip),
+            "notes (2).zip"
+        );
+        let bundle = dir.join("bundle.zip");
+        fs::write(&bundle, "old").unwrap();
+        assert_eq!(
+            default_archive_name(std::slice::from_ref(&bundle), &dir, CompressionFormat::Zip),
+            "bundle (2).zip"
+        );
+        let folder = dir.join("photos");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("a.jpg"), "x").unwrap();
+        fs::write(folder.join("b.jpg"), "y").unwrap();
+        assert_eq!(
+            default_archive_name(
+                &[folder.join("a.jpg"), folder.join("b.jpg")],
+                &folder,
+                CompressionFormat::Zip
+            ),
+            "photos.zip"
+        );
+        assert_eq!(
+            normalize_archive_name("backup", CompressionFormat::SevenZ).unwrap(),
+            "backup.7z"
+        );
+        assert_eq!(
+            normalize_archive_name("backup.zip", CompressionFormat::SevenZ).unwrap(),
+            "backup.7z"
+        );
+        assert_eq!(
+            normalize_archive_name("backup.7z", CompressionFormat::Zip).unwrap(),
+            "backup.zip"
+        );
+        assert!(normalize_archive_name("bad/name", CompressionFormat::Zip).is_err());
+        assert!(normalize_archive_name("  ", CompressionFormat::Zip).is_err());
+        assert_eq!(
+            display_archive_name("backup.zip", CompressionFormat::SevenZ),
+            "backup.7z"
+        );
+        assert_eq!(
+            display_archive_name("backup", CompressionFormat::Zip),
+            "backup.zip"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn archive_creation_refuses_existing_output_and_honours_cancel() {
+        let dir = tmpdir("create-guards");
+        let source = dir.join("a.txt");
+        fs::write(&source, "a").unwrap();
+        let existing = dir.join("bundle.zip");
+        fs::write(&existing, "keep").unwrap();
+        let cancel = AtomicBool::new(false);
+        assert!(create_archive(
+            CompressionFormat::Zip,
+            std::slice::from_ref(&source),
+            &existing,
+            &cancel,
+            |_| {},
+        )
+        .is_err());
+        assert_eq!(fs::read_to_string(&existing).unwrap(), "keep");
+
+        let output = dir.join("cancelled.zip");
+        cancel.store(true, Ordering::Relaxed);
+        let outcome = create_archive(
+            CompressionFormat::Zip,
+            std::slice::from_ref(&source),
+            &output,
+            &cancel,
+            |_| {},
+        )
+        .unwrap();
+        assert!(matches!(outcome, ArchiveOutcome::Cancelled));
+        assert!(!output.exists());
         fs::remove_dir_all(dir).unwrap();
     }
 
