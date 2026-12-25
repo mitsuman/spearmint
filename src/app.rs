@@ -19,6 +19,7 @@ use crate::fs::{
     self, build_rows, BinaryPreview, DiskInfo, EditorPreset, Entry, EntryKind, JumpResult, Listing,
     Preview, SortKey, SortSpec, TextPreview, TransferOp, TransferOutcome, TransferProgress,
 };
+use crate::shell;
 use crate::sprites;
 use crate::theme::{self, body_font, display_bold_font, display_font, mono_font, Palette};
 
@@ -468,6 +469,40 @@ impl ViewerState {
 }
 
 #[derive(Clone)]
+struct CommandInputState {
+    command: String,
+    cwd: PathBuf,
+    target: PathBuf,
+    target_name: String,
+    target_is_dir: bool,
+    append_target: bool,
+    error: Option<String>,
+    focus: bool,
+}
+
+#[derive(Clone)]
+struct CommandOutputState {
+    command: String,
+    cwd: PathBuf,
+    output: String,
+    status: String,
+    success: bool,
+    cancelled: bool,
+    truncated: bool,
+    running: bool,
+    scroll_y: f32,
+    scroll_dirty: bool,
+    max_scroll_y: f32,
+}
+
+#[derive(Clone)]
+struct CommandJob {
+    id: u64,
+    cancel: Arc<AtomicBool>,
+    cancel_requested: bool,
+}
+
+#[derive(Clone)]
 enum Modal {
     Help {
         scroll_y: f32,
@@ -536,6 +571,8 @@ enum Modal {
         title: String,
         message: String,
     },
+    CommandInput(Box<CommandInputState>),
+    CommandOutput(Box<CommandOutputState>),
 }
 
 impl Modal {
@@ -577,6 +614,14 @@ impl Modal {
             Modal::ConfirmDelete { paths } => format!("{} 件をゴミ箱へ移動", paths.len()),
             Modal::ConfirmQuit => "終了しますか？".to_owned(),
             Modal::Alert { title, .. } => title.clone(),
+            Modal::CommandInput(_) => "コマンドを実行".to_owned(),
+            Modal::CommandOutput(state) => {
+                if state.running {
+                    "コマンドを実行中".to_owned()
+                } else {
+                    "コマンド実行結果".to_owned()
+                }
+            }
         }
     }
 
@@ -599,11 +644,16 @@ impl Modal {
             Modal::ConfirmDelete { .. } => 520.0,
             Modal::ConfirmQuit => 420.0,
             Modal::Alert { .. } => 540.0,
+            Modal::CommandInput(_) => 700.0,
+            Modal::CommandOutput(_) => 900.0,
         }
     }
 
     fn dismissible(&self) -> bool {
-        !matches!(self, Modal::Progress { .. } | Modal::ArchiveProgress { .. })
+        !matches!(
+            self,
+            Modal::Progress { .. } | Modal::ArchiveProgress { .. } | Modal::CommandOutput(_)
+        )
     }
 }
 
@@ -616,6 +666,9 @@ enum ModalAction {
     SubmitArchive,
     SetArchiveFormat(archive::CompressionFormat),
     CancelArchive,
+    SubmitCommand,
+    CancelCommand,
+    ToggleCommandAppend,
     SubmitNetwork,
     OpenNetworkConnect,
     ClearMarks,
@@ -714,6 +767,10 @@ pub(crate) enum AppEvent {
     ArchiveDone {
         job_id: u64,
         result: Result<archive::ArchiveOutcome, String>,
+    },
+    CommandDone {
+        job_id: u64,
+        result: Result<shell::CommandResult, String>,
     },
     TrashDone {
         side: Option<Side>,
@@ -1107,6 +1164,7 @@ pub struct SpearmintApp {
     transfer_progress: Option<TransferProgress>,
     archive_job: Option<ArchiveJob>,
     archive_progress: Option<TransferProgress>,
+    command_job: Option<CommandJob>,
     next_job_id: u64,
     viewer_seq: u64,
     network_seq: u64,
@@ -1163,6 +1221,7 @@ impl SpearmintApp {
             transfer_progress: None,
             archive_job: None,
             archive_progress: None,
+            command_job: None,
             next_job_id: 1,
             viewer_seq: 0,
             network_seq: 0,
@@ -1316,6 +1375,169 @@ impl SpearmintApp {
         self.navigate(self.active, target, None);
     }
 
+    fn open_command_input(&mut self) {
+        if archive::is_virtual(&self.active_pane().path) {
+            self.show_toast("書庫内ではコマンドを実行できません", true);
+            return;
+        }
+        let Some(entry) = self.active_pane().current_real().cloned() else {
+            self.show_toast("コマンド対象の項目がありません", true);
+            return;
+        };
+        let cwd = self.active_pane().path.clone();
+        self.open_modal(Modal::CommandInput(Box::new(CommandInputState {
+            command: String::new(),
+            cwd,
+            target: entry.path.clone(),
+            target_name: entry.name.clone(),
+            target_is_dir: entry.is_dir_like(),
+            append_target: true,
+            error: None,
+            focus: true,
+        })));
+    }
+
+    fn open_shell_here(&mut self) {
+        let cwd = self.active_pane().path.clone();
+        if archive::is_virtual(&cwd) {
+            self.show_toast("書庫内ではシェルを開けません", true);
+            return;
+        }
+        match shell::open_terminal(&cwd) {
+            Ok(()) => self.show_toast("現在のフォルダでシェルを開きました", false),
+            Err(err) => self.show_toast(err, true),
+        }
+    }
+
+    fn submit_command(&mut self) {
+        let Some(Modal::CommandInput(state)) = self.modal.as_ref() else {
+            return;
+        };
+        let template = state.command.trim().to_owned();
+        let target = state.target.clone();
+        let cwd = state.cwd.clone();
+        let append_target = state.append_target;
+        if template.is_empty() {
+            if let Some(Modal::CommandInput(state)) = self.modal.as_mut() {
+                state.error = Some("コマンドを入力してください".to_owned());
+                state.focus = true;
+            }
+            return;
+        }
+        if !cwd.is_dir() {
+            if let Some(Modal::CommandInput(state)) = self.modal.as_mut() {
+                state.error = Some(format!("作業フォルダが見つかりません: {}", cwd.display()));
+            }
+            return;
+        }
+        let command = shell::build_shell_command(&template, &target, append_target);
+        let job_id = self.next_job_id;
+        self.next_job_id += 1;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.command_job = Some(CommandJob {
+            id: job_id,
+            cancel: cancel.clone(),
+            cancel_requested: false,
+        });
+        self.modal = Some(Modal::CommandOutput(Box::new(CommandOutputState {
+            command: command.clone(),
+            cwd: cwd.clone(),
+            output: String::new(),
+            status: "実行中…".to_owned(),
+            success: false,
+            cancelled: false,
+            truncated: false,
+            running: true,
+            scroll_y: 0.0,
+            scroll_dirty: false,
+            max_scroll_y: 0.0,
+        })));
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        thread::spawn(move || {
+            let result = shell::execute_command(&cwd, &command, &cancel);
+            let _ = tx.send(AppEvent::CommandDone { job_id, result });
+            ctx.request_repaint();
+        });
+        self.ctx.request_repaint();
+    }
+
+    fn cancel_command(&mut self) {
+        if let Some(job) = self.command_job.as_mut() {
+            job.cancel_requested = true;
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn handle_command_done(&mut self, job_id: u64, result: Result<shell::CommandResult, String>) {
+        if !self
+            .command_job
+            .as_ref()
+            .is_some_and(|job| job.id == job_id)
+        {
+            return;
+        }
+        self.command_job = None;
+        if let Some(Modal::CommandOutput(state)) = self.modal.as_mut() {
+            state.running = false;
+            state.scroll_y = 0.0;
+            state.scroll_dirty = false;
+            state.max_scroll_y = 0.0;
+            match result {
+                Ok(result) => {
+                    state.output = result.output;
+                    state.status = result.status;
+                    state.success = result.success;
+                    state.cancelled = result.cancelled;
+                    state.truncated = result.truncated;
+                }
+                Err(err) => {
+                    state.output.clear();
+                    state.status = err;
+                    state.success = false;
+                    state.cancelled = false;
+                    state.truncated = false;
+                }
+            }
+        }
+        self.ctx.request_repaint();
+    }
+
+    fn handle_command_output_keys(&mut self, ctx: &egui::Context) -> bool {
+        let Some(Modal::CommandOutput(state)) = self.modal.as_mut() else {
+            return false;
+        };
+        if state.running {
+            return false;
+        }
+        const LINE_H: f32 = 18.0;
+        const PAGE_LINES: f32 = 10.0;
+        let mut delta = 0.0;
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) {
+            delta = -LINE_H;
+        } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) {
+            delta = LINE_H;
+        } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::PageUp)) {
+            delta = -LINE_H * PAGE_LINES;
+        } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::PageDown)) {
+            delta = LINE_H * PAGE_LINES;
+        } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Home)) {
+            state.scroll_y = 0.0;
+            state.scroll_dirty = true;
+            return true;
+        } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::End)) {
+            state.scroll_y = state.max_scroll_y;
+            state.scroll_dirty = true;
+            return true;
+        }
+        if delta == 0.0 {
+            return false;
+        }
+        state.scroll_y = (state.scroll_y + delta).clamp(0.0, state.max_scroll_y.max(0.0));
+        state.scroll_dirty = true;
+        true
+    }
+
     /// Plain left/right arrows move toward the pane on that side. When the
     /// arrow points outward from the active pane, move to the parent folder.
     fn horizontal_arrow(&mut self, direction: Side) {
@@ -1453,6 +1675,9 @@ impl SpearmintApp {
                 }
                 AppEvent::ArchiveDone { job_id, result } => {
                     self.handle_archive_done(job_id, result)
+                }
+                AppEvent::CommandDone { job_id, result } => {
+                    self.handle_command_done(job_id, result)
                 }
                 AppEvent::TrashDone { side, results } => self.handle_trash_done(side, results),
                 AppEvent::ViewerReady { request_id, result } => {
@@ -1694,6 +1919,10 @@ impl SpearmintApp {
     }
 
     fn request_close_modal(&mut self, _ctx: &egui::Context) {
+        if matches!(self.modal, Some(Modal::CommandOutput(_))) && self.command_job.is_some() {
+            self.cancel_command();
+            return;
+        }
         let Some(modal) = self.modal.as_mut() else {
             return;
         };
@@ -3243,6 +3472,7 @@ impl eframe::App for SpearmintApp {
             );
             if self.active_job.is_some()
                 || self.archive_job.is_some()
+                || self.command_job.is_some()
                 || self.pending_trash
                 || editor_dirty
             {
@@ -3251,6 +3481,11 @@ impl eframe::App for SpearmintApp {
                     self.show_toast("転送中は終了できません。中止してから閉じてください", true);
                 } else if self.archive_job.is_some() {
                     self.show_toast("圧縮中は終了できません。中止してから閉じてください", true);
+                } else if self.command_job.is_some() {
+                    self.show_toast(
+                        "コマンド実行中は終了できません。中止してから閉じてください",
+                        true,
+                    );
                 } else if self.pending_trash {
                     self.show_toast("ゴミ箱への移動が終わるまでお待ちください", true);
                 } else if let Some(Modal::Editor {
@@ -3509,6 +3744,14 @@ impl SpearmintApp {
         }
 
         // AFX-style single-key commands.
+        if ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::X)) {
+            self.open_shell_here();
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::X)) {
+            self.open_command_input();
+            return;
+        }
         if ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::A)) {
             self.pane_mut(self.active).invert_marks(true);
             return;
@@ -3727,6 +3970,9 @@ impl SpearmintApp {
             self.modal = None;
             return;
         }
+        if self.handle_command_output_keys(ctx) {
+            return;
+        }
         self.handle_history_side_keys(ctx);
         if let Some(action) = self.handle_menu_keys(ctx) {
             self.perform_modal_action(action, ctx);
@@ -3820,6 +4066,20 @@ impl SpearmintApp {
                         action = Some(ModalAction::ConflictOverwrite);
                     } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::S)) {
                         action = Some(ModalAction::ConflictSkip);
+                    }
+                }
+                Modal::CommandInput(_) => {
+                    if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+                        action = Some(ModalAction::SubmitCommand);
+                    } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab)) {
+                        action = Some(ModalAction::ToggleCommandAppend);
+                    }
+                }
+                Modal::CommandOutput(state) => {
+                    if !state.running
+                        && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter))
+                    {
+                        action = Some(ModalAction::Close);
                     }
                 }
                 Modal::ConfirmDelete { .. } => {
@@ -5382,6 +5642,13 @@ impl SpearmintApp {
                     job.cancel.store(true, Ordering::Relaxed);
                 }
             }
+            ModalAction::SubmitCommand => self.submit_command(),
+            ModalAction::CancelCommand => self.cancel_command(),
+            ModalAction::ToggleCommandAppend => {
+                if let Some(Modal::CommandInput(state)) = self.modal.as_mut() {
+                    state.append_target = !state.append_target;
+                }
+            }
             ModalAction::SetTheme(theme) => self.set_theme(theme),
             ModalAction::ToggleHidden => self.toggle_hidden(),
             ModalAction::ToggleScanlines => self.toggle_scanlines(),
@@ -5923,6 +6190,10 @@ impl SpearmintApp {
             .archive_job
             .as_ref()
             .is_some_and(|job| job.cancel_requested);
+        let command_cancel_requested = self
+            .command_job
+            .as_ref()
+            .is_some_and(|job| job.cancel_requested);
 
         let mut action: Option<ModalAction> = None;
         let mut close_clicked = false;
@@ -6094,6 +6365,17 @@ impl SpearmintApp {
                         }
                         Modal::ConfirmQuit => draw_confirm_quit(ui, &p, &mut action),
                         Modal::Alert { message, .. } => draw_alert(ui, &p, message, &mut action),
+                        Modal::CommandInput(state) => {
+                            draw_command_input(ui, &p, state, &mut action)
+                        }
+                        Modal::CommandOutput(state) => draw_command_output(
+                            ui,
+                            &p,
+                            state,
+                            max_content_h,
+                            command_cancel_requested,
+                            &mut action,
+                        ),
                     });
             });
 
@@ -6172,6 +6454,8 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 10] = [
         &[
             ("C / M", "反対側へコピー / 移動"),
             ("O", "カレントペインを反対側ペインのフォルダへ移動"),
+            ("X", "カーソル位置の項目に任意のコマンドを実行（%f / %n）"),
+            ("Shift+X", "カレントフォルダでシェルを開く"),
             ("P", "選択項目を ZIP / 7z に圧縮"),
             ("R", "名前を変更"),
             ("S", "ソートメニュー"),
@@ -8394,6 +8678,228 @@ fn draw_confirm_quit(ui: &mut Ui, p: &Palette, action: &mut Option<ModalAction>)
                 *action = Some(ModalAction::ConfirmQuit);
             }
             if dialog_button(ui, "キャンセル", BtnKind::Normal, p) {
+                *action = Some(ModalAction::Close);
+            }
+        });
+    });
+}
+
+fn draw_command_input(
+    ui: &mut Ui,
+    p: &Palette,
+    state: &mut CommandInputState,
+    action: &mut Option<ModalAction>,
+) {
+    ui.label(
+        RichText::new(format!(
+            "対象: {}{}",
+            state.target_name,
+            if state.target_is_dir {
+                "（フォルダ）"
+            } else {
+                ""
+            }
+        ))
+        .font(body_font(12.5))
+        .color(p.text),
+    );
+    ui.add_space(2.0);
+    ui.label(
+        RichText::new(state.target.to_string_lossy())
+            .font(mono_font(10.5))
+            .color(p.text_muted),
+    );
+    ui.label(
+        RichText::new(format!("作業フォルダ: {}", state.cwd.display()))
+            .font(body_font(11.0))
+            .color(p.text_muted),
+    );
+    ui.add_space(8.0);
+    let focus = state.focus;
+    state.focus = false;
+    let mut output = TextEdit::singleline(&mut state.command)
+        .id(Id::unique("modal-command-input"))
+        .font(mono_font(13.0))
+        .desired_width(f32::INFINITY)
+        .margin(Margin::symmetric(10, 9))
+        .hint_text("例: file %n ・ ffprobe %f")
+        .show(ui);
+    if focus {
+        focus_text_edit(&mut output, ui, true);
+    }
+    if let Some(err) = state.error.as_deref() {
+        ui.add_space(6.0);
+        ui.label(RichText::new(err).font(body_font(12.0)).color(p.danger));
+    }
+    let mut append_target = state.append_target;
+    if ui
+        .checkbox(
+            &mut append_target,
+            RichText::new("対象を末尾に追加（%f / %n がない場合）").font(body_font(11.0)),
+        )
+        .changed()
+    {
+        state.append_target = append_target;
+        // Clicking the checkbox moves keyboard focus away from the command
+        // field; put it back so typing can continue immediately.
+        output.response.request_focus();
+    }
+    ui.label(
+        RichText::new("Tab で追加するかを切り替え ・ %f = 対象のフルパス ・ %n = 対象の名前")
+            .font(body_font(11.0))
+            .color(p.text_muted),
+    );
+    ui.label(
+        RichText::new("プレースホルダはシェル用にクォートされて置換されます。")
+            .font(body_font(11.0))
+            .color(p.text_muted),
+    );
+    ui.label(
+        RichText::new("現在のフォルダで実行し、標準出力・標準エラーを表示します（標準入力なし）。")
+            .font(body_font(11.0))
+            .color(p.text_muted),
+    );
+    ui.label(
+        RichText::new("対話が必要なコマンドは、Shift+X で開くシェルを使ってください。")
+            .font(body_font(11.0))
+            .color(p.text_muted),
+    );
+    ui.add_space(14.0);
+    ui.horizontal(|ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if dialog_button(ui, "実行", BtnKind::Primary, p) {
+                *action = Some(ModalAction::SubmitCommand);
+            }
+            if dialog_button(ui, "キャンセル", BtnKind::Normal, p) {
+                *action = Some(ModalAction::Close);
+            }
+        });
+    });
+}
+
+fn draw_command_output(
+    ui: &mut Ui,
+    p: &Palette,
+    state: &mut CommandOutputState,
+    max_content_h: f32,
+    cancel_requested: bool,
+    action: &mut Option<ModalAction>,
+) {
+    ui.label(
+        RichText::new(format!("作業フォルダ: {}", state.cwd.display()))
+            .font(body_font(11.0))
+            .color(p.text_muted),
+    );
+    ui.add_space(4.0);
+    Frame::new()
+        .fill(p.bg_deep)
+        .stroke(Stroke::new(1.0, p.line_dim))
+        .inner_margin(Margin::symmetric(8, 6))
+        .show(ui, |ui| {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&state.command)
+                        .font(mono_font(11.0))
+                        .color(p.text),
+                )
+                .wrap()
+                .selectable(true),
+            );
+        });
+    ui.add_space(8.0);
+    if state.running {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(
+                RichText::new(if cancel_requested {
+                    "中止しています…"
+                } else {
+                    "実行中…"
+                })
+                .font(body_font(12.0))
+                .color(p.text_muted),
+            );
+        });
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new("標準出力・標準エラーを取得しています。Esc でも中止できます。")
+                .font(body_font(11.0))
+                .color(p.text_muted),
+        );
+        ui.add_space(14.0);
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if !cancel_requested && dialog_button(ui, "中止", BtnKind::Normal, p) {
+                    *action = Some(ModalAction::CancelCommand);
+                }
+            });
+        });
+        return;
+    }
+    let status_color = if state.success {
+        p.accent
+    } else if state.cancelled {
+        p.text_muted
+    } else {
+        p.danger
+    };
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(&state.status)
+                .font(body_font(12.5))
+                .color(status_color),
+        );
+        if state.truncated {
+            ui.label(
+                RichText::new(format!(
+                    "・出力が大きいため先頭 {} のみ表示",
+                    format_size(shell::OUTPUT_LIMIT as u64)
+                ))
+                .font(body_font(11.0))
+                .color(p.text_muted),
+            );
+        }
+    });
+    ui.add_space(6.0);
+    let output_h = (max_content_h - 200.0).max(120.0);
+    let mut scroll = ScrollArea::vertical()
+        .id_salt("modal-command-output")
+        .max_height(output_h)
+        .auto_shrink([false, false]);
+    if state.scroll_dirty {
+        scroll = scroll.vertical_scroll_offset(state.scroll_y);
+    }
+    let empty = state.output.is_empty();
+    let output = scroll.show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let text = if empty {
+            "（出力はありません）"
+        } else {
+            state.output.as_str()
+        };
+        ui.add(
+            egui::Label::new(RichText::new(text).font(mono_font(11.5)).color(if empty {
+                p.text_muted
+            } else {
+                p.text
+            }))
+            .wrap()
+            .selectable(true),
+        );
+    });
+    state.max_scroll_y = (output.content_size.y - output.inner_rect.height()).max(0.0);
+    state.scroll_y = output.state.clamped_offset().y;
+    state.scroll_dirty = false;
+    ui.add_space(10.0);
+    ui.label(
+        RichText::new("↑↓ / PgUp/PgDn / Home/End: スクロール ・ Esc / Enter: 閉じる")
+            .font(body_font(11.0))
+            .color(p.text_muted),
+    );
+    ui.add_space(12.0);
+    ui.horizontal(|ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if dialog_button(ui, "閉じる", BtnKind::Normal, p) {
                 *action = Some(ModalAction::Close);
             }
         });
