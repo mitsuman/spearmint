@@ -63,6 +63,13 @@ impl Side {
             Side::Right => "R",
         }
     }
+
+    fn pane_label(self) -> &'static str {
+        match self {
+            Side::Left => "左",
+            Side::Right => "右",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,7 +154,9 @@ impl MenuKind {
         match self {
             MenuKind::Places => "ホーム・ルート・ボリュームを選んでください。",
             MenuKind::Favorites => "登録済みのフォルダを選んでください。",
-            MenuKind::History => "最近開いたフォルダを選んでください。",
+            MenuKind::History => {
+                "最近開いたフォルダを選んでください。← / → で左右ペインの履歴を切り替えできます。"
+            }
         }
     }
 }
@@ -169,6 +178,8 @@ struct MenuModal {
     current: Option<PathBuf>,
     current_registered: bool,
     error: Option<String>,
+    /// Start the list scrolled to the top on the next draw.
+    scroll_reset: bool,
 }
 
 impl MenuModal {
@@ -181,6 +192,7 @@ impl MenuModal {
             current: None,
             current_registered: false,
             error: None,
+            scroll_reset: true,
         }
     }
 }
@@ -393,7 +405,12 @@ impl Modal {
         match self {
             Modal::Help { .. } => "ヘルプ / ショートカット".to_owned(),
             Modal::Settings => "設定".to_owned(),
-            Modal::Menu(menu) => menu.kind.title().to_owned(),
+            Modal::Menu(menu) => match menu.kind {
+                MenuKind::History => {
+                    format!("履歴へジャンプ（{}ペイン）", menu.active_side.pane_label())
+                }
+                _ => menu.kind.title().to_owned(),
+            },
             Modal::Sort(_) => "ソート".to_owned(),
             Modal::Jump { .. } => "パスを入力".to_owned(),
             Modal::Prompt { kind, .. } => match kind {
@@ -607,6 +624,10 @@ impl Pane {
 
     fn real_count(&self) -> usize {
         self.rows.iter().filter(|e| !e.is_parent()).count()
+    }
+
+    fn has_history(&self) -> bool {
+        self.history.iter().any(|path| path != &self.path)
     }
 
     /// One-based position of the cursor among real items, and the item count.
@@ -1492,8 +1513,25 @@ impl SpearmintApp {
         self.open_modal(Modal::Menu(modal));
     }
 
+    fn history_entries_for(&self, side: Side) -> Vec<MenuEntry> {
+        let pane = self.pane(side);
+        pane.history
+            .iter()
+            .filter(|path| *path != &pane.path)
+            .map(|path| MenuEntry {
+                label: archive::location_name(path),
+                hint: archive::display_location(path),
+                path: path.clone(),
+            })
+            .collect()
+    }
+
     fn build_menu(&self, kind: MenuKind) -> MenuModal {
-        let side = self.active;
+        let side = if kind == MenuKind::History && !self.pane(self.active).has_history() {
+            self.active.other()
+        } else {
+            self.active
+        };
         let pane = self.pane(side);
         let mut modal = MenuModal::new(kind, Vec::new(), side);
         match kind {
@@ -1528,16 +1566,7 @@ impl SpearmintApp {
                 });
             }
             MenuKind::History => {
-                modal.entries = pane
-                    .history
-                    .iter()
-                    .filter(|path| *path != &pane.path)
-                    .map(|path| MenuEntry {
-                        label: archive::location_name(path),
-                        hint: archive::display_location(path),
-                        path: path.clone(),
-                    })
-                    .collect();
+                modal.entries = self.history_entries_for(side);
             }
         }
         modal
@@ -2878,6 +2907,7 @@ impl SpearmintApp {
             self.modal = None;
             return;
         }
+        self.handle_history_side_keys(ctx);
         if let Some(action) = self.handle_menu_keys(ctx) {
             self.perform_modal_action(action, ctx);
             return;
@@ -3058,6 +3088,38 @@ impl SpearmintApp {
             viewer.scroll_dirty = true;
         }
         false
+    }
+
+    fn switch_history_side(&mut self, side: Side) {
+        let entries = self.history_entries_for(side);
+        if let Some(Modal::Menu(menu)) = self.modal.as_mut() {
+            if menu.kind == MenuKind::History && menu.active_side != side {
+                menu.active_side = side;
+                menu.entries = entries;
+                menu.selected = 0;
+                menu.scroll_reset = true;
+            }
+        }
+    }
+
+    fn handle_history_side_keys(&mut self, ctx: &egui::Context) {
+        let is_history = matches!(
+            self.modal.as_ref(),
+            Some(Modal::Menu(menu)) if menu.kind == MenuKind::History
+        );
+        if !is_history {
+            return;
+        }
+        let target = if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowLeft)) {
+            Some(Side::Left)
+        } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowRight)) {
+            Some(Side::Right)
+        } else {
+            None
+        };
+        if let Some(side) = target {
+            self.switch_history_side(side);
+        }
     }
 
     fn handle_menu_keys(&mut self, ctx: &egui::Context) -> Option<ModalAction> {
@@ -5024,7 +5086,10 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 9] = [
             ("Cmd/Ctrl+Enter", "既定のアプリで開く"),
             ("Shift+Enter", "フォルダ・書庫を反対側のペインで開く"),
             ("Shift+Backspace", "書庫から出る"),
-            ("H / J / L", "履歴 / 登録先 / 場所へジャンプ"),
+            (
+                "H / J / L",
+                "履歴 / 登録先 / 場所へジャンプ（H は ← / → で左右の履歴）",
+            ),
             ("Alt+← / →", "履歴を戻る / 進む"),
             ("Alt+↑ / ↓", "ページ単位で移動"),
             ("Cmd/Ctrl+L", "パスを入力して移動"),
@@ -5431,103 +5496,109 @@ fn draw_menu(
     ui.add_space(4.0);
     let entries = menu.entries.clone();
     let selected_now = menu.selected;
+    let reset_scroll = menu.scroll_reset;
+    menu.scroll_reset = false;
     let list_h = if menu.kind == MenuKind::Favorites {
         (max_h - 230.0).clamp(100.0, 360.0)
     } else {
         (max_h - 150.0).clamp(120.0, 430.0)
     };
     let mut chosen: Option<(usize, PathBuf)> = None;
-    ScrollArea::vertical()
+    let mut scroll = ScrollArea::vertical()
         .id_salt("spearmint-menu-scroll")
         .max_height(list_h)
-        .auto_shrink([false, true])
-        .show(ui, |ui| {
-            if entries.is_empty() {
-                let text = match menu.kind {
-                    MenuKind::Favorites => "登録されたフォルダはまだありません。",
-                    MenuKind::History => "履歴はありません。",
-                    MenuKind::Places => "場所が見つかりません。",
-                };
-                ui.label(
-                    RichText::new(text)
-                        .font(body_font(13.0))
-                        .color(p.text_muted),
-                );
-                return;
-            }
-            ui.spacing_mut().item_spacing.y = 0.0;
-            for (index, entry) in entries.iter().enumerate() {
-                let width = ui.available_width();
-                let (rect, response) =
-                    ui.allocate_exact_size(Vec2::new(width, 44.0), Sense::click());
-                let selected = index == selected_now;
-                let hovered = response.hovered();
-                let bg = if selected {
-                    p.accent
-                } else if hovered {
-                    p.accent_deep
-                } else {
-                    p.panel
-                };
-                let painter = ui.painter().with_clip_rect(rect);
-                painter.rect_filled(rect, 0.0, bg);
-                painter.line_segment(
-                    [rect.left_bottom(), rect.right_bottom()],
-                    Stroke::new(1.0, p.line_dim),
-                );
-                let icon_rect = Rect::from_center_size(
-                    Pos2::new(rect.left() + 24.0, rect.center().y),
-                    Vec2::new(16.0, 16.0),
-                );
-                sprites::draw_entry_icon(
-                    &painter,
-                    icon_rect,
-                    "folder",
-                    EntryKind::Directory,
-                    false,
-                    selected,
-                    bg,
-                    p,
-                );
-                let reserve = if index < 10 { 28.0 } else { 12.0 };
-                let max_w = (width - 44.0 - reserve).max(40.0);
-                let label_font = body_font(13.0);
-                let hint_font = body_font(10.5);
-                let label = elide_middle(ui, &entry.label, &label_font, max_w).0;
-                let hint = elide_start(ui, &entry.hint, &hint_font, max_w);
-                let label_color = if selected { p.on_accent } else { p.text };
-                let hint_color = if selected { p.on_accent } else { p.text_muted };
+        .auto_shrink([false, true]);
+    if reset_scroll {
+        scroll = scroll.vertical_scroll_offset(0.0);
+    }
+    scroll.show(ui, |ui| {
+        if entries.is_empty() {
+            let text = match menu.kind {
+                MenuKind::Favorites => "登録されたフォルダはまだありません。",
+                MenuKind::History => {
+                    "このペインの履歴はありません。← / → で左右の履歴を切り替えできます。"
+                }
+                MenuKind::Places => "場所が見つかりません。",
+            };
+            ui.label(
+                RichText::new(text)
+                    .font(body_font(13.0))
+                    .color(p.text_muted),
+            );
+            return;
+        }
+        ui.spacing_mut().item_spacing.y = 0.0;
+        for (index, entry) in entries.iter().enumerate() {
+            let width = ui.available_width();
+            let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 44.0), Sense::click());
+            let selected = index == selected_now;
+            let hovered = response.hovered();
+            let bg = if selected {
+                p.accent
+            } else if hovered {
+                p.accent_deep
+            } else {
+                p.panel
+            };
+            let painter = ui.painter().with_clip_rect(rect);
+            painter.rect_filled(rect, 0.0, bg);
+            painter.line_segment(
+                [rect.left_bottom(), rect.right_bottom()],
+                Stroke::new(1.0, p.line_dim),
+            );
+            let icon_rect = Rect::from_center_size(
+                Pos2::new(rect.left() + 24.0, rect.center().y),
+                Vec2::new(16.0, 16.0),
+            );
+            sprites::draw_entry_icon(
+                &painter,
+                icon_rect,
+                "folder",
+                EntryKind::Directory,
+                false,
+                selected,
+                bg,
+                p,
+            );
+            let reserve = if index < 10 { 28.0 } else { 12.0 };
+            let max_w = (width - 44.0 - reserve).max(40.0);
+            let label_font = body_font(13.0);
+            let hint_font = body_font(10.5);
+            let label = elide_middle(ui, &entry.label, &label_font, max_w).0;
+            let hint = elide_start(ui, &entry.hint, &hint_font, max_w);
+            let label_color = if selected { p.on_accent } else { p.text };
+            let hint_color = if selected { p.on_accent } else { p.text_muted };
+            painter.text(
+                Pos2::new(rect.left() + 44.0, rect.center().y - 7.0),
+                Align2::LEFT_CENTER,
+                label,
+                label_font,
+                label_color,
+            );
+            painter.text(
+                Pos2::new(rect.left() + 44.0, rect.center().y + 9.0),
+                Align2::LEFT_CENTER,
+                hint,
+                hint_font,
+                hint_color,
+            );
+            if index < 10 {
                 painter.text(
-                    Pos2::new(rect.left() + 44.0, rect.center().y - 7.0),
-                    Align2::LEFT_CENTER,
-                    label,
-                    label_font,
-                    label_color,
+                    Pos2::new(rect.right() - 14.0, rect.center().y),
+                    Align2::RIGHT_CENTER,
+                    index.to_string(),
+                    display_font(10.0),
+                    if selected { p.on_accent } else { p.accent },
                 );
-                painter.text(
-                    Pos2::new(rect.left() + 44.0, rect.center().y + 9.0),
-                    Align2::LEFT_CENTER,
-                    hint,
-                    hint_font,
-                    hint_color,
-                );
-                if index < 10 {
-                    painter.text(
-                        Pos2::new(rect.right() - 14.0, rect.center().y),
-                        Align2::RIGHT_CENTER,
-                        index.to_string(),
-                        display_font(10.0),
-                        if selected { p.on_accent } else { p.accent },
-                    );
-                }
-                if hovered {
-                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                }
-                if response.clicked() {
-                    chosen = Some((index, entry.path.clone()));
-                }
             }
-        });
+            if hovered {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            if response.clicked() {
+                chosen = Some((index, entry.path.clone()));
+            }
+        }
+    });
     if let Some((index, path)) = chosen {
         menu.selected = index;
         *action = Some(ModalAction::GotoLocation(path, menu.active_side));
@@ -5595,10 +5666,10 @@ fn draw_menu(
         ui.label(RichText::new(err).font(body_font(11.5)).color(p.danger));
     }
 
-    let hint = if menu.kind == MenuKind::Favorites {
-        "↑↓: 選択 ・ Enter / 0〜9: 移動 ・ Space: 登録/解除 ・ Esc: 閉じる"
-    } else {
-        "↑↓: 選択 ・ Enter / 0〜9: 移動 ・ Esc: 閉じる"
+    let hint = match menu.kind {
+        MenuKind::Favorites => "↑↓: 選択 ・ Enter / 0〜9: 移動 ・ Space: 登録/解除 ・ Esc: 閉じる",
+        MenuKind::History => "↑↓: 選択 ・ ← / →: ペイン切替 ・ Enter / 0〜9: 移動 ・ Esc: 閉じる",
+        MenuKind::Places => "↑↓: 選択 ・ Enter / 0〜9: 移動 ・ Esc: 閉じる",
     };
     ui.add_space(8.0);
     ui.horizontal(|ui| {
@@ -6814,6 +6885,27 @@ mod tests {
         assert_eq!(pane.cursor_position(), (1, 2));
         pane.rows.clear();
         assert_eq!(pane.cursor_position(), (0, 0));
+    }
+
+    #[test]
+    fn history_availability_excludes_current_and_menu_title_names_pane() {
+        let mut pane = Pane::new(PathBuf::from("/a"), SortSpec::default());
+        pane.history = vec![PathBuf::from("/a")];
+        assert!(!pane.has_history());
+        pane.history.insert(0, PathBuf::from("/b"));
+        assert!(pane.has_history());
+
+        let mut menu = MenuModal::new(MenuKind::History, Vec::new(), Side::Left);
+        assert_eq!(
+            Modal::Menu(menu.clone()).title(),
+            "履歴へジャンプ（左ペイン）"
+        );
+        menu.active_side = Side::Right;
+        assert_eq!(
+            Modal::Menu(menu.clone()).title(),
+            "履歴へジャンプ（右ペイン）"
+        );
+        assert!(menu.scroll_reset);
     }
 
     #[test]
