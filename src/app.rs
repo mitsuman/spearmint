@@ -65,6 +65,21 @@ impl Side {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HorizontalArrow {
+    SwitchTo(Side),
+    Parent,
+}
+
+/// Plain left/right: move to the pane on that side; at the outer edge, go up.
+fn horizontal_arrow_policy(active: Side, direction: Side) -> HorizontalArrow {
+    if active == direction {
+        HorizontalArrow::Parent
+    } else {
+        HorizontalArrow::SwitchTo(direction)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum LoadPurpose {
     Initial,
@@ -1004,6 +1019,15 @@ impl SpearmintApp {
 
     fn switch_pane(&mut self) {
         self.active = self.active.other();
+    }
+
+    /// Plain left/right arrows move toward the pane on that side. When the
+    /// arrow points outward from the active pane, move to the parent folder.
+    fn horizontal_arrow(&mut self, direction: Side) {
+        match horizontal_arrow_policy(self.active, direction) {
+            HorizontalArrow::SwitchTo(side) => self.active = side,
+            HorizontalArrow::Parent => self.go_up(self.active),
+        }
     }
 
     fn handle_listing_event(
@@ -2626,13 +2650,13 @@ impl SpearmintApp {
             }
         }
 
-        // AFX: Left goes to the parent, Right moves to the opposite pane.
+        // Left/right: move toward that pane; at the outer edge, go up.
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowLeft)) {
-            self.go_up(self.active);
+            self.horizontal_arrow(Side::Left);
             return;
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowRight)) {
-            self.switch_pane();
+            self.horizontal_arrow(Side::Right);
             return;
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) {
@@ -3517,7 +3541,7 @@ fn draw_pane(
         up_enabled,
         p,
     );
-    if up.on_hover_text("親フォルダーへ (← / Backspace)").clicked() {
+    if up.on_hover_text("親フォルダーへ (Backspace)").clicked() {
         actions.push(PaneAction::Up(side));
     }
     let refresh = rect_button(
@@ -4764,8 +4788,9 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 8] = [
             ("↑ / ↓", "カーソルを移動"),
             ("PgUp / PgDn", "ページ単位で移動"),
             ("Home / End", "先頭 / 末尾へ"),
-            ("← / Backspace", "親フォルダへ（書庫内は上の階層へ）"),
-            ("→ / Tab", "もう一方のペインへ"),
+            ("← / →", "左右のペインを移動（端のペインでは親フォルダへ）"),
+            ("Tab", "左右のペインを切り替え"),
+            ("Backspace", "親フォルダへ（書庫内は上の階層へ）"),
             ("Enter", "フォルダ・書庫を開く / ファイルを閲覧"),
             ("Cmd/Ctrl+Enter", "既定のアプリで開く"),
             ("Shift+Enter", "フォルダ・書庫を反対側のペインで開く"),
@@ -4821,7 +4846,8 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 8] = [
         "書庫（仮想フォルダ）",
         &[
             ("Enter", "zip / 7z / tar / tar.gz を開く"),
-            ("← / →", "書庫内の親へ / 反対側のペインへ"),
+            ("← / →", "左右のペインを移動（外側では書庫内の親へ）"),
+            ("Backspace", "書庫内の親フォルダへ"),
             ("Shift+Backspace", "書庫から出る"),
             ("V / Enter", "書庫内のテキスト・画像を閲覧"),
             ("Shift+Enter", "書庫を反対側のペインで開く"),
@@ -6272,6 +6298,26 @@ mod tests {
             .map(|path| path.to_string_lossy().into_owned())
             .collect();
         assert_eq!(history, ["/a", "/b"]);
+    }
+
+    #[test]
+    fn horizontal_arrows_move_panes_then_go_up_at_the_outer_edge() {
+        assert_eq!(
+            horizontal_arrow_policy(Side::Left, Side::Right),
+            HorizontalArrow::SwitchTo(Side::Right)
+        );
+        assert_eq!(
+            horizontal_arrow_policy(Side::Right, Side::Left),
+            HorizontalArrow::SwitchTo(Side::Left)
+        );
+        assert_eq!(
+            horizontal_arrow_policy(Side::Left, Side::Left),
+            HorizontalArrow::Parent
+        );
+        assert_eq!(
+            horizontal_arrow_policy(Side::Right, Side::Right),
+            HorizontalArrow::Parent
+        );
     }
 
     #[test]
