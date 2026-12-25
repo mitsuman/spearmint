@@ -2594,6 +2594,112 @@ pub fn read_binary_chunk(
     })
 }
 
+const BINARY_SEARCH_CHUNK: usize = 512 * 1024;
+
+fn find_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> Option<usize> {
+    if needle_lower.is_empty() || haystack.len() < needle_lower.len() {
+        return None;
+    }
+    haystack.windows(needle_lower.len()).position(|window| {
+        window
+            .iter()
+            .zip(needle_lower)
+            .all(|(byte, wanted)| byte.to_ascii_lowercase() == *wanted)
+    })
+}
+
+fn search_binary_range(
+    path: &Path,
+    needle_lower: &[u8],
+    start: u64,
+    end: u64,
+    last: bool,
+) -> Result<Option<u64>, String> {
+    if start >= end || needle_lower.is_empty() {
+        return Ok(None);
+    }
+    let needle_len = needle_lower.len();
+    let mut position = start;
+    let mut carry: Vec<u8> = Vec::new();
+    let mut found = None;
+    while position < end {
+        let take = (end - position).min(BINARY_SEARCH_CHUNK as u64) as usize;
+        let chunk = read_binary_chunk(path, position, take)?;
+        if chunk.bytes.is_empty() {
+            break;
+        }
+        let chunk_len = chunk.bytes.len();
+        let mut buffer = Vec::with_capacity(carry.len() + chunk_len);
+        buffer.extend_from_slice(&carry);
+        buffer.extend_from_slice(&chunk.bytes);
+        let buffer_start = position.saturating_sub(carry.len() as u64);
+        let mut cursor = 0usize;
+        while let Some(relative) = find_ascii_ci(&buffer[cursor..], needle_lower) {
+            let match_start = cursor + relative;
+            let absolute = buffer_start + match_start as u64;
+            let absolute_end = absolute.saturating_add(needle_len as u64);
+            // Matches ending at or before `position` were already considered
+            // in the previous chunk (whose buffer also ended at position).
+            if absolute >= start && absolute_end <= end && absolute_end > position {
+                if !last {
+                    return Ok(Some(absolute));
+                }
+                found = Some(absolute);
+            }
+            cursor = match_start + 1;
+        }
+        position += chunk_len as u64;
+        if needle_len > 1 {
+            let keep = (needle_len - 1).min(buffer.len());
+            carry = buffer[buffer.len() - keep..].to_vec();
+        } else {
+            carry.clear();
+        }
+        if chunk_len < take {
+            break;
+        }
+    }
+    Ok(found)
+}
+
+/// Search for a UTF-8 text pattern in a file (or an archive member).
+///
+/// ASCII letters are matched case-insensitively. The worker scans the file in
+/// 512 KiB windows, including the reader's range support for archive members.
+/// `forward` returns the first match at or after `anchor` (wrapping to the
+/// beginning), while `false` returns the last match before `anchor` (wrapping
+/// to the end). An empty query is rejected by the caller/UI.
+pub fn search_binary(
+    path: &Path,
+    query: &str,
+    anchor: u64,
+    size: u64,
+    forward: bool,
+) -> Result<Option<u64>, String> {
+    let needle: Vec<u8> = query
+        .bytes()
+        .map(|byte| byte.to_ascii_lowercase())
+        .collect();
+    if needle.is_empty() {
+        return Err("検索文字列を入力してください".to_owned());
+    }
+    if size == 0 {
+        return Ok(None);
+    }
+    let anchor = anchor.min(size);
+    if forward {
+        if let Some(offset) = search_binary_range(path, &needle, anchor, size, false)? {
+            return Ok(Some(offset));
+        }
+        search_binary_range(path, &needle, 0, size, false)
+    } else {
+        if let Some(offset) = search_binary_range(path, &needle, 0, anchor, true)? {
+            return Ok(Some(offset));
+        }
+        search_binary_range(path, &needle, 0, size, true)
+    }
+}
+
 pub fn read_text_for_edit(path: &Path) -> Result<String, String> {
     if archive::is_virtual(path) {
         return Err("書庫内のファイルは編集できません".to_owned());
@@ -2969,6 +3075,43 @@ mod tests {
         let tail = read_binary_chunk(&path, total as u64, 16).unwrap();
         assert!(tail.bytes.is_empty());
         assert_eq!(tail.size, total as u64);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn binary_search_finds_text_across_chunk_boundaries() {
+        let root = tmpdir("binary-search");
+        let path = root.join("data.bin");
+        let mut data = vec![0u8; BINARY_SEARCH_CHUNK + 32];
+        data[3..8].copy_from_slice(b"AbCdE");
+        let boundary = BINARY_SEARCH_CHUNK - 1;
+        data[boundary..boundary + 3].copy_from_slice(b"XYZ");
+        fs::write(&path, &data).unwrap();
+        let size = data.len() as u64;
+        assert_eq!(
+            search_binary(&path, "abcde", 0, size, true).unwrap(),
+            Some(3)
+        );
+        assert_eq!(
+            search_binary(&path, "abcde", 8, size, true).unwrap(),
+            Some(3)
+        );
+        assert_eq!(
+            search_binary(&path, "xyz", 0, size, true).unwrap(),
+            Some(boundary as u64)
+        );
+        assert_eq!(
+            search_binary(&path, "xyz", (boundary + 3) as u64, size, true).unwrap(),
+            Some(boundary as u64)
+        );
+        assert_eq!(
+            search_binary(&path, "xyz", size, size, false).unwrap(),
+            Some(boundary as u64)
+        );
+        assert_eq!(
+            search_binary(&path, "abcde", 3, size, false).unwrap(),
+            Some(3)
+        );
         fs::remove_dir_all(root).unwrap();
     }
 

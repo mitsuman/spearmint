@@ -350,12 +350,34 @@ enum ViewerContent {
     Image(ViewerImage),
 }
 
+#[derive(Clone, Copy, Debug)]
+struct TextSearchMatch {
+    line: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ViewerSearch {
+    open: bool,
+    query: String,
+    focus: bool,
+    status: Option<String>,
+    error: bool,
+    seq: u64,
+    searching: bool,
+    text_query: String,
+    text_matches: Vec<TextSearchMatch>,
+    text_current: Option<usize>,
+    binary_query: String,
+    binary_last_match: Option<u64>,
+}
+
 #[derive(Clone)]
 struct ViewerState {
     path: PathBuf,
     name: String,
     request_id: u64,
     content: ViewerContent,
+    search: Box<ViewerSearch>,
     /// Text content with colored line numbers, prepared when the preview arrives.
     text_job: Option<Arc<egui::text::LayoutJob>>,
     scroll_x: f32,
@@ -705,6 +727,11 @@ pub(crate) enum AppEvent {
         request_id: u64,
         offset: u64,
         result: Result<fs::BinaryChunk, String>,
+    },
+    ViewerBinarySearch {
+        request_id: u64,
+        seq: u64,
+        result: Result<Option<u64>, String>,
     },
     NetworkDone {
         request_id: u64,
@@ -1431,6 +1458,11 @@ impl SpearmintApp {
                     offset,
                     result,
                 } => self.handle_viewer_binary_chunk(request_id, offset, result),
+                AppEvent::ViewerBinarySearch {
+                    request_id,
+                    seq,
+                    result,
+                } => self.handle_viewer_binary_search(request_id, seq, result),
                 AppEvent::NetworkDone { request_id, result } => {
                     if request_id == self.network_seq {
                         self.handle_network_done(result);
@@ -1942,6 +1974,7 @@ impl SpearmintApp {
             name,
             request_id,
             content: ViewerContent::Loading,
+            search: Box::new(ViewerSearch::default()),
             text_job: None,
             scroll_x: 0.0,
             scroll_y: 0.0,
@@ -2102,6 +2135,131 @@ impl SpearmintApp {
             }
             Err(err) => {
                 binary.error = Some(err);
+            }
+        }
+        self.ctx.request_repaint();
+    }
+
+    fn viewer_search_step(&mut self, forward: bool, ctx: &egui::Context) {
+        let is_binary = matches!(
+            self.modal.as_ref(),
+            Some(Modal::Viewer(viewer)) if matches!(viewer.content, ViewerContent::Binary(_))
+        );
+        if is_binary {
+            self.start_binary_search(forward);
+            return;
+        }
+        if let Some(Modal::Viewer(viewer)) = self.modal.as_mut() {
+            if matches!(viewer.content, ViewerContent::Text(_)) {
+                let line_height = ctx
+                    .fonts_mut(|fonts| fonts.row_height(&mono_font(12.5)))
+                    .max(1.0);
+                apply_text_search(viewer, forward, line_height);
+            }
+        }
+    }
+
+    fn start_binary_search(&mut self, forward: bool) {
+        let is_binary = matches!(
+            self.modal.as_ref(),
+            Some(Modal::Viewer(viewer)) if matches!(viewer.content, ViewerContent::Binary(_))
+        );
+        if !is_binary {
+            return;
+        }
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        let Some(Modal::Viewer(viewer)) = self.modal.as_mut() else {
+            return;
+        };
+        let ViewerContent::Binary(binary) = &viewer.content else {
+            return;
+        };
+        let query = viewer.search.query.clone();
+        if query.is_empty() {
+            viewer.search.binary_query.clear();
+            viewer.search.binary_last_match = None;
+            if viewer.search.searching {
+                viewer.search.seq = viewer.search.seq.wrapping_add(1);
+                viewer.search.searching = false;
+            }
+            viewer.search.status = Some("検索文字列を入力してください".to_owned());
+            viewer.search.error = true;
+            return;
+        }
+        if viewer.search.searching && viewer.search.binary_query == query {
+            return;
+        }
+        if viewer.search.binary_query != query {
+            viewer.search.binary_query = query.clone();
+            viewer.search.binary_last_match = None;
+        }
+        let anchor = match viewer.search.binary_last_match {
+            Some(last) if forward => last.saturating_add(query.len() as u64),
+            Some(last) => last,
+            None => binary.offset,
+        };
+        let size = binary.size;
+        viewer.search.seq = viewer.search.seq.wrapping_add(1);
+        let seq = viewer.search.seq;
+        viewer.search.searching = true;
+        viewer.search.status = Some("検索中…".to_owned());
+        viewer.search.error = false;
+        let request_id = viewer.request_id;
+        let path = viewer.path.clone();
+        let ctx_thread = ctx.clone();
+        thread::spawn(move || {
+            let result = fs::search_binary(&path, &query, anchor, size, forward);
+            let _ = tx.send(AppEvent::ViewerBinarySearch {
+                request_id,
+                seq,
+                result,
+            });
+            ctx_thread.request_repaint();
+        });
+        ctx.request_repaint();
+    }
+
+    fn handle_viewer_binary_search(
+        &mut self,
+        request_id: u64,
+        seq: u64,
+        result: Result<Option<u64>, String>,
+    ) {
+        let Some(Modal::Viewer(viewer)) = self.modal.as_mut() else {
+            return;
+        };
+        if viewer.request_id != request_id {
+            return;
+        }
+        let ViewerContent::Binary(binary) = &mut viewer.content else {
+            return;
+        };
+        if viewer.search.seq != seq {
+            return;
+        }
+        viewer.search.searching = false;
+        if viewer.search.binary_query != viewer.search.query {
+            viewer.search.binary_last_match = None;
+            viewer.search.status = None;
+            viewer.search.error = false;
+            return;
+        }
+        match result {
+            Ok(Some(offset)) => {
+                viewer.search.binary_last_match = Some(offset);
+                binary.offset = (offset / 16) * 16;
+                viewer.search.status = Some(format!("0x{offset:08x} で一致"));
+                viewer.search.error = false;
+            }
+            Ok(None) => {
+                viewer.search.binary_last_match = None;
+                viewer.search.status = Some("見つかりません".to_owned());
+                viewer.search.error = true;
+            }
+            Err(err) => {
+                viewer.search.status = Some(err);
+                viewer.search.error = true;
             }
         }
         self.ctx.request_repaint();
@@ -3539,6 +3697,19 @@ impl SpearmintApp {
             return;
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            if let Some(Modal::Viewer(viewer)) = self.modal.as_mut() {
+                if viewer.search.open {
+                    viewer.search.open = false;
+                    viewer.search.focus = false;
+                    if viewer.search.searching {
+                        viewer.search.seq = viewer.search.seq.wrapping_add(1);
+                        viewer.search.searching = false;
+                        viewer.search.status = None;
+                        viewer.search.error = false;
+                    }
+                    return;
+                }
+            }
             self.request_close_modal(ctx);
             return;
         }
@@ -3663,6 +3834,37 @@ impl SpearmintApp {
 
     /// Returns true when the viewer should be closed.
     fn handle_viewer_keys(&mut self, ctx: &egui::Context) -> bool {
+        let search_open = matches!(
+            self.modal.as_ref(),
+            Some(Modal::Viewer(viewer)) if viewer.search.open
+        );
+        if search_open {
+            let previous = ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::Enter));
+            let next = if previous {
+                false
+            } else {
+                ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter))
+            };
+            if previous || next {
+                self.viewer_search_step(next, ctx);
+            }
+            return false;
+        }
+        let searchable = matches!(
+            self.modal.as_ref(),
+            Some(Modal::Viewer(viewer))
+                if matches!(
+                    viewer.content,
+                    ViewerContent::Text(_) | ViewerContent::Binary(_)
+                )
+        );
+        if searchable && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F)) {
+            if let Some(Modal::Viewer(viewer)) = self.modal.as_mut() {
+                viewer.search.open = true;
+                viewer.search.focus = true;
+            }
+            return false;
+        }
         let image_view = matches!(
             self.modal.as_ref(),
             Some(Modal::Viewer(viewer))
@@ -6010,7 +6212,12 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 10] = [
     (
         "ビューア",
         &[
-            ("Enter / V / Q / Esc", "閉じる"),
+            (
+                "Enter / V / Q / Esc",
+                "閉じる（検索バー表示中は Esc で検索を閉じる）",
+            ),
+            ("F", "検索バーを開く（テキスト / バイナリ）"),
+            ("Enter / Shift+Enter", "検索バー内: 次へ / 前へ"),
             (
                 "↑ / ↓",
                 "画像表示中は前後の画像ファイルへ切替、テキスト / バイナリは 1 行スクロール",
@@ -7465,6 +7672,85 @@ fn draw_progress(
     });
 }
 
+fn find_text_matches(text: &str, query: &str) -> Vec<TextSearchMatch> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let needle = query.to_ascii_lowercase();
+    let mut matches = Vec::new();
+    for (line_index, line) in text.lines().enumerate() {
+        let haystack = line.to_ascii_lowercase();
+        let mut from = 0usize;
+        while from + needle.len() <= haystack.len() {
+            let Some(relative) = haystack[from..].find(&needle) else {
+                break;
+            };
+            let start = from + relative;
+            matches.push(TextSearchMatch { line: line_index });
+            from = start + needle.len();
+        }
+    }
+    matches
+}
+
+fn apply_text_search(viewer: &mut ViewerState, forward: bool, line_height: f32) {
+    let query = viewer.search.query.clone();
+    if query.is_empty() {
+        viewer.search.text_matches.clear();
+        viewer.search.text_query = query;
+        viewer.search.text_current = None;
+        viewer.search.status = Some("検索文字列を入力してください".to_owned());
+        viewer.search.error = true;
+        return;
+    }
+    let current_line = (viewer.scroll_y / line_height).floor().max(0.0) as usize;
+    if viewer.search.text_query != query {
+        let matches = match &viewer.content {
+            ViewerContent::Text(text) => find_text_matches(&text.text, &query),
+            _ => Vec::new(),
+        };
+        viewer.search.text_query = query;
+        viewer.search.text_matches = matches;
+        viewer.search.text_current = None;
+    }
+    let len = viewer.search.text_matches.len();
+    if len == 0 {
+        viewer.search.text_current = None;
+        viewer.search.status = Some("見つかりません".to_owned());
+        viewer.search.error = true;
+        return;
+    }
+    let index = if forward {
+        match viewer.search.text_current {
+            Some(index) if index < len => (index + 1) % len,
+            _ => viewer
+                .search
+                .text_matches
+                .iter()
+                .position(|found| found.line >= current_line)
+                .unwrap_or(0),
+        }
+    } else {
+        match viewer.search.text_current {
+            Some(index) if index < len => (index + len - 1) % len,
+            _ => viewer
+                .search
+                .text_matches
+                .iter()
+                .rposition(|found| found.line < current_line)
+                .unwrap_or(len - 1),
+        }
+    };
+    viewer.search.text_current = Some(index);
+    let line = viewer.search.text_matches[index].line;
+    viewer.scroll_x = 0.0;
+    viewer.scroll_y = line.saturating_sub(1) as f32 * line_height;
+    viewer.scroll_to_bottom = false;
+    viewer.scroll_dirty = true;
+    viewer.search.status = Some(format!("{} / {} 件", index + 1, len));
+    viewer.search.error = false;
+}
+
 fn numbered_text_layout(
     text: &str,
     number_color: Color32,
@@ -7610,6 +7896,65 @@ fn draw_viewer(
             .font(mono_font(10.5))
             .color(p.text_dim),
     );
+    ui.add_space(6.0);
+    if viewer.search.open {
+        let focus = viewer.search.focus;
+        viewer.search.focus = false;
+        let status = viewer.search.status.clone();
+        let status_error = viewer.search.error;
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("検索")
+                    .font(body_font(11.0))
+                    .color(p.text_muted),
+            );
+            let mut output = TextEdit::singleline(&mut viewer.search.query)
+                .id(Id::unique("viewer-search-input"))
+                .font(body_font(12.5))
+                .desired_width(300.0)
+                .margin(Margin::symmetric(8, 5))
+                .hint_text("検索文字列")
+                .show(ui);
+            if focus {
+                focus_text_edit(&mut output, ui, true);
+            }
+            if let Some(status) = status {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(status.as_str())
+                            .font(body_font(11.0))
+                            .color(if status_error { p.danger } else { p.text_muted }),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(status);
+            }
+        });
+        let query_changed = match &viewer.content {
+            ViewerContent::Text(_) => viewer.search.text_query != viewer.search.query,
+            ViewerContent::Binary(_) => viewer.search.binary_query != viewer.search.query,
+            _ => false,
+        };
+        if query_changed {
+            viewer.search.status = None;
+            viewer.search.error = false;
+            match &viewer.content {
+                ViewerContent::Text(_) => {
+                    viewer.search.text_matches.clear();
+                    viewer.search.text_current = None;
+                }
+                ViewerContent::Binary(_) => {
+                    viewer.search.binary_last_match = None;
+                    if viewer.search.searching {
+                        viewer.search.seq = viewer.search.seq.wrapping_add(1);
+                        viewer.search.searching = false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        ui.add_space(2.0);
+    }
     ui.add_space(6.0);
 
     // Leave room for the hint line and button row below the content.
@@ -7771,16 +8116,20 @@ fn draw_viewer(
         });
 
     let image_mode = matches!(viewer.content, ViewerContent::Image(_));
-    let hint = match &viewer.content {
-        ViewerContent::Loading | ViewerContent::Failed(_) => "Enter / V / Q / Esc: 閉じる",
-        ViewerContent::Text(_) => {
-            "HJKL / 矢印: スクロール ・ PgUp/PgDn ・ G / s-G: 先頭・末尾 ・ Enter / V / Q / Esc: 閉じる"
-        }
-        ViewerContent::Binary(_) => {
-            "↑↓ / J K: 1 行 ・ PgUp/PgDn: ページ ・ Home/End ・ G / s-G: 先頭・末尾 ・ Enter / V / Q / Esc: 閉じる"
-        }
-        ViewerContent::Image(_) => {
-            "↑↓: 前後の画像 ・ HJKL / ←→: 移動 ・ +/-: ズーム ・ [ ]: Fit / 100% ・ Enter / V / Q / Esc: 閉じる"
+    let hint = if viewer.search.open {
+        "検索: Enter 次へ ・ Shift+Enter 前へ ・ Esc で検索を閉じる"
+    } else {
+        match &viewer.content {
+            ViewerContent::Loading | ViewerContent::Failed(_) => "Enter / V / Q / Esc: 閉じる",
+            ViewerContent::Text(_) => {
+                "F: 検索 ・ HJKL / 矢印: スクロール ・ PgUp/PgDn ・ Home/End ・ Enter / V / Q / Esc: 閉じる"
+            }
+            ViewerContent::Binary(_) => {
+                "F: 検索 ・ ↑↓ / J K: 1 行 ・ PgUp/PgDn ・ Home/End ・ Enter / V / Q / Esc: 閉じる"
+            }
+            ViewerContent::Image(_) => {
+                "↑↓: 前後の画像 ・ HJKL / ←→: 移動 ・ +/-: ズーム ・ [ ]: Fit / 100% ・ Enter / V / Q / Esc: 閉じる"
+            }
         }
     };
     ui.add_space(8.0);
@@ -8184,6 +8533,15 @@ mod tests {
     }
 
     #[test]
+    fn text_search_matches_ascii_case_insensitively_per_line() {
+        let matches = find_text_matches("Hello hello\nworld HELLO\n", "hello");
+        let lines: Vec<usize> = matches.iter().map(|found| found.line).collect();
+        assert_eq!(lines, [0, 0, 1]);
+        assert!(find_text_matches("abc", "").is_empty());
+        assert!(find_text_matches("abc", "xyz").is_empty());
+    }
+
+    #[test]
     fn viewer_line_numbers_use_a_distinct_color() {
         let number_color = Color32::from_rgb(1, 255, 2);
         let text_color = Color32::from_rgb(240, 240, 240);
@@ -8269,6 +8627,7 @@ mod tests {
             name: "test".to_owned(),
             request_id: 0,
             content: ViewerContent::Loading,
+            search: Box::new(ViewerSearch::default()),
             text_job: None,
             scroll_x: 0.0,
             scroll_y: 0.0,
