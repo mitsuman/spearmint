@@ -594,6 +594,7 @@ enum Modal {
     },
     ConfirmDelete {
         paths: Vec<PathBuf>,
+        direct: bool,
     },
     ConfirmQuit,
     Alert {
@@ -644,7 +645,13 @@ impl Modal {
                 let dirty = if text != original { " *" } else { "" };
                 format!("編集: {}{}", display_name(path), dirty)
             }
-            Modal::ConfirmDelete { paths } => format!("{} 件をゴミ箱へ移動", paths.len()),
+            Modal::ConfirmDelete { paths, direct } => {
+                if *direct {
+                    format!("{} 件を完全に削除", paths.len())
+                } else {
+                    format!("{} 件をゴミ箱へ移動", paths.len())
+                }
+            }
             Modal::ConfirmQuit => "終了しますか？".to_owned(),
             Modal::Alert { title, .. } => title.clone(),
             Modal::Plugins => "プラグイン".to_owned(),
@@ -823,8 +830,9 @@ pub(crate) enum AppEvent {
         id: u64,
         title: Option<String>,
     },
-    TrashDone {
+    DeleteDone {
         side: Option<Side>,
+        direct: bool,
         results: Vec<(PathBuf, Result<(), String>)>,
     },
     ViewerReady {
@@ -1292,7 +1300,7 @@ pub struct SpearmintApp {
     next_job_id: u64,
     viewer_seq: u64,
     network_seq: u64,
-    pending_trash: bool,
+    pending_delete: bool,
     fs_refresh_due: [Option<Instant>; 2],
     watchers: [Option<RecommendedWatcher>; 2],
     watched_paths: [Option<PathBuf>; 2],
@@ -1356,7 +1364,7 @@ impl SpearmintApp {
             next_job_id: 1,
             viewer_seq: 0,
             network_seq: 0,
-            pending_trash: false,
+            pending_delete: false,
             fs_refresh_due: [None, None],
             watchers: [None, None],
             watched_paths: [None, None],
@@ -1811,7 +1819,7 @@ impl SpearmintApp {
                 AppEvent::FsChanged(side) => {
                     if self.active_job.is_none()
                         && self.archive_job.is_none()
-                        && !self.pending_trash
+                        && !self.pending_delete
                     {
                         let idx = side.index();
                         if self.fs_refresh_due[idx].is_none() {
@@ -1841,7 +1849,11 @@ impl SpearmintApp {
                 }
                 AppEvent::AudioDone { id, result } => self.handle_audio_done(id, result),
                 AppEvent::AudioTitle { id, title } => self.handle_audio_title(id, title),
-                AppEvent::TrashDone { side, results } => self.handle_trash_done(side, results),
+                AppEvent::DeleteDone {
+                    side,
+                    direct,
+                    results,
+                } => self.handle_delete_done(side, direct, results),
                 AppEvent::ViewerReady { request_id, result } => {
                     self.handle_viewer_ready(request_id, result)
                 }
@@ -1867,7 +1879,7 @@ impl SpearmintApp {
     }
 
     fn process_due_refreshes(&mut self, ctx: &egui::Context) {
-        if self.active_job.is_some() || self.archive_job.is_some() || self.pending_trash {
+        if self.active_job.is_some() || self.archive_job.is_some() || self.pending_delete {
             self.fs_refresh_due = [None, None];
             return;
         }
@@ -2095,7 +2107,7 @@ impl SpearmintApp {
                 self.show_toast("再読み込みしました", false);
             }
             "rename" => self.start_rename(),
-            "delete" => self.open_delete(),
+            "delete" => self.open_delete(false),
             "toggle_hidden" => self.toggle_hidden(),
             "toggle_scanlines" => self.toggle_scanlines(),
             "theme_mint" => self.set_theme(ThemeName::Mint),
@@ -2545,17 +2557,27 @@ impl SpearmintApp {
         self.open_modal(Modal::ConfirmQuit);
     }
 
-    fn open_delete(&mut self) {
+    fn open_delete(&mut self, direct: bool) {
         if archive::is_virtual(&self.active_pane().path) {
             self.show_toast("書庫内は読み取り専用です", false);
             return;
         }
         let targets = self.active_pane().targets();
         if targets.is_empty() {
-            self.show_toast("ゴミ箱へ移動する項目がありません", false);
+            self.show_toast(
+                if direct {
+                    "削除する項目がありません"
+                } else {
+                    "ゴミ箱へ移動する項目がありません"
+                },
+                false,
+            );
             return;
         }
-        self.open_modal(Modal::ConfirmDelete { paths: targets });
+        self.open_modal(Modal::ConfirmDelete {
+            paths: targets,
+            direct,
+        });
     }
 
     fn do_preview(&mut self) {
@@ -3545,12 +3567,13 @@ impl SpearmintApp {
         self.refresh_both();
     }
 
-    fn handle_trash_done(
+    fn handle_delete_done(
         &mut self,
         side: Option<Side>,
+        direct: bool,
         results: Vec<(PathBuf, Result<(), String>)>,
     ) {
-        self.pending_trash = false;
+        self.pending_delete = false;
         let successes: HashSet<PathBuf> = results
             .iter()
             .filter_map(|(path, result)| result.is_ok().then_some(path.clone()))
@@ -3566,34 +3589,64 @@ impl SpearmintApp {
         }
         self.refresh_both();
         if failures.is_empty() {
-            self.show_toast(format!("{ok_count} 件をゴミ箱へ移動しました"), false);
+            self.show_toast(
+                if direct {
+                    format!("{ok_count} 件を完全に削除しました")
+                } else {
+                    format!("{ok_count} 件をゴミ箱へ移動しました")
+                },
+                false,
+            );
         } else {
-            let mut message = format!("{ok_count} 件はゴミ箱へ移動しました。\n\n");
+            let mut message = if direct {
+                format!("{ok_count} 件を完全に削除しました。\n\n")
+            } else {
+                format!("{ok_count} 件はゴミ箱へ移動しました。\n\n")
+            };
             for (path, err) in failures.iter().take(6) {
                 message.push_str(&format!("・{}\n  {}\n", path.display(), err));
             }
             if failures.len() > 6 {
                 message.push_str(&format!("…ほか {} 件\n", failures.len() - 6));
             }
-            self.show_alert("一部をゴミ箱へ移動できませんでした", message);
+            self.show_alert(
+                if direct {
+                    "一部を削除できませんでした"
+                } else {
+                    "一部をゴミ箱へ移動できませんでした"
+                },
+                message,
+            );
         }
     }
 
     fn confirm_delete(&mut self) {
-        let Some(Modal::ConfirmDelete { paths }) = self.modal.take() else {
+        let Some(Modal::ConfirmDelete { paths, direct }) = self.modal.take() else {
             return;
         };
         let side = self.active;
-        self.pending_trash = true;
+        self.pending_delete = true;
         self.fs_refresh_due = [None, None];
-        self.show_toast("ゴミ箱へ移動しています…", false);
+        self.show_toast(
+            if direct {
+                "完全に削除しています…"
+            } else {
+                "ゴミ箱へ移動しています…"
+            },
+            false,
+        );
         let home = self.home.clone();
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
         thread::spawn(move || {
-            let results = fs::trash_paths(&paths, &home);
-            let _ = tx.send(AppEvent::TrashDone {
+            let results = if direct {
+                fs::delete_paths(&paths, &home)
+            } else {
+                fs::trash_paths(&paths, &home)
+            };
+            let _ = tx.send(AppEvent::DeleteDone {
                 side: Some(side),
+                direct,
                 results,
             });
             ctx.request_repaint();
@@ -4197,7 +4250,7 @@ impl eframe::App for SpearmintApp {
             if self.active_job.is_some()
                 || self.archive_job.is_some()
                 || self.command_job.is_some()
-                || self.pending_trash
+                || self.pending_delete
                 || editor_dirty
             {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -4210,8 +4263,8 @@ impl eframe::App for SpearmintApp {
                         "コマンド実行中は終了できません。中止してから閉じてください",
                         true,
                     );
-                } else if self.pending_trash {
-                    self.show_toast("ゴミ箱への移動が終わるまでお待ちください", true);
+                } else if self.pending_delete {
+                    self.show_toast("削除処理が終わるまでお待ちください", true);
                 } else if let Some(Modal::Editor {
                     original,
                     text,
@@ -4464,7 +4517,7 @@ impl SpearmintApp {
             return;
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F8)) {
-            self.open_delete();
+            self.open_delete(false);
             return;
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F9)) {
@@ -4594,8 +4647,12 @@ impl SpearmintApp {
             self.open_sort();
             return;
         }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::D)) {
+            self.open_delete(true);
+            return;
+        }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::D)) {
-            self.open_delete();
+            self.open_delete(false);
             return;
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::K)) {
@@ -5363,7 +5420,7 @@ impl SpearmintApp {
             FunctionKey::Copy => self.do_transfer(TransferOp::Copy),
             FunctionKey::Move => self.do_transfer(TransferOp::Move),
             FunctionKey::NewFolder => self.open_new_folder(),
-            FunctionKey::Delete => self.open_delete(),
+            FunctionKey::Delete => self.open_delete(false),
             FunctionKey::Pattern => self.open_pattern(),
             FunctionKey::Quit => self.open_quit(),
         }
@@ -5654,7 +5711,7 @@ impl SpearmintApp {
     }
 
     fn handle_dropped_files(&mut self, ctx: &egui::Context) {
-        if self.modal.is_some() || self.active_job.is_some() || self.pending_trash {
+        if self.modal.is_some() || self.active_job.is_some() || self.pending_delete {
             return;
         }
         let dropped: Vec<PathBuf> = ctx.input(|i| {
@@ -6601,7 +6658,7 @@ impl SpearmintApp {
             ContextCmd::Rename => self.start_rename(),
             ContextCmd::Copy => self.do_transfer(TransferOp::Copy),
             ContextCmd::Move => self.do_transfer(TransferOp::Move),
-            ContextCmd::Delete => self.open_delete(),
+            ContextCmd::Delete => self.open_delete(false),
             ContextCmd::CopyPath => {
                 let pane = self.active_pane();
                 let targets = pane.targets();
@@ -7462,8 +7519,8 @@ impl SpearmintApp {
                             max_content_h,
                             &mut action,
                         ),
-                        Modal::ConfirmDelete { paths } => {
-                            draw_confirm_delete(ui, &p, paths, max_content_h, &mut action)
+                        Modal::ConfirmDelete { paths, direct } => {
+                            draw_confirm_delete(ui, &p, paths, *direct, max_content_h, &mut action)
                         }
                         Modal::ConfirmQuit => draw_confirm_quit(ui, &p, &mut action),
                         Modal::Alert { message, .. } => draw_alert(ui, &p, message, &mut action),
@@ -7581,6 +7638,7 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 11] = [
             ("R", "名前を変更"),
             ("S", "ソートメニュー"),
             ("D", "ゴミ箱へ移動"),
+            ("Shift+D", "完全に削除（ゴミ箱を経由しない、確認あり）"),
             ("K", "新しいフォルダ"),
             ("E", "編集（外部エディタ設定時は外部、未設定なら内蔵）"),
             ("V", "内蔵ビューアで開く"),
@@ -7712,7 +7770,7 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 11] = [
             ("Space", "登録先メニューで現在のフォルダを登録・解除"),
             ("Esc", "閉じる / キャンセル"),
             ("O / S", "同名項目を上書き / スキップ"),
-            ("Y", "ゴミ箱へ移動・終了の確認"),
+            ("Y", "ゴミ箱へ移動・完全削除・終了の確認"),
             ("1 / 2 / 3", "テーマ切替（設定）"),
             ("H / C", "隠しファイル / スキャンライン（設定）"),
             ("Enter", "パス・名前・パターンを確定"),
@@ -9832,22 +9890,28 @@ fn draw_confirm_delete(
     ui: &mut Ui,
     p: &Palette,
     paths: &[PathBuf],
+    direct: bool,
     max_h: f32,
     action: &mut Option<ModalAction>,
 ) {
     ui.label(
-        RichText::new(format!(
-            "{} 件の項目を OS のゴミ箱へ移動します。",
-            paths.len()
-        ))
+        RichText::new(if direct {
+            format!("{} 件の項目を完全に削除します。", paths.len())
+        } else {
+            format!("{} 件の項目を OS のゴミ箱へ移動します。", paths.len())
+        })
         .font(body_font(13.5))
         .color(p.text),
     );
     ui.add_space(4.0);
     ui.label(
-        RichText::new("完全削除ではありません。Finder / エクスプローラー / デスクトップ環境のゴミ箱から戻せます。")
-            .font(body_font(11.0))
-            .color(p.text_muted),
+        RichText::new(if direct {
+            "ゴミ箱には入りません。元に戻せません。"
+        } else {
+            "完全削除ではありません。Finder / エクスプローラー / デスクトップ環境のゴミ箱から戻せます。"
+        })
+        .font(body_font(11.0))
+        .color(if direct { p.danger } else { p.text_muted }),
     );
     ui.add_space(8.0);
     ScrollArea::vertical()
@@ -9873,14 +9937,27 @@ fn draw_confirm_delete(
         });
     ui.add_space(8.0);
     ui.label(
-        RichText::new("Y: ゴミ箱へ移動 ・ Esc: キャンセル")
-            .font(body_font(10.5))
-            .color(p.text_dim),
+        RichText::new(if direct {
+            "Y: 完全に削除 ・ Esc: キャンセル"
+        } else {
+            "Y: ゴミ箱へ移動 ・ Esc: キャンセル"
+        })
+        .font(body_font(10.5))
+        .color(p.text_dim),
     );
     ui.add_space(8.0);
     ui.horizontal(|ui| {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if dialog_button(ui, "ゴミ箱へ (Y)", BtnKind::Danger, p) {
+            if dialog_button(
+                ui,
+                if direct {
+                    "完全に削除 (Y)"
+                } else {
+                    "ゴミ箱へ (Y)"
+                },
+                BtnKind::Danger,
+                p,
+            ) {
                 *action = Some(ModalAction::ConfirmDelete);
             }
             if dialog_button(ui, "キャンセル", BtnKind::Normal, p) {

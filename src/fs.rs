@@ -1227,6 +1227,37 @@ pub fn trash_paths(paths: &[PathBuf], home: &Path) -> Vec<(PathBuf, Result<(), S
         .collect()
 }
 
+/// Permanently delete paths without using the OS trash. Returns one result
+/// per input path so partial failures can still be reported accurately.
+pub fn delete_paths(paths: &[PathBuf], home: &Path) -> Vec<(PathBuf, Result<(), String>)> {
+    paths
+        .iter()
+        .map(|path| {
+            if archive::is_virtual(path) {
+                return (path.clone(), Err("書庫内の項目は削除できません".to_owned()));
+            }
+            if is_protected(path, home) {
+                return (
+                    path.clone(),
+                    Err("ホームディレクトリやその上位フォルダは削除できません".to_owned()),
+                );
+            }
+            let result = match fs::symlink_metadata(path) {
+                Ok(metadata) if metadata.file_type().is_dir() => fs::remove_dir_all(path),
+                Ok(_) => fs::remove_file(path),
+                Err(err) => Err(err),
+            };
+            match result {
+                Ok(()) => (path.clone(), Ok(())),
+                Err(err) => (
+                    path.clone(),
+                    Err(format!("完全に削除できません: {} ({err})", path.display())),
+                ),
+            }
+        })
+        .collect()
+}
+
 pub fn open_path(path: &Path) -> Result<(), String> {
     if archive::is_virtual(path) {
         return Err("書庫内の項目は関連付けアプリで開けません".to_owned());
@@ -3039,6 +3070,30 @@ mod tests {
         assert!(is_protected(home.parent().unwrap(), &home));
         assert!(!is_protected(&sub, &home));
         // Avoid actually moving the temp directory's "home" tree in other tests.
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn delete_paths_removes_files_directories_and_protects_home() {
+        let root = tmpdir("direct-delete");
+        let home = root.join("home/user");
+        let docs = home.join("docs");
+        write(&docs.join("keep.txt"), "keep");
+        let file = root.join("file.txt");
+        write(&file, "delete me");
+        let dir = root.join("folder");
+        write(&dir.join("nested.txt"), "delete me too");
+
+        let results = delete_paths(&[file.clone(), dir.clone(), home.clone()], &home);
+        assert_eq!(results.len(), 3);
+        assert!(results[0].1.is_ok());
+        assert!(!file.exists());
+        assert!(results[1].1.is_ok());
+        assert!(!dir.exists());
+        assert!(results[2].1.is_err());
+        assert!(home.is_dir());
+        assert!(docs.join("keep.txt").is_file());
+
         fs::remove_dir_all(root).unwrap();
     }
 
