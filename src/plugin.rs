@@ -514,18 +514,25 @@ pub fn start_audio(path: &Path) -> Result<AudioStart, String> {
     }
 }
 
-/// Best-effort metadata title from FFprobe. Returns `None` when no title tag
-/// exists or FFprobe is unavailable, so callers can keep the filename.
-pub fn read_audio_title(path: &Path) -> Option<String> {
+/// Best-effort metadata read through FFprobe. Missing fields stay `None`, so
+/// callers can fall back to the filename and an elapsed-only clock.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioMetadata {
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub duration: Option<Duration>,
+}
+
+pub fn read_audio_metadata(path: &Path) -> Option<AudioMetadata> {
     let ffprobe = find_program("ffprobe")?;
     let output = Command::new(ffprobe)
         .args([
             "-v",
             "error",
             "-show_entries",
-            "format_tags=title:stream_tags=title",
+            "format=duration:format_tags=title,artist:stream=duration:stream_tags=title,artist",
             "-of",
-            "default=noprint_wrappers=1:nokey=1",
+            "json",
         ])
         .arg(path)
         .output()
@@ -534,13 +541,77 @@ pub fn read_audio_title(path: &Path) -> Option<String> {
         return None;
     }
     let text = String::from_utf8_lossy(&output.stdout);
-    for line in text.lines() {
-        let title = line.trim();
-        if !title.is_empty() && title != "N/A" {
-            return Some(title.chars().take(200).collect());
+    parse_audio_metadata(&text)
+}
+
+fn clean_metadata_text(value: &str) -> Option<String> {
+    let cleaned = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.is_empty() || cleaned.eq_ignore_ascii_case("N/A") {
+        None
+    } else {
+        Some(cleaned.chars().take(200).collect())
+    }
+}
+
+fn metadata_tag(tags: Option<&serde_json::Value>, key: &str) -> Option<String> {
+    let object = tags?.as_object()?;
+    for (tag, value) in object {
+        if tag.eq_ignore_ascii_case(key) {
+            if let Some(text) = value.as_str().and_then(clean_metadata_text) {
+                return Some(text);
+            }
         }
     }
     None
+}
+
+fn parse_duration_value(value: &serde_json::Value) -> Option<Duration> {
+    let seconds = value
+        .as_str()
+        .and_then(|text| text.trim().parse::<f64>().ok())
+        .or_else(|| value.as_f64())?;
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return None;
+    }
+    Duration::try_from_secs_f64(seconds).ok()
+}
+
+fn parse_audio_metadata(json: &str) -> Option<AudioMetadata> {
+    let root: serde_json::Value = serde_json::from_str(json).ok()?;
+    let format = root.get("format");
+    let format_tags = format.and_then(|format| format.get("tags"));
+    let streams = root
+        .get("streams")
+        .and_then(|streams| streams.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let title = metadata_tag(format_tags, "title").or_else(|| {
+        streams
+            .iter()
+            .find_map(|stream| metadata_tag(stream.get("tags"), "title"))
+    });
+    let artist = metadata_tag(format_tags, "artist").or_else(|| {
+        streams
+            .iter()
+            .find_map(|stream| metadata_tag(stream.get("tags"), "artist"))
+    });
+    let duration = format
+        .and_then(|format| format.get("duration"))
+        .and_then(parse_duration_value)
+        .or_else(|| {
+            streams
+                .iter()
+                .find_map(|stream| stream.get("duration").and_then(parse_duration_value))
+        });
+    if title.is_none() && artist.is_none() && duration.is_none() {
+        None
+    } else {
+        Some(AudioMetadata {
+            title,
+            artist,
+            duration,
+        })
+    }
 }
 
 /// Wait for a managed player process. Returns `true` when playback was
@@ -716,6 +787,32 @@ mod tests {
                 target.parent().unwrap().to_string_lossy()
             )
         );
+    }
+
+    #[test]
+    fn audio_metadata_parses_tags_artists_and_duration() {
+        let json = r#"{
+            "streams": [{"duration": "4.5", "tags": {"artist": "Stream Artist"}}],
+            "format": {
+                "duration": "125.5",
+                "tags": {"TITLE": "  Song\nName ", "artist": "Artist"}
+            }
+        }"#;
+        let metadata = parse_audio_metadata(json).expect("metadata");
+        assert_eq!(metadata.title.as_deref(), Some("Song Name"));
+        assert_eq!(metadata.artist.as_deref(), Some("Artist"));
+        assert_eq!(metadata.duration, Some(Duration::from_secs_f64(125.5)));
+
+        let stream_only = r#"{
+            "streams": [{"duration": "4.5", "tags": {"title": "T", "artist": "A"}}]
+        }"#;
+        let metadata = parse_audio_metadata(stream_only).expect("metadata");
+        assert_eq!(metadata.title.as_deref(), Some("T"));
+        assert_eq!(metadata.artist.as_deref(), Some("A"));
+        assert_eq!(metadata.duration, Some(Duration::from_secs_f64(4.5)));
+
+        assert!(parse_audio_metadata("not json").is_none());
+        assert!(parse_audio_metadata(r#"{"format": {}}"#).is_none());
     }
 
     #[test]

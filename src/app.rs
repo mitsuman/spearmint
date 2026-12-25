@@ -516,6 +516,8 @@ struct AudioPlayback {
     id: u64,
     /// Metadata title when available, otherwise the file name.
     title: String,
+    artist: String,
+    duration: Option<Duration>,
     path: PathBuf,
     queue: Vec<PathBuf>,
     queue_index: usize,
@@ -826,9 +828,11 @@ pub(crate) enum AppEvent {
         id: u64,
         result: Result<bool, String>,
     },
-    AudioTitle {
+    AudioMetadata {
         id: u64,
         title: Option<String>,
+        artist: Option<String>,
+        duration: Option<Duration>,
     },
     DeleteDone {
         side: Option<Side>,
@@ -1848,7 +1852,12 @@ impl SpearmintApp {
                     self.handle_command_done(job_id, result)
                 }
                 AppEvent::AudioDone { id, result } => self.handle_audio_done(id, result),
-                AppEvent::AudioTitle { id, title } => self.handle_audio_title(id, title),
+                AppEvent::AudioMetadata {
+                    id,
+                    title,
+                    artist,
+                    duration,
+                } => self.handle_audio_metadata(id, title, artist, duration),
                 AppEvent::DeleteDone {
                     side,
                     direct,
@@ -2658,21 +2667,25 @@ impl SpearmintApp {
                     let _ = tx.send(AppEvent::AudioDone { id, result });
                     ctx.request_repaint();
                 });
-                let title_tx = self.tx.clone();
-                let title_ctx = self.ctx.clone();
-                let title_path = path.clone();
+                let meta_tx = self.tx.clone();
+                let meta_ctx = self.ctx.clone();
+                let meta_path = path.clone();
                 thread::spawn(move || {
-                    if let Some(title) = plugin::read_audio_title(&title_path) {
-                        let _ = title_tx.send(AppEvent::AudioTitle {
+                    if let Some(metadata) = plugin::read_audio_metadata(&meta_path) {
+                        let _ = meta_tx.send(AppEvent::AudioMetadata {
                             id,
-                            title: Some(title),
+                            title: metadata.title,
+                            artist: metadata.artist,
+                            duration: metadata.duration,
                         });
                     }
-                    title_ctx.request_repaint();
+                    meta_ctx.request_repaint();
                 });
                 self.audio_playback = Some(AudioPlayback {
                     id,
                     title: initial_title.clone(),
+                    artist: String::new(),
+                    duration: None,
                     path,
                     queue,
                     queue_index,
@@ -2722,13 +2735,21 @@ impl SpearmintApp {
         match result {
             Ok(false) => {
                 if self.audio_loop_one {
+                    let title = playback.title;
+                    let artist = playback.artist;
+                    let duration = playback.duration;
                     self.start_audio_at(
                         playback.path,
-                        playback.title,
+                        title.clone(),
                         playback.queue,
                         playback.queue_index,
                         false,
                     );
+                    if let Some(restarted) = self.audio_playback.as_mut() {
+                        restarted.artist = artist;
+                        restarted.duration = duration;
+                        restarted.title = title;
+                    }
                     self.ctx.request_repaint();
                     return;
                 }
@@ -2753,7 +2774,13 @@ impl SpearmintApp {
         self.ctx.request_repaint();
     }
 
-    fn handle_audio_title(&mut self, id: u64, title: Option<String>) {
+    fn handle_audio_metadata(
+        &mut self,
+        id: u64,
+        title: Option<String>,
+        artist: Option<String>,
+        duration: Option<Duration>,
+    ) {
         let Some(playback) = self.audio_playback.as_mut() else {
             return;
         };
@@ -2765,6 +2792,15 @@ impl SpearmintApp {
             if !title.is_empty() {
                 playback.title = title.to_owned();
             }
+        }
+        if let Some(artist) = artist {
+            let artist = artist.trim();
+            if !artist.is_empty() {
+                playback.artist = artist.to_owned();
+            }
+        }
+        if let Some(duration) = duration {
+            playback.duration = Some(duration);
         }
         self.ctx.request_repaint();
     }
@@ -5755,6 +5791,27 @@ fn format_playback_elapsed(duration: Duration) -> String {
     }
 }
 
+fn audio_display_title(title: &str, artist: &str) -> String {
+    let artist = artist.trim();
+    if artist.is_empty() {
+        title.to_owned()
+    } else {
+        format!("{artist} - {title}")
+    }
+}
+
+fn format_playback_position(elapsed: Duration, duration: Option<Duration>) -> String {
+    let elapsed_text = format_playback_elapsed(elapsed);
+    let Some(total) = duration.filter(|duration| !duration.is_zero()) else {
+        return elapsed_text;
+    };
+    let percent = (elapsed.as_secs() as f64 / total.as_secs_f64() * 100.0).clamp(0.0, 100.0);
+    format!(
+        "{elapsed_text} / {} ({percent:.0}%)",
+        format_playback_elapsed(total)
+    )
+}
+
 fn draw_loop_indicator(painter: &egui::Painter, center: Pos2, color: Color32) {
     let radius = 4.2_f32;
     let start = -0.55_f32;
@@ -5868,8 +5925,8 @@ fn draw_playback_bar(ui: &mut Ui, p: &Palette, playback: &AudioPlayback, loop_on
     let prefix_font = body_font(11.5);
     let title_font = body_font(12.0);
     let suffix_font = body_font(11.0);
-    let elapsed = format_playback_elapsed(playback.started.elapsed());
-    let suffix = format!("{elapsed} ・ {} ・ 停止: Shift+P", playback.player);
+    let position = format_playback_position(playback.started.elapsed(), playback.duration);
+    let suffix = format!("{position} ・ {} ・ 停止: Shift+P", playback.player);
     let prefix_w = text_width(ui, prefix, &prefix_font);
     let suffix_w = text_width(ui, &suffix, &suffix_font);
     let title_offset = if loop_one {
@@ -5878,8 +5935,9 @@ fn draw_playback_bar(ui: &mut Ui, p: &Palette, playback: &AudioPlayback, loop_on
         prefix_w + 12.0
     };
     let title_max = (rect.width() - title_offset - suffix_w - 16.0).max(0.0);
+    let display_title = audio_display_title(&playback.title, &playback.artist);
     let title = if title_max > 0.0 {
-        elide_middle(ui, &playback.title, &title_font, title_max).0
+        elide_middle(ui, &display_title, &title_font, title_max).0
     } else {
         String::new()
     };
@@ -7341,10 +7399,12 @@ impl SpearmintApp {
             .as_ref()
             .is_some_and(|job| job.cancel_requested);
         let plugin_store = self.plugins.clone();
-        let audio_playing = self
-            .audio_playback
-            .as_ref()
-            .map(|playback| (playback.title.clone(), playback.player.clone()));
+        let audio_playing = self.audio_playback.as_ref().map(|playback| {
+            (
+                audio_display_title(&playback.title, &playback.artist),
+                playback.player.clone(),
+            )
+        });
         let audio_backends = plugin::audio_backend_summary();
         let audio_loop_one = self.audio_loop_one;
 
@@ -7655,7 +7715,7 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 11] = [
             ),
             (
                 "再生バー",
-                "再生中はペイン下に 1 行（曲名・経過時間・プレーヤー、ループはアイコン）",
+                "再生中はペイン下に 1 行（曲名・経過/全体と %・プレーヤー、ループはアイコン）",
             ),
             (
                 "L / H",
@@ -7666,8 +7726,8 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 11] = [
                 "同じ一覧の次の音声へ自動で進む（末尾で停止、1曲ループ中は同じ曲）",
             ),
             (
-                "曲名",
-                "埋め込みタイトルを ffprobe で取得、なければファイル名",
+                "曲名 / 長さ",
+                "ffprobe で artist - title と全体長を取得（長さがあれば % も表示）",
             ),
             (
                 "Enter / V",
@@ -10452,6 +10512,33 @@ mod tests {
             paths_from_config(&["/x".to_owned(), String::new(), "/y".to_owned()]),
             vec![PathBuf::from("/x"), PathBuf::from("/y")]
         );
+    }
+
+    #[test]
+    fn playback_position_shows_total_and_percent_when_known() {
+        assert_eq!(
+            format_playback_position(Duration::from_secs(30), Some(Duration::from_secs(120))),
+            "00:30 / 02:00 (25%)"
+        );
+        assert_eq!(
+            format_playback_position(Duration::from_secs(125), Some(Duration::from_secs(100))),
+            "02:05 / 01:40 (100%)"
+        );
+        assert_eq!(
+            format_playback_position(Duration::from_secs(30), None),
+            "00:30"
+        );
+        assert_eq!(
+            format_playback_position(Duration::from_secs(30), Some(Duration::ZERO)),
+            "00:30"
+        );
+    }
+
+    #[test]
+    fn audio_display_title_prefers_artist_when_available() {
+        assert_eq!(audio_display_title("Song", "Artist"), "Artist - Song");
+        assert_eq!(audio_display_title("Song", ""), "Song");
+        assert_eq!(audio_display_title("Song", "  "), "Song");
     }
 
     #[test]
