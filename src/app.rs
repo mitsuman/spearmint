@@ -1944,6 +1944,28 @@ impl SpearmintApp {
         self.ctx.request_repaint();
     }
 
+    fn step_viewer_image(&mut self, delta: isize) {
+        let Some(Modal::Viewer(viewer)) = self.modal.as_ref() else {
+            return;
+        };
+        let current = viewer.path.clone();
+        let side = self.active;
+        let candidate = {
+            let pane = self.pane(side);
+            let Some(index) = pane.rows.iter().position(|entry| entry.path == current) else {
+                return;
+            };
+            adjacent_image_index(&pane.rows, index, delta).map(|next| {
+                let entry = &pane.rows[next];
+                (next, entry.path.clone(), entry.name.clone())
+            })
+        };
+        if let Some((index, path, name)) = candidate {
+            self.pane_mut(side).set_cursor(index);
+            self.open_viewer(path, name);
+        }
+    }
+
     fn copy_current_path(&mut self) {
         let text = pane_path_for_clipboard(self.active_pane());
         self.ctx.copy_text(text);
@@ -2877,6 +2899,21 @@ fn consume_external_open_shortcut(ctx: &egui::Context) -> bool {
     })
 }
 
+fn adjacent_image_index(rows: &[Entry], current_index: usize, delta: isize) -> Option<usize> {
+    if delta == 0 {
+        return None;
+    }
+    let mut index = (current_index as isize).saturating_add(delta);
+    while index >= 0 && (index as usize) < rows.len() {
+        let entry = &rows[index as usize];
+        if !entry.is_parent() && !entry.is_dir_like() && fs::is_image_name(&entry.name) {
+            return Some(index as usize);
+        }
+        index = index.saturating_add(delta);
+    }
+    None
+}
+
 fn pane_path_for_clipboard(pane: &Pane) -> String {
     archive::display_location(&pane.path)
 }
@@ -3485,6 +3522,25 @@ impl SpearmintApp {
 
     /// Returns true when the viewer should be closed.
     fn handle_viewer_keys(&mut self, ctx: &egui::Context) -> bool {
+        let image_view = matches!(
+            self.modal.as_ref(),
+            Some(Modal::Viewer(viewer))
+                if fs::is_image_name(&viewer.name)
+                    || matches!(viewer.content, ViewerContent::Image(_))
+        );
+        if image_view {
+            let step = if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) {
+                Some(-1)
+            } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) {
+                Some(1)
+            } else {
+                None
+            };
+            if let Some(delta) = step {
+                self.step_viewer_image(delta);
+                return false;
+            }
+        }
         let Some(Modal::Viewer(viewer)) = self.modal.as_mut() else {
             return false;
         };
@@ -5756,7 +5812,14 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 10] = [
         "ビューア",
         &[
             ("Enter / V / Q / Esc", "閉じる"),
-            ("H J K L / 矢印", "テキスト: スクロール・画像: 移動"),
+            (
+                "↑ / ↓",
+                "画像表示中は前後の画像ファイルへ切替、テキスト / バイナリはスクロール",
+            ),
+            (
+                "H J K L / 矢印",
+                "テキスト: スクロール・画像: 移動（↑↓ 以外）",
+            ),
             ("PgUp / PgDn", "ページ単位でスクロール"),
             ("G / Shift+G", "先頭 / 末尾へ"),
             ("+ / -", "画像を拡大・縮小"),
@@ -7487,7 +7550,7 @@ fn draw_viewer(
             "HJKL / 矢印: スクロール ・ PgUp/PgDn ・ G / s-G: 先頭・末尾 ・ Enter / V / Q / Esc: 閉じる"
         }
         ViewerContent::Image(_) => {
-            "HJKL / 矢印: 移動 ・ +/-: ズーム ・ [ ]: Fit / 100% ・ Enter / V / Q / Esc: 閉じる"
+            "↑↓: 前後の画像 ・ HJKL / ←→: 移動 ・ +/-: ズーム ・ [ ]: Fit / 100% ・ Enter / V / Q / Esc: 閉じる"
         }
     };
     ui.add_space(8.0);
@@ -7845,6 +7908,26 @@ mod tests {
             horizontal_arrow_policy(Side::Right, Side::Right),
             HorizontalArrow::Parent
         );
+    }
+
+    #[test]
+    fn viewer_image_navigation_skips_non_images() {
+        let rows = vec![
+            Entry::parent_row(Path::new("/tmp")),
+            test_entry("folder.png", EntryKind::Directory, "/tmp/folder.png"),
+            test_entry("a.txt", EntryKind::File, "/tmp/a.txt"),
+            test_entry("first.PNG", EntryKind::File, "/tmp/first.PNG"),
+            test_entry("notes.txt", EntryKind::File, "/tmp/notes.txt"),
+            test_entry("second.jpg", EntryKind::File, "/tmp/second.jpg"),
+            test_entry("archive.zip", EntryKind::File, "/tmp/archive.zip"),
+        ];
+        assert_eq!(adjacent_image_index(&rows, 3, 1), Some(5));
+        assert_eq!(adjacent_image_index(&rows, 5, -1), Some(3));
+        assert_eq!(adjacent_image_index(&rows, 5, 1), None);
+        assert_eq!(adjacent_image_index(&rows, 3, -1), None);
+        assert_eq!(adjacent_image_index(&rows, 2, 1), Some(3));
+        assert_eq!(adjacent_image_index(&rows, 6, -1), Some(5));
+        assert_eq!(adjacent_image_index(&rows, 3, 0), None);
     }
 
     #[test]

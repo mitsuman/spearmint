@@ -2400,7 +2400,8 @@ fn decode_with_encoding(bytes: &[u8], truncated: bool) -> (String, &'static str,
     (String::from_utf8_lossy(bytes).into_owned(), "UTF-8", true)
 }
 
-fn is_decodable_image_name(name: &str) -> bool {
+/// True for file names whose extension the built-in viewer decodes as an image.
+pub fn is_image_name(name: &str) -> bool {
     let ext = name
         .rsplit_once('.')
         .map(|(_, ext)| ext.to_ascii_lowercase())
@@ -2505,7 +2506,7 @@ fn preview_virtual(location: &archive::VirtualLocation) -> Result<Preview, Strin
         .last()
         .map(String::as_str)
         .unwrap_or_default();
-    if is_decodable_image_name(name) {
+    if is_image_name(name) {
         let chunk = archive::read_entry(location, IMAGE_MAX_BYTES as usize)?;
         if chunk.truncated || chunk.size > IMAGE_MAX_BYTES {
             return Err(format!(
@@ -2540,7 +2541,7 @@ pub fn preview_file(path: &Path) -> Result<Preview, String> {
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
-    if is_decodable_image_name(&name) {
+    if is_image_name(&name) {
         if md.len() > IMAGE_MAX_BYTES {
             return Err(format!(
                 "画像が大きすぎます（上限 {} MiB）",
