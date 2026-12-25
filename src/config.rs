@@ -57,6 +57,9 @@ pub struct Config {
     pub file_mask_left: String,
     #[serde(default)]
     pub file_mask_right: String,
+    /// Repeat the current audio track instead of advancing the queue.
+    #[serde(default)]
+    pub audio_loop_one: bool,
     /// Per-pane migration history (`H`) and Alt+Left/Alt+Right stacks.
     #[serde(default)]
     pub history_left: Vec<String>,
@@ -91,6 +94,7 @@ impl Default for Config {
             sort_right: SortSpec::new(SortKey::Name, false),
             file_mask_left: String::new(),
             file_mask_right: String::new(),
+            audio_loop_one: false,
             history_left: Vec::new(),
             history_right: Vec::new(),
             back_left: Vec::new(),

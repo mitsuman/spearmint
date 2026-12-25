@@ -506,7 +506,11 @@ struct CommandJob {
 
 struct AudioPlayback {
     id: u64,
-    name: String,
+    /// Metadata title when available, otherwise the file name.
+    title: String,
+    path: PathBuf,
+    queue: Vec<PathBuf>,
+    queue_index: usize,
     player: String,
     started: Instant,
     cancel: Arc<AtomicBool>,
@@ -700,6 +704,8 @@ enum ModalAction {
     ReloadPlugins,
     OpenPluginsFolder,
     StopAudio,
+    GotoPlayingTrack,
+    ToggleAudioLoop,
     ClearMarks,
     EditorSave,
     EditorDiscard,
@@ -804,6 +810,10 @@ pub(crate) enum AppEvent {
     AudioDone {
         id: u64,
         result: Result<bool, String>,
+    },
+    AudioTitle {
+        id: u64,
+        title: Option<String>,
     },
     TrashDone {
         side: Option<Side>,
@@ -1231,6 +1241,7 @@ pub struct SpearmintApp {
     command_job: Option<CommandJob>,
     plugins: plugin::PluginStore,
     audio_playback: Option<AudioPlayback>,
+    audio_loop_one: bool,
     next_job_id: u64,
     viewer_seq: u64,
     network_seq: u64,
@@ -1269,6 +1280,7 @@ impl SpearmintApp {
         let plugins = plugin::PluginStore::load();
         let plugin_errors = plugins.errors.len();
         let (tx, rx) = mpsc::channel();
+        let audio_loop_one = config.audio_loop_one;
 
         let mut app = Self {
             ctx: cc.egui_ctx.clone(),
@@ -1292,6 +1304,7 @@ impl SpearmintApp {
             command_job: None,
             plugins,
             audio_playback: None,
+            audio_loop_one,
             next_job_id: 1,
             viewer_seq: 0,
             network_seq: 0,
@@ -1772,6 +1785,7 @@ impl SpearmintApp {
                     self.handle_command_done(job_id, result)
                 }
                 AppEvent::AudioDone { id, result } => self.handle_audio_done(id, result),
+                AppEvent::AudioTitle { id, title } => self.handle_audio_title(id, title),
                 AppEvent::TrashDone { side, results } => self.handle_trash_done(side, results),
                 AppEvent::ViewerReady { request_id, result } => {
                     self.handle_viewer_ready(request_id, result)
@@ -1904,6 +1918,7 @@ impl SpearmintApp {
         self.config.sort_right = self.right.sort;
         self.config.file_mask_left = self.left.mask.raw.clone();
         self.config.file_mask_right = self.right.mask.raw.clone();
+        self.config.audio_loop_one = self.audio_loop_one;
         self.config.history_left = paths_to_config(&self.left.history);
         self.config.history_right = paths_to_config(&self.right.history);
         self.config.back_left = paths_to_config(&self.left.back_stack);
@@ -2354,6 +2369,37 @@ impl SpearmintApp {
     }
 
     fn start_audio_file(&mut self, path: PathBuf, name: String) {
+        let (queue, queue_index) = self.audio_queue_for_path(&path);
+        self.start_audio_at(path, name, queue, queue_index, true);
+    }
+
+    fn audio_queue_for_path(&self, path: &Path) -> (Vec<PathBuf>, usize) {
+        let pane = self.active_pane();
+        let queue: Vec<PathBuf> = pane
+            .rows
+            .iter()
+            .filter(|entry| !entry.is_parent() && !entry.is_dir_like())
+            .filter(|entry| {
+                self.plugins
+                    .find_for_path(&entry.path)
+                    .is_some_and(|plugin| matches!(&plugin.action, PluginAction::Audio))
+            })
+            .map(|entry| entry.path.clone())
+            .collect();
+        match queue.iter().position(|candidate| candidate == path) {
+            Some(index) => (queue, index),
+            None => (vec![path.to_path_buf()], 0),
+        }
+    }
+
+    fn start_audio_at(
+        &mut self,
+        path: PathBuf,
+        initial_title: String,
+        queue: Vec<PathBuf>,
+        queue_index: usize,
+        announce: bool,
+    ) {
         match plugin::start_audio(&path) {
             Ok(plugin::AudioStart::Managed(audio)) => {
                 let plugin::ManagedAudio { player, child } = audio;
@@ -2369,22 +2415,44 @@ impl SpearmintApp {
                     let _ = tx.send(AppEvent::AudioDone { id, result });
                     ctx.request_repaint();
                 });
+                let title_tx = self.tx.clone();
+                let title_ctx = self.ctx.clone();
+                let title_path = path.clone();
+                thread::spawn(move || {
+                    if let Some(title) = plugin::read_audio_title(&title_path) {
+                        let _ = title_tx.send(AppEvent::AudioTitle {
+                            id,
+                            title: Some(title),
+                        });
+                    }
+                    title_ctx.request_repaint();
+                });
                 self.audio_playback = Some(AudioPlayback {
                     id,
-                    name: name.clone(),
+                    title: initial_title.clone(),
+                    path,
+                    queue,
+                    queue_index,
                     player: player.clone(),
                     started: Instant::now(),
                     cancel,
                     handle,
                 });
-                self.show_toast(
-                    format!("再生中: {name}（{player}） ・ 停止は Shift+P"),
-                    false,
-                );
+                if announce {
+                    self.show_toast(
+                        format!("再生中: {initial_title}（{player}） ・ 停止は Shift+P"),
+                        false,
+                    );
+                }
             }
             Ok(plugin::AudioStart::Detached { player }) => {
                 let _ = self.stop_audio_playback();
-                self.show_toast(format!("{player} で再生を開始しました: {name}"), false);
+                if announce {
+                    self.show_toast(
+                        format!("{player} で再生を開始しました: {initial_title}"),
+                        false,
+                    );
+                }
             }
             Err(err) => self.show_toast(err, true),
         }
@@ -2407,11 +2475,104 @@ impl SpearmintApp {
         {
             return;
         }
-        self.audio_playback = None;
-        if let Err(err) = result {
-            self.show_toast(err, true);
+        let playback = self.audio_playback.take().expect("checked above");
+        match result {
+            Ok(false) => {
+                if self.audio_loop_one {
+                    self.start_audio_at(
+                        playback.path,
+                        playback.title,
+                        playback.queue,
+                        playback.queue_index,
+                        false,
+                    );
+                    self.ctx.request_repaint();
+                    return;
+                }
+                let mut next = playback.queue_index.saturating_add(1);
+                while next < playback.queue.len() {
+                    let path = playback.queue[next].clone();
+                    if path.is_file() {
+                        let fallback = path
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+                        self.start_audio_at(path, fallback, playback.queue, next, false);
+                        self.ctx.request_repaint();
+                        return;
+                    }
+                    next += 1;
+                }
+            }
+            Ok(true) => {}
+            Err(err) => self.show_toast(err, true),
         }
         self.ctx.request_repaint();
+    }
+
+    fn handle_audio_title(&mut self, id: u64, title: Option<String>) {
+        let Some(playback) = self.audio_playback.as_mut() else {
+            return;
+        };
+        if playback.id != id {
+            return;
+        }
+        if let Some(title) = title {
+            let title = title.trim();
+            if !title.is_empty() {
+                playback.title = title.to_owned();
+            }
+        }
+        self.ctx.request_repaint();
+    }
+
+    fn goto_playing_track(&mut self) {
+        let Some(path) = self
+            .audio_playback
+            .as_ref()
+            .map(|playback| playback.path.clone())
+        else {
+            return;
+        };
+        let Some(parent) = path.parent().map(Path::to_path_buf) else {
+            return;
+        };
+        if !parent.is_dir() {
+            self.show_toast("再生中の曲のフォルダが見つかりません", true);
+            return;
+        }
+        let side = self.active;
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mask_hides = {
+            let pane = self.pane(side);
+            !pane.mask.is_all() && !name.is_empty() && !pane.mask.matches(&name)
+        };
+        if mask_hides {
+            self.pane_mut(side).mask = FileMask::default();
+            self.save_settings();
+            self.show_toast(
+                "再生中の曲を表示するためファイルマスクを解除しました",
+                false,
+            );
+        }
+        self.modal = None;
+        self.navigate(side, parent, Some(path));
+    }
+
+    fn toggle_audio_loop(&mut self) {
+        self.audio_loop_one = !self.audio_loop_one;
+        self.save_settings();
+        self.show_toast(
+            if self.audio_loop_one {
+                "1曲ループ: ON"
+            } else {
+                "1曲ループ: OFF"
+            },
+            false,
+        );
     }
 
     fn open_plugins(&mut self) {
@@ -3932,7 +4093,7 @@ impl eframe::App for SpearmintApp {
                 )
                 .show(ui, |ui| {
                     if let Some(playback) = self.audio_playback.as_ref() {
-                        draw_playback_bar(ui, &p, playback);
+                        draw_playback_bar(ui, &p, playback, self.audio_loop_one);
                     }
                 });
         }
@@ -4468,6 +4629,11 @@ impl SpearmintApp {
                 Modal::Plugins => {
                     if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::R)) {
                         action = Some(ModalAction::ReloadPlugins);
+                    } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::L)) {
+                        action = Some(ModalAction::ToggleAudioLoop);
+                    } else if has_audio && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::H))
+                    {
+                        action = Some(ModalAction::GotoPlayingTrack);
                     } else if has_audio && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::S))
                     {
                         action = Some(ModalAction::StopAudio);
@@ -5276,7 +5442,30 @@ fn format_playback_elapsed(duration: Duration) -> String {
     }
 }
 
-fn draw_playback_bar(ui: &mut Ui, p: &Palette, playback: &AudioPlayback) {
+fn draw_loop_indicator(painter: &egui::Painter, center: Pos2, color: Color32) {
+    let radius = 4.2_f32;
+    let start = -0.55_f32;
+    let sweep = 5.45_f32;
+    let steps = 24;
+    let stroke = Stroke::new(1.5, color);
+    let mut points = Vec::with_capacity(steps + 1);
+    for step in 0..=steps {
+        let angle = start + sweep * step as f32 / steps as f32;
+        points.push(center + Vec2::new(angle.cos(), angle.sin()) * radius);
+    }
+    painter.add(egui::Shape::line(points, stroke));
+    let end_angle = start + sweep;
+    let end = center + Vec2::new(end_angle.cos(), end_angle.sin()) * radius;
+    let tangent = Vec2::new(-end_angle.sin(), end_angle.cos());
+    let normal = Vec2::new(tangent.y, -tangent.x);
+    let arrow_len = 3.2_f32;
+    let arrow_half = 1.8_f32;
+    let base = end - tangent * arrow_len;
+    painter.line_segment([end, base + normal * arrow_half], stroke);
+    painter.line_segment([end, base - normal * arrow_half], stroke);
+}
+
+fn draw_playback_bar(ui: &mut Ui, p: &Palette, playback: &AudioPlayback, loop_one: bool) {
     let width = ui.available_width();
     let height = ui.available_height().max(16.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
@@ -5289,9 +5478,14 @@ fn draw_playback_bar(ui: &mut Ui, p: &Palette, playback: &AudioPlayback) {
     let suffix = format!("{elapsed} ・ {} ・ 停止: Shift+P", playback.player);
     let prefix_w = text_width(ui, prefix, &prefix_font);
     let suffix_w = text_width(ui, &suffix, &suffix_font);
-    let title_max = (rect.width() - prefix_w - suffix_w - 28.0).max(0.0);
+    let title_offset = if loop_one {
+        prefix_w + 8.0 + 11.0 + 9.0
+    } else {
+        prefix_w + 12.0
+    };
+    let title_max = (rect.width() - title_offset - suffix_w - 16.0).max(0.0);
     let title = if title_max > 0.0 {
-        elide_middle(ui, &playback.name, &title_font, title_max).0
+        elide_middle(ui, &playback.title, &title_font, title_max).0
     } else {
         String::new()
     };
@@ -5302,9 +5496,16 @@ fn draw_playback_bar(ui: &mut Ui, p: &Palette, playback: &AudioPlayback) {
         prefix_font,
         p.accent,
     );
+    if loop_one {
+        draw_loop_indicator(
+            &painter,
+            Pos2::new(rect.left() + prefix_w + 8.0 + 5.5, rect.center().y),
+            p.accent,
+        );
+    }
     if !title.is_empty() {
         painter.text(
-            Pos2::new(rect.left() + prefix_w + 12.0, rect.center().y),
+            Pos2::new(rect.left() + title_offset, rect.center().y),
             Align2::LEFT_CENTER,
             title,
             title_font,
@@ -6085,6 +6286,8 @@ impl SpearmintApp {
                     self.show_toast("再生を停止しました", false);
                 }
             }
+            ModalAction::GotoPlayingTrack => self.goto_playing_track(),
+            ModalAction::ToggleAudioLoop => self.toggle_audio_loop(),
             ModalAction::ClearMarks => {
                 self.pane_mut(self.active).clear_marks();
                 self.modal = None;
@@ -6724,8 +6927,9 @@ impl SpearmintApp {
         let audio_playing = self
             .audio_playback
             .as_ref()
-            .map(|playback| (playback.name.clone(), playback.player.clone()));
+            .map(|playback| (playback.title.clone(), playback.player.clone()));
         let audio_backends = plugin::audio_backend_summary();
+        let audio_loop_one = self.audio_loop_one;
 
         let mut action: Option<ModalAction> = None;
         let mut close_clicked = false;
@@ -6919,6 +7123,7 @@ impl SpearmintApp {
                             &p,
                             &plugin_store,
                             audio_playing.as_ref(),
+                            audio_loop_one,
                             &audio_backends,
                             max_content_h,
                             &mut action,
@@ -7022,10 +7227,25 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 11] = [
     (
         "プラグイン / オーディオ",
         &[
-            ("Shift+P", "プラグイン一覧（R: 再読み込み ・ S: 再生停止）"),
+            (
+                "Shift+P",
+                "プラグイン一覧（R 再読込 / L 1曲ループ / H 曲へ / S 停止）",
+            ),
             (
                 "再生バー",
-                "再生中はペイン下に 1 行（タイトル・経過時間・プレーヤー）",
+                "再生中はペイン下に 1 行（曲名・経過時間・プレーヤー、ループはアイコン）",
+            ),
+            (
+                "L / H",
+                "Shift+P で 1曲ループ切替 / 再生中の曲へジャンプ（H は再生中のみ）",
+            ),
+            (
+                "曲の終了",
+                "同じ一覧の次の音声へ自動で進む（末尾で停止、1曲ループ中は同じ曲）",
+            ),
+            (
+                "曲名",
+                "埋め込みタイトルを ffprobe で取得、なければファイル名",
             ),
             (
                 "Enter / V",
@@ -9553,11 +9773,13 @@ fn draw_command_output(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_plugins(
     ui: &mut Ui,
     p: &Palette,
     store: &plugin::PluginStore,
     audio_playing: Option<&(String, String)>,
+    loop_one: bool,
     audio_backends: &str,
     max_content_h: f32,
     action: &mut Option<ModalAction>,
@@ -9601,7 +9823,7 @@ fn draw_plugins(
         });
     }
     ui.add_space(6.0);
-    let list_h = (max_content_h - 220.0).max(100.0);
+    let list_h = (max_content_h - 270.0).max(100.0);
     let scroll = ScrollArea::vertical()
         .id_salt("modal-plugins-list")
         .max_height(list_h)
@@ -9695,12 +9917,17 @@ fn draw_plugins(
         }
     });
     ui.add_space(10.0);
+    let hint = if audio_playing.is_some() {
+        "R: 再読み込み ・ L: 1曲ループ ・ H: 再生中の曲へ ・ S: 再生停止 ・ Enter / Esc: 閉じる"
+    } else {
+        "R: 再読み込み ・ L: 1曲ループ ・ Enter / Esc: 閉じる"
+    };
     ui.label(
-        RichText::new("R: 再読み込み ・ S: 再生停止 ・ Enter / Esc: 閉じる")
+        RichText::new(hint)
             .font(body_font(11.0))
             .color(p.text_muted),
     );
-    ui.add_space(10.0);
+    ui.add_space(8.0);
     ui.horizontal(|ui| {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if dialog_button(ui, "閉じる", BtnKind::Normal, p) {
@@ -9712,8 +9939,29 @@ fn draw_plugins(
             if dialog_button(ui, "フォルダを開く", BtnKind::Normal, p) {
                 *action = Some(ModalAction::OpenPluginsFolder);
             }
+        });
+    });
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if dialog_button(
+                ui,
+                if loop_one {
+                    "1曲ループ: ON"
+                } else {
+                    "1曲ループ: OFF"
+                },
+                BtnKind::Normal,
+                p,
+            ) {
+                *action = Some(ModalAction::ToggleAudioLoop);
+            }
             if audio_playing.is_some() && dialog_button(ui, "停止", BtnKind::Normal, p) {
                 *action = Some(ModalAction::StopAudio);
+            }
+            if audio_playing.is_some() && dialog_button(ui, "再生中の曲へ", BtnKind::Normal, p)
+            {
+                *action = Some(ModalAction::GotoPlayingTrack);
             }
         });
     });

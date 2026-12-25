@@ -514,6 +514,35 @@ pub fn start_audio(path: &Path) -> Result<AudioStart, String> {
     }
 }
 
+/// Best-effort metadata title from FFprobe. Returns `None` when no title tag
+/// exists or FFprobe is unavailable, so callers can keep the filename.
+pub fn read_audio_title(path: &Path) -> Option<String> {
+    let ffprobe = find_program("ffprobe")?;
+    let output = Command::new(ffprobe)
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format_tags=title:stream_tags=title",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+        ])
+        .arg(path)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    for line in text.lines() {
+        let title = line.trim();
+        if !title.is_empty() && title != "N/A" {
+            return Some(title.chars().take(200).collect());
+        }
+    }
+    None
+}
+
 /// Wait for a managed player process. Returns `true` when playback was
 /// cancelled by Spearmint.
 pub fn wait_audio(mut child: Child, cancel: &AtomicBool) -> Result<bool, String> {
