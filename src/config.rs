@@ -49,6 +49,8 @@ pub fn default_jump_dirs() -> Vec<JumpEntry> {
 pub struct Config {
     pub show_hidden: bool,
     pub scanlines: bool,
+    /// Show the keyboard hint line at the bottom of the main window.
+    pub show_key_hints: bool,
     pub theme: ThemeName,
     pub sort_left: SortSpec,
     pub sort_right: SortSpec,
@@ -89,6 +91,7 @@ impl Default for Config {
         Self {
             show_hidden: false,
             scanlines: true,
+            show_key_hints: true,
             theme: ThemeName::Mint,
             sort_left: SortSpec::new(SortKey::Name, false),
             sort_right: SortSpec::new(SortKey::Name, false),
@@ -171,4 +174,25 @@ pub fn save_config(config: &Config) -> Result<(), String> {
         return Err(format!("設定を保存できません: {e}"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_hints_are_visible_by_default_and_can_be_hidden() {
+        let defaults = Config::default();
+        assert!(defaults.show_key_hints);
+
+        // Existing config files without the field keep the hint line visible.
+        let legacy: Config = serde_json::from_str("{}").unwrap();
+        assert!(legacy.show_key_hints);
+
+        let hidden: Config = serde_json::from_str(r#"{"show_key_hints": false}"#).unwrap();
+        assert!(!hidden.show_key_hints);
+        let round_trip: Config =
+            serde_json::from_str(&serde_json::to_string(&hidden).unwrap()).unwrap();
+        assert!(!round_trip.show_key_hints);
+    }
 }

@@ -27,6 +27,7 @@ use crate::theme::{self, body_font, display_bold_font, display_font, mono_font, 
 const ROW_H: f32 = 26.0;
 const TOPBAR_H: f32 = 50.0;
 const FNBAR_H: f32 = 40.0;
+const KEY_HINT_H: f32 = 24.0;
 const HEADER_H: f32 = 34.0;
 const COL_H: f32 = 24.0;
 const FOOTER_H: f32 = 24.0;
@@ -746,6 +747,7 @@ enum ModalAction {
     SetTheme(ThemeName),
     ToggleHidden,
     ToggleScanlines,
+    ToggleKeyHints,
     ApplyExternalEditorPath,
     UseBuiltinEditor,
     UseExternalEditorPreset(EditorPreset),
@@ -1296,6 +1298,7 @@ pub struct SpearmintApp {
     theme: ThemeName,
     show_hidden: bool,
     scanlines: bool,
+    show_key_hints: bool,
     config: Config,
     modal: Option<Modal>,
     toast: Option<Toast>,
@@ -1361,6 +1364,7 @@ impl SpearmintApp {
             theme: config.theme,
             show_hidden: config.show_hidden,
             scanlines: config.scanlines,
+            show_key_hints: config.show_key_hints,
             config,
             modal: None,
             toast: None,
@@ -1981,6 +1985,7 @@ impl SpearmintApp {
         changed |= set_paths(&mut self.config.forward_right, forward_right);
         self.config.show_hidden = self.show_hidden;
         self.config.scanlines = self.scanlines;
+        self.config.show_key_hints = self.show_key_hints;
         self.config.theme = self.theme;
         self.config.sort_left = self.left.sort;
         self.config.sort_right = self.right.sort;
@@ -1992,6 +1997,7 @@ impl SpearmintApp {
     fn save_settings(&mut self) {
         self.config.show_hidden = self.show_hidden;
         self.config.scanlines = self.scanlines;
+        self.config.show_key_hints = self.show_key_hints;
         self.config.theme = self.theme;
         self.config.sort_left = self.left.sort;
         self.config.sort_right = self.right.sort;
@@ -2026,6 +2032,11 @@ impl SpearmintApp {
 
     fn toggle_scanlines(&mut self) {
         self.scanlines = !self.scanlines;
+        self.save_settings();
+    }
+
+    fn toggle_key_hints(&mut self) {
+        self.show_key_hints = !self.show_key_hints;
         self.save_settings();
     }
 
@@ -4437,6 +4448,32 @@ impl eframe::App for SpearmintApp {
                 });
         }
 
+        if self.show_key_hints {
+            egui::Panel::bottom("spearmint-keyhints")
+                .exact_size(KEY_HINT_H)
+                .show_separator_line(false)
+                .frame(
+                    Frame::new()
+                        .fill(p.bg_deep)
+                        .inner_margin(Margin {
+                            left: 14,
+                            right: 14,
+                            top: 4,
+                            bottom: 4,
+                        })
+                        .stroke(Stroke::new(1.0, p.line_dim)),
+                )
+                .show(ui, |ui| {
+                    ui.horizontal_centered(|ui| {
+                        ui.label(
+                            RichText::new("H 履歴  J 登録先  L 場所  N ネットワーク  Z 設定")
+                                .font(body_font(10.5))
+                                .color(p.text_dim),
+                        );
+                    });
+                });
+        }
+
         let fn_action = egui::Panel::bottom("spearmint-fnbar")
             .exact_size(FNBAR_H)
             .show_separator_line(false)
@@ -5556,14 +5593,12 @@ impl SpearmintApp {
                         .color(p.text_dim),
                 );
             }
-            if ui.available_width() > 600.0 {
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new("H 履歴  J 登録先  L 場所  N ネットワーク  Z 設定")
-                        .font(body_font(10.5))
-                        .color(p.text_dim),
-                );
-            }
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                    .font(mono_font(11.0))
+                    .color(p.text_dim),
+            );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
                     RichText::new(&now)
@@ -5584,7 +5619,7 @@ impl SpearmintApp {
                     p,
                 );
                 if settings
-                    .on_hover_text("設定 (テーマ / 隠しファイル / スキャンライン)")
+                    .on_hover_text("設定 (テーマ / 隠しファイル / スキャンライン / キーの説明)")
                     .clicked()
                 {
                     actions.push(TopAction::Settings);
@@ -6891,6 +6926,7 @@ impl SpearmintApp {
             ModalAction::SetTheme(theme) => self.set_theme(theme),
             ModalAction::ToggleHidden => self.toggle_hidden(),
             ModalAction::ToggleScanlines => self.toggle_scanlines(),
+            ModalAction::ToggleKeyHints => self.toggle_key_hints(),
             ModalAction::ApplyExternalEditorPath => self.apply_external_editor_path(),
             ModalAction::UseBuiltinEditor => self.use_builtin_editor(),
             ModalAction::UseExternalEditorPreset(preset) => self.use_external_editor_preset(preset),
@@ -7458,6 +7494,7 @@ impl SpearmintApp {
         let max_content_h = (viewport.height() * 0.68).clamp(180.0, 620.0);
         let show_hidden = self.show_hidden;
         let scanlines = self.scanlines;
+        let show_key_hints = self.show_key_hints;
         let current_theme = self.theme;
         let progress = self.transfer_progress.clone();
         let cancel_requested = self.active_job.as_ref().is_some_and(|j| j.cancel_requested);
@@ -7557,6 +7594,7 @@ impl SpearmintApp {
                             &p,
                             show_hidden,
                             scanlines,
+                            show_key_hints,
                             current_theme,
                             &self.config.external_editor,
                             &mut self.settings_editor_input,
@@ -8175,6 +8213,7 @@ fn draw_settings(
     p: &Palette,
     show_hidden: bool,
     scanlines: bool,
+    show_key_hints: bool,
     current_theme: ThemeName,
     external_editor: &str,
     editor_input: &mut String,
@@ -8204,6 +8243,9 @@ fn draw_settings(
     }
     if toggle_row(ui, "CRT スキャンライン", scanlines, p) {
         *action = Some(ModalAction::ToggleScanlines);
+    }
+    if toggle_row(ui, "画面最下部にキーの説明を表示", show_key_hints, p) {
+        *action = Some(ModalAction::ToggleKeyHints);
     }
     ui.add_space(14.0);
     ui.label(
