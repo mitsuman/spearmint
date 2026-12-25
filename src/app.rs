@@ -2585,6 +2585,14 @@ fn parse_patterns(input: &str) -> Vec<String> {
         .collect()
 }
 
+/// AFX-style "associated execution": Command+Enter on macOS, and the
+/// physical Control+Enter key as well so Ctrl+Enter works everywhere.
+fn consume_external_open_shortcut(ctx: &egui::Context) -> bool {
+    ctx.input_mut(|i| {
+        i.consume_key(Modifiers::COMMAND, Key::Enter) || i.consume_key(Modifiers::CTRL, Key::Enter)
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Frame entry point
 // ---------------------------------------------------------------------------
@@ -2843,7 +2851,7 @@ impl SpearmintApp {
         }
 
         // Enter variants (must be checked before plain Enter).
-        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter)) {
+        if consume_external_open_shortcut(ctx) {
             self.open_external_current(self.active);
             return;
         }
@@ -7452,6 +7460,31 @@ mod tests {
             menu_target_action(&MenuTarget::Location(path.clone()), Side::Right),
             ModalAction::GotoLocation(path, Side::Right)
         );
+    }
+
+    #[test]
+    fn external_open_shortcut_accepts_ctrl_and_command_enter() {
+        fn consumed(modifiers: Modifiers) -> bool {
+            let ctx = egui::Context::default();
+            let mut raw = egui::RawInput::default();
+            raw.events.push(egui::Event::Key {
+                key: Key::Enter,
+                physical_key: Some(Key::Enter),
+                pressed: true,
+                repeat: false,
+                modifiers,
+            });
+            let mut consumed = false;
+            let output = ctx.run_ui(raw, |ui| {
+                consumed |= consume_external_open_shortcut(ui.ctx());
+            });
+            output.drop_without_applying_deltas();
+            consumed
+        }
+        assert!(consumed(Modifiers::COMMAND));
+        assert!(consumed(Modifiers::CTRL));
+        assert!(!consumed(Modifiers::NONE));
+        assert!(!consumed(Modifiers::SHIFT));
     }
 
     #[test]
