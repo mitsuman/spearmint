@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
+use encoding_rs::SHIFT_JIS;
 use serde::Deserialize;
 
 /// File extensions handled by the built-in audio plugin.
@@ -544,8 +545,43 @@ pub fn read_audio_metadata(path: &Path) -> Option<AudioMetadata> {
     parse_audio_metadata(&text)
 }
 
+fn is_japanese_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0xFF66..=0xFF9F
+    )
+}
+
+/// Legacy ID3 tags often contain Shift_JIS bytes in a Latin-1 frame. FFprobe
+/// exposes those bytes as U+0080..U+00FF, which looks like mojibake in the UI.
+/// Recover the original Japanese text when the byte string is unambiguous.
+fn repair_misdecoded_japanese_text(value: &str) -> String {
+    if !value.chars().all(|c| (c as u32) <= 0xFF) || !value.chars().any(|c| (c as u32) >= 0x80) {
+        return value.to_owned();
+    }
+    let bytes: Vec<u8> = value.chars().map(|c| c as u8).collect();
+    let has_c1 = value.chars().any(|c| (0x80..=0x9F).contains(&(c as u32)));
+
+    if let Ok(decoded) = std::str::from_utf8(&bytes) {
+        let jp_count = decoded.chars().filter(|c| is_japanese_char(*c)).count();
+        if decoded != value && jp_count > 0 && (has_c1 || jp_count >= 2) {
+            return decoded.to_owned();
+        }
+    }
+
+    let (decoded, _, had_errors) = SHIFT_JIS.decode(&bytes);
+    if !had_errors {
+        let jp_count = decoded.chars().filter(|c| is_japanese_char(*c)).count();
+        if decoded != value && jp_count > 0 && (has_c1 || jp_count >= 2) {
+            return decoded.into_owned();
+        }
+    }
+    value.to_owned()
+}
+
 fn clean_metadata_text(value: &str) -> Option<String> {
-    let cleaned = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    let repaired = repair_misdecoded_japanese_text(value);
+    let cleaned = repaired.split_whitespace().collect::<Vec<_>>().join(" ");
     if cleaned.is_empty() || cleaned.eq_ignore_ascii_case("N/A") {
         None
     } else {
@@ -813,6 +849,30 @@ mod tests {
 
         assert!(parse_audio_metadata("not json").is_none());
         assert!(parse_audio_metadata(r#"{"format": {}}"#).is_none());
+    }
+
+    #[test]
+    fn legacy_shift_jis_metadata_is_repaired() {
+        let (sjis, _, _) = SHIFT_JIS.encode("日本語の曲名");
+        let mojibake: String = sjis.iter().map(|byte| *byte as char).collect();
+        assert_eq!(
+            clean_metadata_text(&mojibake).as_deref(),
+            Some("日本語の曲名")
+        );
+
+        let utf8_mojibake: String = "日本語の曲名"
+            .as_bytes()
+            .iter()
+            .map(|byte| *byte as char)
+            .collect();
+        assert_eq!(
+            clean_metadata_text(&utf8_mojibake).as_deref(),
+            Some("日本語の曲名")
+        );
+        assert_eq!(
+            clean_metadata_text("日本語の曲名").as_deref(),
+            Some("日本語の曲名")
+        );
     }
 
     #[test]
