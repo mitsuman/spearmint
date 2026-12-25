@@ -8,6 +8,7 @@
 use std::collections::HashSet;
 use std::env;
 use std::fs;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -525,6 +526,24 @@ pub struct AudioMetadata {
 }
 
 pub fn read_audio_metadata(path: &Path) -> Option<AudioMetadata> {
+    let mut metadata = read_ffprobe_metadata(path).unwrap_or(AudioMetadata {
+        title: None,
+        artist: None,
+        duration: None,
+    });
+    if let Some(raw) = read_id3v1_tags(path) {
+        apply_id3v1_fallback(&mut metadata, raw);
+    }
+    discard_unusable(&mut metadata.title);
+    discard_unusable(&mut metadata.artist);
+    if metadata.title.is_none() && metadata.artist.is_none() && metadata.duration.is_none() {
+        None
+    } else {
+        Some(metadata)
+    }
+}
+
+fn read_ffprobe_metadata(path: &Path) -> Option<AudioMetadata> {
     let ffprobe = find_program("ffprobe")?;
     let output = Command::new(ffprobe)
         .args([
@@ -543,6 +562,87 @@ pub fn read_audio_metadata(path: &Path) -> Option<AudioMetadata> {
     }
     let text = String::from_utf8_lossy(&output.stdout);
     parse_audio_metadata(&text)
+}
+
+fn discard_unusable(slot: &mut Option<String>) {
+    if slot
+        .as_deref()
+        .is_some_and(|text| text.contains('\u{FFFD}'))
+    {
+        *slot = None;
+    }
+}
+
+fn apply_id3v1_fallback(metadata: &mut AudioMetadata, raw: AudioMetadata) {
+    if metadata
+        .title
+        .as_deref()
+        .is_none_or(|text| text.contains('\u{FFFD}'))
+        && raw.title.is_some()
+    {
+        metadata.title = raw.title;
+    }
+    if metadata
+        .artist
+        .as_deref()
+        .is_none_or(|text| text.contains('\u{FFFD}'))
+        && raw.artist.is_some()
+    {
+        metadata.artist = raw.artist;
+    }
+}
+
+fn read_id3v1_tags(path: &Path) -> Option<AudioMetadata> {
+    let mut file = fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len < 128 {
+        return None;
+    }
+    file.seek(SeekFrom::End(-128)).ok()?;
+    let mut tail = [0u8; 128];
+    file.read_exact(&mut tail).ok()?;
+    if &tail[..3] != b"TAG" {
+        return None;
+    }
+    let title = decode_id3v1_field(&tail[3..33]);
+    let artist = decode_id3v1_field(&tail[33..63]);
+    if title.is_none() && artist.is_none() {
+        return None;
+    }
+    Some(AudioMetadata {
+        title,
+        artist,
+        duration: None,
+    })
+}
+
+fn decode_id3v1_field(field: &[u8]) -> Option<String> {
+    let mut end = field
+        .iter()
+        .position(|&byte| byte == 0)
+        .unwrap_or(field.len());
+    while end > 0 && field[end - 1] == b' ' {
+        end -= 1;
+    }
+    let field = &field[..end];
+    if field.is_empty() {
+        return None;
+    }
+    let utf8 = std::str::from_utf8(field).ok();
+    if let Some(text) = utf8 {
+        if text.chars().any(is_japanese_char) {
+            return clean_metadata_text(text);
+        }
+    }
+    let (sjis, _, had_errors) = SHIFT_JIS.decode(field);
+    if !had_errors && sjis.chars().any(is_japanese_char) {
+        return clean_metadata_text(&sjis);
+    }
+    if let Some(text) = utf8 {
+        return clean_metadata_text(text);
+    }
+    let latin1: String = field.iter().map(|&byte| byte as char).collect();
+    clean_metadata_text(&latin1)
 }
 
 fn is_japanese_char(c: char) -> bool {
@@ -581,7 +681,24 @@ fn repair_misdecoded_japanese_text(value: &str) -> String {
 
 fn clean_metadata_text(value: &str) -> Option<String> {
     let repaired = repair_misdecoded_japanese_text(value);
-    let cleaned = repaired.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut cleaned = String::new();
+    let mut pending_ascii_space = false;
+    for ch in repaired.chars() {
+        if ch.is_ascii() && ch.is_whitespace() {
+            if !cleaned.is_empty() {
+                pending_ascii_space = true;
+            }
+            continue;
+        }
+        if ch.is_control() {
+            continue;
+        }
+        if pending_ascii_space {
+            cleaned.push(' ');
+            pending_ascii_space = false;
+        }
+        cleaned.push(ch);
+    }
     if cleaned.is_empty() || cleaned.eq_ignore_ascii_case("N/A") {
         None
     } else {
@@ -826,6 +943,57 @@ mod tests {
     }
 
     #[test]
+    fn id3v1_shift_jis_tags_are_read_from_raw_bytes() {
+        let path = env::temp_dir().join(format!("spearmint-id3v1-{}.mp3", std::process::id()));
+        let mut tail = vec![b' '; 128];
+        tail[..3].copy_from_slice(b"TAG");
+        let (title, _, _) = SHIFT_JIS.encode("野生の風");
+        let (artist, _, _) = SHIFT_JIS.encode("今井　美樹");
+        tail[3..3 + title.len()].copy_from_slice(&title);
+        tail[33..33 + artist.len()].copy_from_slice(&artist);
+        fs::write(&path, &tail).unwrap();
+        let metadata = read_id3v1_tags(&path).expect("ID3v1 tags");
+        assert_eq!(metadata.title.as_deref(), Some("野生の風"));
+        assert_eq!(metadata.artist.as_deref(), Some("今井　美樹"));
+        assert_eq!(metadata.duration, None);
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn id3v1_fallback_replaces_lossy_ffprobe_tags() {
+        let mut metadata = AudioMetadata {
+            title: Some("\u{FFFD}҂\u{FFFD}".to_owned()),
+            artist: Some("\u{FFFD}\u{FFFD}\u{FFFD}".to_owned()),
+            duration: Some(Duration::from_secs(265)),
+        };
+        let raw = AudioMetadata {
+            title: Some("待つわ".to_owned()),
+            artist: Some("あみん".to_owned()),
+            duration: None,
+        };
+        apply_id3v1_fallback(&mut metadata, raw);
+        assert_eq!(metadata.title.as_deref(), Some("待つわ"));
+        assert_eq!(metadata.artist.as_deref(), Some("あみん"));
+        assert_eq!(metadata.duration, Some(Duration::from_secs(265)));
+
+        let mut valid = AudioMetadata {
+            title: Some("Original".to_owned()),
+            artist: None,
+            duration: None,
+        };
+        apply_id3v1_fallback(
+            &mut valid,
+            AudioMetadata {
+                title: Some("Stale ID3v1".to_owned()),
+                artist: Some("ID3v1 Artist".to_owned()),
+                duration: None,
+            },
+        );
+        assert_eq!(valid.title.as_deref(), Some("Original"));
+        assert_eq!(valid.artist.as_deref(), Some("ID3v1 Artist"));
+    }
+
+    #[test]
     fn audio_metadata_parses_tags_artists_and_duration() {
         let json = r#"{
             "streams": [{"duration": "4.5", "tags": {"artist": "Stream Artist"}}],
@@ -872,6 +1040,10 @@ mod tests {
         assert_eq!(
             clean_metadata_text("日本語の曲名").as_deref(),
             Some("日本語の曲名")
+        );
+        assert_eq!(
+            clean_metadata_text("今井　美樹").as_deref(),
+            Some("今井　美樹")
         );
     }
 
