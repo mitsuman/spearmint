@@ -52,6 +52,11 @@ pub struct Config {
     pub theme: ThemeName,
     pub sort_left: SortSpec,
     pub sort_right: SortSpec,
+    /// Per-pane display filters set with `:`. Empty means all files.
+    #[serde(default)]
+    pub file_mask_left: String,
+    #[serde(default)]
+    pub file_mask_right: String,
     /// Paths are stored as lossy strings; they are validated on startup.
     pub left_path: Option<String>,
     pub right_path: Option<String>,
@@ -71,6 +76,8 @@ impl Default for Config {
             theme: ThemeName::Mint,
             sort_left: SortSpec::new(SortKey::Name, false),
             sort_right: SortSpec::new(SortKey::Name, false),
+            file_mask_left: String::new(),
+            file_mask_right: String::new(),
             left_path: None,
             right_path: None,
             jump_dirs: default_jump_dirs(),

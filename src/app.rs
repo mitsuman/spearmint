@@ -533,6 +533,12 @@ enum Modal {
         error: Option<String>,
         focus: bool,
     },
+    FileMask {
+        side: Side,
+        input: String,
+        error: Option<String>,
+        focus: bool,
+    },
     ArchiveCreate {
         format: archive::CompressionFormat,
         name: String,
@@ -594,6 +600,9 @@ impl Modal {
                 PromptKind::Rename { .. } => "名前を変更".to_owned(),
             },
             Modal::Pattern { .. } => "パターンで選択".to_owned(),
+            Modal::FileMask { side, .. } => {
+                format!("ファイルマスク（{}ペイン）", side.pane_label())
+            }
             Modal::ArchiveCreate { .. } => "アーカイブを作成".to_owned(),
             Modal::ArchiveProgress { format } => format!("{}…", format.verb()),
             Modal::Conflict { op, .. } => match op {
@@ -635,6 +644,7 @@ impl Modal {
             Modal::NetworkConnect { .. } => 650.0,
             Modal::Prompt { .. } => 470.0,
             Modal::Pattern { .. } => 520.0,
+            Modal::FileMask { .. } => 620.0,
             Modal::ArchiveCreate { .. } => 620.0,
             Modal::ArchiveProgress { .. } => 560.0,
             Modal::Conflict { .. } => 550.0,
@@ -663,6 +673,8 @@ enum ModalAction {
     SubmitJump,
     SubmitPrompt,
     SubmitPattern,
+    SubmitFileMask,
+    ClearFileMask,
     SubmitArchive,
     SetArchiveFormat(archive::CompressionFormat),
     CancelArchive,
@@ -802,6 +814,24 @@ pub(crate) enum AppEvent {
 // Pane model
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct FileMask {
+    raw: String,
+    patterns: Vec<String>,
+}
+
+impl FileMask {
+    fn is_all(&self) -> bool {
+        self.patterns.is_empty()
+    }
+
+    fn matches(&self, name: &str) -> bool {
+        self.patterns
+            .iter()
+            .any(|pattern| glob_match_ci(pattern, name))
+    }
+}
+
 struct Pane {
     path: PathBuf,
     parent: Option<PathBuf>,
@@ -810,6 +840,8 @@ struct Pane {
     cursor: usize,
     marked: HashSet<PathBuf>,
     sort: SortSpec,
+    /// Per-pane display filter set with `:`; directories are always visible.
+    mask: FileMask,
     disk: Option<DiskInfo>,
     loading: bool,
     loaded: bool,
@@ -836,6 +868,7 @@ impl Pane {
             cursor: 0,
             marked: HashSet::new(),
             sort,
+            mask: FileMask::default(),
             disk: None,
             loading: false,
             loaded: false,
@@ -976,6 +1009,26 @@ impl Pane {
         prev != sort
     }
 
+    fn visible_rows(&self, show_hidden: bool) -> Vec<Entry> {
+        let mut rows = build_rows(
+            &self.entries,
+            self.parent.as_deref(),
+            self.sort,
+            show_hidden,
+        );
+        if !self.mask.is_all() {
+            rows.retain(|entry| {
+                entry.is_parent() || entry.is_dir_like() || self.mask.matches(&entry.name)
+            });
+        }
+        rows
+    }
+
+    fn set_file_mask(&mut self, mask: FileMask, show_hidden: bool) {
+        self.mask = mask;
+        self.rebuild_rows(show_hidden, None, None);
+    }
+
     fn rebuild_rows(
         &mut self,
         show_hidden: bool,
@@ -986,12 +1039,7 @@ impl Pane {
             .map(Path::to_path_buf)
             .or_else(|| self.current().map(|e| e.path.clone()));
         let old_index = fallback_index.unwrap_or(self.cursor);
-        self.rows = build_rows(
-            &self.entries,
-            self.parent.as_deref(),
-            self.sort,
-            show_hidden,
-        );
+        self.rows = self.visible_rows(show_hidden);
         let new_cursor = old_path
             .and_then(|path| self.rows.iter().position(|e| e.path == path))
             .unwrap_or_else(|| {
@@ -1014,12 +1062,7 @@ impl Pane {
         self.parent = listing.parent;
         self.entries = listing.entries;
         self.disk = listing.disk;
-        self.rows = build_rows(
-            &self.entries,
-            self.parent.as_deref(),
-            self.sort,
-            show_hidden,
-        );
+        self.rows = self.visible_rows(show_hidden);
 
         match purpose {
             LoadPurpose::Refresh => {
@@ -1242,6 +1285,10 @@ impl SpearmintApp {
             #[cfg(target_os = "macos")]
             _menu: None,
         };
+        let left_mask = file_mask_from_input(&app.config.file_mask_left).unwrap_or_default();
+        let right_mask = file_mask_from_input(&app.config.file_mask_right).unwrap_or_default();
+        app.left.mask = left_mask;
+        app.right.mask = right_mask;
         app.request_listing(Side::Left, left_path, LoadPurpose::Initial);
         app.request_listing(Side::Right, right_path, LoadPurpose::Initial);
         #[cfg(target_os = "macos")]
@@ -1787,6 +1834,8 @@ impl SpearmintApp {
         self.config.theme = self.theme;
         self.config.sort_left = self.left.sort;
         self.config.sort_right = self.right.sort;
+        self.config.file_mask_left = self.left.mask.raw.clone();
+        self.config.file_mask_right = self.right.mask.raw.clone();
         let _ = config::save_config(&self.config);
     }
 
@@ -2166,6 +2215,17 @@ impl SpearmintApp {
     fn open_pattern(&mut self) {
         self.open_modal(Modal::Pattern {
             input: String::new(),
+            error: None,
+            focus: true,
+        });
+    }
+
+    fn open_file_mask(&mut self) {
+        let side = self.active;
+        let input = self.pane(side).mask.raw.clone();
+        self.open_modal(Modal::FileMask {
+            side,
+            input,
             error: None,
             focus: true,
         });
@@ -3424,12 +3484,65 @@ fn parse_patterns(input: &str) -> Vec<String> {
         .collect()
 }
 
+fn file_mask_from_input(input: &str) -> Result<FileMask, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Ok(FileMask::default());
+    }
+    let patterns = parse_patterns(trimmed);
+    if patterns.is_empty() {
+        return Err("パターンを入力してください（解除は空欄または *）".to_owned());
+    }
+    // AFX's conventional "all" masks clear the filter instead of creating a
+    // literal filter that would still hide extensionless files.
+    if patterns
+        .iter()
+        .any(|pattern| pattern == "*" || pattern == "*.*")
+    {
+        return Ok(FileMask::default());
+    }
+    Ok(FileMask {
+        raw: trimmed.to_owned(),
+        patterns,
+    })
+}
+
 /// AFX-style "associated execution": Command+Enter on macOS, and the
 /// physical Control+Enter key as well so Ctrl+Enter works everywhere.
 fn consume_external_open_shortcut(ctx: &egui::Context) -> bool {
     ctx.input_mut(|i| {
         i.consume_key(Modifiers::COMMAND, Key::Enter) || i.consume_key(Modifiers::CTRL, Key::Enter)
     })
+}
+
+fn consume_text_event(ctx: &egui::Context, wanted: &str) -> bool {
+    ctx.input_mut(|input| {
+        if let Some(index) = input
+            .events
+            .iter()
+            .position(|event| matches!(event, egui::Event::Text(text) if text == wanted))
+        {
+            input.events.remove(index);
+            true
+        } else {
+            false
+        }
+    })
+}
+
+/// Colon is Shift+Semicolon on a US keyboard, but some layouts deliver a
+/// logical `Key::Colon` or only the text event. Accept all of them and remove
+/// an accompanying text event so the colon does not leak into the mask field.
+fn consume_file_mask_shortcut(ctx: &egui::Context) -> bool {
+    let by_key = ctx.input_mut(|i| {
+        i.consume_key(Modifiers::SHIFT, Key::Semicolon)
+            || i.consume_key(Modifiers::NONE, Key::Colon)
+    });
+    if by_key {
+        consume_text_event(ctx, ":");
+        return true;
+    }
+    consume_text_event(ctx, ":")
 }
 
 fn adjacent_image_index(rows: &[Entry], current_index: usize, delta: isize) -> Option<usize> {
@@ -3744,6 +3857,10 @@ impl SpearmintApp {
         }
 
         // AFX-style single-key commands.
+        if consume_file_mask_shortcut(ctx) {
+            self.open_file_mask();
+            return;
+        }
         if ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::X)) {
             self.open_shell_here();
             return;
@@ -4010,6 +4127,11 @@ impl SpearmintApp {
                 Modal::Pattern { .. } => {
                     if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
                         action = Some(ModalAction::SubmitPattern);
+                    }
+                }
+                Modal::FileMask { .. } => {
+                    if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+                        action = Some(ModalAction::SubmitFileMask);
                     }
                 }
                 Modal::ArchiveCreate { .. } => {
@@ -5176,32 +5298,50 @@ fn draw_pane(
         p.text_muted,
     );
     let marked = pane.marked_count();
+    let mut content_right = footer.left() + 10.0 + left_width;
     if marked > 0 {
         let mark_text = format!("  /  {marked} マーク");
         painter.text(
-            Pos2::new(footer.left() + 10.0 + left_width, footer_y),
+            Pos2::new(content_right, footer_y),
             Align2::LEFT_CENTER,
-            mark_text,
+            &mark_text,
             footer_font.clone(),
             p.mark,
         );
+        content_right += text_width(ui, &mark_text, &footer_font);
     }
-    if let Some(disk) = &pane.disk {
-        let free_text = format!("空き {}", format_size(disk.free));
-        painter.text(
-            Pos2::new(footer.right() - 10.0, footer_y),
-            Align2::RIGHT_CENTER,
-            free_text,
-            footer_font,
-            p.text_muted,
-        );
+    let right_info: Option<(String, Color32)> = if let Some(disk) = &pane.disk {
+        Some((format!("空き {}", format_size(disk.free)), p.text_muted))
     } else if archive::is_virtual(&pane.path) {
+        Some(("書庫内 ・ 読み取り専用".to_owned(), p.info))
+    } else {
+        None
+    };
+    let right_reserve = right_info
+        .as_ref()
+        .map(|(text, _)| text_width(ui, text, &footer_font) + 16.0)
+        .unwrap_or(0.0);
+    if !pane.mask.is_all() {
+        let mask_text = format!("  /  マスク: {}", pane.mask.raw);
+        let available = footer.right() - 10.0 - right_reserve - content_right;
+        if available > 12.0 {
+            let shown = elide_middle(ui, &mask_text, &footer_font, available).0;
+            painter.text(
+                Pos2::new(content_right, footer_y),
+                Align2::LEFT_CENTER,
+                shown,
+                footer_font.clone(),
+                p.info,
+            );
+        }
+    }
+    if let Some((text, color)) = right_info {
         painter.text(
             Pos2::new(footer.right() - 10.0, footer_y),
             Align2::RIGHT_CENTER,
-            "書庫内 ・ 読み取り専用",
+            text,
             footer_font,
-            p.info,
+            color,
         );
     }
 
@@ -5315,6 +5455,16 @@ fn draw_pane(
         if pane.loading {
             ui.ctx().request_repaint_after(Duration::from_millis(120));
         }
+    }
+
+    if pane.loaded && !pane.mask.is_all() && !pane.rows.iter().any(|entry| !entry.is_parent()) {
+        painter.text(
+            list_rect.center(),
+            Align2::CENTER_CENTER,
+            "マスクに一致する項目がありません（: で変更）",
+            body_font(13.0),
+            p.text_muted,
+        );
     }
 
     if drop_hover {
@@ -5593,6 +5743,8 @@ impl SpearmintApp {
             ModalAction::SubmitJump => self.submit_jump(),
             ModalAction::SubmitPrompt => self.submit_prompt(),
             ModalAction::SubmitPattern => self.submit_pattern(),
+            ModalAction::SubmitFileMask => self.submit_file_mask(),
+            ModalAction::ClearFileMask => self.clear_file_mask(),
             ModalAction::SubmitNetwork => self.submit_network(),
             ModalAction::OpenNetworkConnect => self.open_network_connect(),
             ModalAction::ClearMarks => {
@@ -5822,6 +5974,42 @@ impl SpearmintApp {
         }
         self.modal = None;
         self.show_toast(format!("{count} 件をマークしました"), false);
+    }
+
+    fn submit_file_mask(&mut self) {
+        let Some((side, input)) = self.modal.as_ref().and_then(|m| match m {
+            Modal::FileMask { side, input, .. } => Some((*side, input.clone())),
+            _ => None,
+        }) else {
+            return;
+        };
+        match file_mask_from_input(&input) {
+            Ok(mask) => {
+                let show_hidden = self.show_hidden;
+                self.pane_mut(side).set_file_mask(mask, show_hidden);
+                self.modal = None;
+                self.save_settings();
+            }
+            Err(err) => {
+                if let Some(Modal::FileMask { error, focus, .. }) = self.modal.as_mut() {
+                    *error = Some(err);
+                    *focus = true;
+                }
+            }
+        }
+    }
+
+    fn clear_file_mask(&mut self) {
+        let Some(side) = self.modal.as_ref().and_then(|m| match m {
+            Modal::FileMask { side, .. } => Some(*side),
+            _ => None,
+        }) else {
+            return;
+        };
+        let show_hidden = self.show_hidden;
+        self.pane_mut(side)
+            .set_file_mask(FileMask::default(), show_hidden);
+        self.modal = None;
     }
 
     fn save_editor(&mut self) {
@@ -6301,6 +6489,12 @@ impl SpearmintApp {
                             error,
                             focus,
                         } => draw_pattern(ui, &p, input, focus, error, &mut action),
+                        Modal::FileMask {
+                            input,
+                            error,
+                            focus,
+                            ..
+                        } => draw_file_mask(ui, &p, input, focus, error, &mut action),
                         Modal::ArchiveCreate {
                             format,
                             name,
@@ -6454,6 +6648,7 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 10] = [
         &[
             ("C / M", "反対側へコピー / 移動"),
             ("O", "カレントペインを反対側ペインのフォルダへ移動"),
+            (":", "カレントペインのファイルマスク（空欄・*・*.* で解除）"),
             ("X", "カーソル位置の項目に任意のコマンドを実行（%f / %n）"),
             ("Shift+X", "カレントフォルダでシェルを開く"),
             ("P", "選択項目を ZIP / 7z に圧縮"),
@@ -7577,6 +7772,71 @@ fn draw_pattern(
             }
             if dialog_button(ui, "全解除", BtnKind::Normal, p) {
                 *action = Some(ModalAction::ClearMarks);
+            }
+            if dialog_button(ui, "キャンセル", BtnKind::Normal, p) {
+                *action = Some(ModalAction::Close);
+            }
+        });
+    });
+}
+
+fn draw_file_mask(
+    ui: &mut Ui,
+    p: &Palette,
+    input: &mut String,
+    focus: &mut bool,
+    error: &Option<String>,
+    action: &mut Option<ModalAction>,
+) {
+    ui.label(
+        RichText::new("このペインに表示するファイル名のパターン（カンマ区切り）")
+            .font(body_font(12.0))
+            .color(p.text_muted),
+    );
+    ui.add_space(6.0);
+    let mut output = TextEdit::singleline(input)
+        .id(Id::unique("modal-file-mask-input"))
+        .font(mono_font(14.0))
+        .desired_width(f32::INFINITY)
+        .margin(Margin::symmetric(10, 9))
+        .hint_text("例: *.pdf, *.png ・ 空欄で解除")
+        .show(ui);
+    if *focus {
+        focus_text_edit(&mut output, ui, true);
+        *focus = false;
+    }
+    if let Some(err) = error {
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(err.as_str())
+                .font(body_font(12.0))
+                .color(p.danger),
+        );
+    }
+    ui.add_space(8.0);
+    ui.label(
+        RichText::new("空欄・*・*.* ですべて表示。フォルダは常に表示されます。")
+            .font(body_font(11.0))
+            .color(p.text_muted),
+    );
+    ui.label(
+        RichText::new("* は任意の文字列、? は 1 文字。大文字・小文字は区別しません。")
+            .font(body_font(11.0))
+            .color(p.text_muted),
+    );
+    ui.label(
+        RichText::new("このマスクはこのペインだけに適用され、フォルダを移動しても保持されます。")
+            .font(body_font(11.0))
+            .color(p.text_muted),
+    );
+    ui.add_space(14.0);
+    ui.horizontal(|ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if dialog_button(ui, "適用", BtnKind::Primary, p) {
+                *action = Some(ModalAction::SubmitFileMask);
+            }
+            if dialog_button(ui, "すべて表示", BtnKind::Normal, p) {
+                *action = Some(ModalAction::ClearFileMask);
             }
             if dialog_button(ui, "キャンセル", BtnKind::Normal, p) {
                 *action = Some(ModalAction::Close);
@@ -8930,6 +9190,38 @@ mod tests {
         assert!(glob_match_ci("2026*", "2026-12-25.md"));
         assert!(!glob_match_ci("*.png", "image.jpg"));
         assert!(glob_match_ci("a*b*c", "aXXbYYc"));
+    }
+
+    #[test]
+    fn file_mask_parses_patterns_and_clear_values() {
+        assert!(file_mask_from_input("").unwrap().is_all());
+        assert!(file_mask_from_input("  *  ").unwrap().is_all());
+        assert!(file_mask_from_input("*.*").unwrap().is_all());
+        assert!(file_mask_from_input("*.pdf, *").unwrap().is_all());
+        assert!(file_mask_from_input(",").is_err());
+        let mask = file_mask_from_input("*.PDF, README*").unwrap();
+        assert!(mask.matches("report.pdf"));
+        assert!(mask.matches("README.md"));
+        assert!(!mask.matches("notes.txt"));
+        assert_eq!(mask.raw, "*.PDF, README*");
+    }
+
+    #[test]
+    fn file_mask_hides_files_but_keeps_folders_and_parent() {
+        let mut pane = Pane::new(PathBuf::from("/tmp/root"), SortSpec::default());
+        pane.parent = Some(PathBuf::from("/tmp"));
+        pane.entries = vec![
+            test_entry("docs", EntryKind::Directory, "/tmp/root/docs"),
+            test_entry("notes.txt", EntryKind::File, "/tmp/root/notes.txt"),
+            test_entry("report.pdf", EntryKind::File, "/tmp/root/report.pdf"),
+        ];
+        pane.mask = file_mask_from_input("*.pdf").unwrap();
+        let rows = pane.visible_rows(true);
+        let names: Vec<&str> = rows.iter().map(|entry| entry.name.as_str()).collect();
+        assert!(names.contains(&".."));
+        assert!(names.contains(&"docs"));
+        assert!(names.contains(&"report.pdf"));
+        assert!(!names.contains(&"notes.txt"));
     }
 
     #[test]
