@@ -665,10 +665,38 @@ struct AudioPlayback {
     queue: Vec<PathBuf>,
     queue_index: usize,
     player: String,
+    /// Start instant of the current running segment.
     started: Instant,
+    /// Playback position at the start of the current running segment.
+    position_base: Duration,
+    /// Frozen playback position while paused; no player process runs then.
+    paused_at: Option<Duration>,
+    cancel: Arc<AtomicBool>,
+    fade_out: Option<Arc<AtomicBool>>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl AudioPlayback {
+    fn position(&self) -> Duration {
+        audio_playback_position(self.position_base, self.started.elapsed(), self.paused_at)
+    }
+
+    fn is_paused(&self) -> bool {
+        self.paused_at.is_some()
+    }
+}
+
+struct AudioProcess {
+    id: u64,
+    player: String,
     cancel: Arc<AtomicBool>,
     fade_out: Option<Arc<AtomicBool>>,
     handle: thread::JoinHandle<()>,
+}
+
+enum AudioBackendStart {
+    Managed(AudioProcess),
+    Detached { player: String },
 }
 
 enum ThumbnailState {
@@ -888,6 +916,7 @@ enum ModalAction {
     StopAudio,
     GotoPlayingTrack,
     ToggleAudioLoop,
+    ToggleAudioPause,
     ClearMarks,
     EditorSave,
     EditorDiscard,
@@ -2998,6 +3027,57 @@ impl SpearmintApp {
         }
     }
 
+    fn spawn_audio_backend(
+        &mut self,
+        path: &Path,
+        duration: Option<Duration>,
+        fade_in: bool,
+        fade_out: bool,
+        start_at: Duration,
+    ) -> Result<AudioBackendStart, String> {
+        match plugin::start_audio_from(path, duration, fade_in, fade_out, start_at) {
+            Ok(plugin::AudioStart::Managed(audio)) => {
+                let plugin::ManagedAudio {
+                    player,
+                    child,
+                    fade_out,
+                } = audio;
+                let id = self.next_job_id;
+                self.next_job_id += 1;
+                let cancel = Arc::new(AtomicBool::new(false));
+                let worker_cancel = cancel.clone();
+                let tx = self.tx.clone();
+                let ctx = self.ctx.clone();
+                let handle = thread::spawn(move || {
+                    let result = plugin::wait_audio(child, &worker_cancel);
+                    let _ = tx.send(AppEvent::AudioDone { id, result });
+                    ctx.request_repaint();
+                });
+                let wake_cancel = cancel.clone();
+                let wake_ctx = self.ctx.clone();
+                thread::spawn(move || {
+                    while !wake_cancel.load(Ordering::Relaxed) {
+                        if !wake_ctx.input(|input| input.viewport().focused.unwrap_or(false)) {
+                            wake_ctx.request_repaint();
+                        }
+                        thread::sleep(Duration::from_millis(150));
+                    }
+                });
+                Ok(AudioBackendStart::Managed(AudioProcess {
+                    id,
+                    player,
+                    cancel,
+                    fade_out,
+                    handle,
+                }))
+            }
+            Ok(plugin::AudioStart::Detached { player }) => {
+                Ok(AudioBackendStart::Detached { player })
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     fn start_audio_at(
         &mut self,
         path: PathBuf,
@@ -3025,28 +3105,12 @@ impl SpearmintApp {
                 .iter()
                 .skip(queue_index.saturating_add(1))
                 .any(|candidate| candidate.is_file());
-        match plugin::start_audio(&path, duration, fade_in, fade_out) {
-            Ok(plugin::AudioStart::Managed(audio)) => {
-                let plugin::ManagedAudio {
-                    player,
-                    child,
-                    fade_out,
-                } = audio;
+        match self.spawn_audio_backend(&path, duration, fade_in, fade_out, Duration::ZERO) {
+            Ok(AudioBackendStart::Managed(process)) => {
                 let _ = self.stop_audio_playback();
-                let id = self.next_job_id;
-                self.next_job_id += 1;
-                let cancel = Arc::new(AtomicBool::new(false));
-                let worker_cancel = cancel.clone();
-                let tx = self.tx.clone();
-                let ctx = self.ctx.clone();
-                let handle = thread::spawn(move || {
-                    let result = plugin::wait_audio(child, &worker_cancel);
-                    let _ = tx.send(AppEvent::AudioDone { id, result });
-                    ctx.request_repaint();
-                });
-                let wake_cancel = cancel.clone();
+                let player = process.player.clone();
                 self.audio_playback = Some(AudioPlayback {
-                    id,
+                    id: process.id,
                     title,
                     artist,
                     duration,
@@ -3055,27 +3119,22 @@ impl SpearmintApp {
                     queue_index,
                     player: player.clone(),
                     started: Instant::now(),
-                    cancel,
-                    fade_out,
-                    handle,
-                });
-                let wake_ctx = self.ctx.clone();
-                thread::spawn(move || {
-                    while !wake_cancel.load(Ordering::Relaxed) {
-                        if !wake_ctx.input(|input| input.viewport().focused.unwrap_or(false)) {
-                            wake_ctx.request_repaint();
-                        }
-                        thread::sleep(Duration::from_millis(150));
-                    }
+                    position_base: Duration::ZERO,
+                    paused_at: None,
+                    cancel: process.cancel,
+                    fade_out: process.fade_out,
+                    handle: Some(process.handle),
                 });
                 if announce {
                     self.show_toast(
-                        format!("再生中: {display_title}（{player}） ・ 停止は Shift+P"),
+                        format!(
+                            "再生中: {display_title}（{player}） ・ 停止は Shift+P / 一時停止は Shift+P → Space"
+                        ),
                         false,
                     );
                 }
             }
-            Ok(plugin::AudioStart::Detached { player }) => {
+            Ok(AudioBackendStart::Detached { player }) => {
                 let _ = self.stop_audio_playback();
                 if announce {
                     self.show_toast(
@@ -3088,30 +3147,111 @@ impl SpearmintApp {
         }
     }
 
+    fn toggle_audio_pause(&mut self) {
+        let Some((paused, can_pause)) = self.audio_playback.as_ref().map(|playback| {
+            (
+                playback.is_paused(),
+                plugin::audio_player_supports_pause(&playback.player),
+            )
+        }) else {
+            return;
+        };
+        if !can_pause {
+            self.show_toast("この音声プレーヤーは一時停止・再開に対応していません", true);
+            return;
+        }
+        if paused {
+            self.resume_audio_playback();
+            return;
+        }
+        let new_id = self.next_job_id;
+        self.next_job_id += 1;
+        let Some(playback) = self.audio_playback.as_mut() else {
+            return;
+        };
+        let raw_position = playback.position();
+        let position = playback
+            .duration
+            .map_or(raw_position, |duration| raw_position.min(duration));
+        playback.paused_at = Some(position);
+        playback.position_base = position;
+        playback.cancel.store(true, Ordering::Relaxed);
+        if let Some(handle) = playback.handle.take() {
+            let _ = handle.join();
+        }
+        playback.fade_out = None;
+        // The cancelled worker may still deliver AudioDone for the old id.
+        // A fresh id keeps that stale completion from touching paused state.
+        playback.id = new_id;
+        self.ctx.request_repaint();
+    }
+
+    fn resume_audio_playback(&mut self) {
+        let (path, duration, position, fade_out) = {
+            let Some(playback) = self.audio_playback.as_ref() else {
+                return;
+            };
+            let Some(position) = playback.paused_at else {
+                return;
+            };
+            let fade_out = self.audio_loop_one
+                || playback
+                    .queue
+                    .iter()
+                    .skip(playback.queue_index.saturating_add(1))
+                    .any(|candidate| candidate.is_file());
+            (playback.path.clone(), playback.duration, position, fade_out)
+        };
+        match self.spawn_audio_backend(&path, duration, true, fade_out, position) {
+            Ok(AudioBackendStart::Managed(process)) => {
+                if let Some(playback) = self.audio_playback.as_mut() {
+                    playback.id = process.id;
+                    playback.player = process.player;
+                    playback.cancel = process.cancel;
+                    playback.fade_out = process.fade_out;
+                    playback.handle = Some(process.handle);
+                    playback.position_base = position;
+                    playback.started = Instant::now();
+                    playback.paused_at = None;
+                }
+                self.ctx.request_repaint();
+            }
+            Ok(AudioBackendStart::Detached { .. }) => {
+                self.show_toast("このプレーヤーは一時停止から再開できません", true);
+            }
+            Err(err) => self.show_toast(format!("再開できません: {err}"), true),
+        }
+    }
+
     fn stop_audio_playback(&mut self) -> bool {
-        let Some(playback) = self.audio_playback.take() else {
+        let Some(mut playback) = self.audio_playback.take() else {
             return false;
         };
         playback.cancel.store(true, Ordering::Relaxed);
-        let _ = playback.handle.join();
+        if let Some(handle) = playback.handle.take() {
+            let _ = handle.join();
+        }
         true
     }
 
     fn fade_audio_before_exit(&mut self) {
-        let Some(playback) = self.audio_playback.take() else {
+        let Some(mut playback) = self.audio_playback.take() else {
+            return;
+        };
+        let Some(handle) = playback.handle.take() else {
             return;
         };
         if let Some(fade_out) = &playback.fade_out {
             fade_out.store(true, Ordering::Relaxed);
             let deadline = Instant::now() + Duration::from_millis(2500);
-            while !playback.handle.is_finished() && Instant::now() < deadline {
+            while !handle.is_finished() && Instant::now() < deadline {
                 thread::sleep(Duration::from_millis(5));
             }
         }
-        if !playback.handle.is_finished() {
+        if !handle.is_finished() {
             playback.cancel.store(true, Ordering::Relaxed);
         }
-        let _ = playback.handle.join();
+        let _ = handle.join();
     }
 
     fn handle_audio_done(&mut self, id: u64, result: Result<bool, String>) {
@@ -3122,8 +3262,11 @@ impl SpearmintApp {
         {
             return;
         }
-        let playback = self.audio_playback.take().expect("checked above");
+        let mut playback = self.audio_playback.take().expect("checked above");
         playback.cancel.store(true, Ordering::Relaxed);
+        if let Some(handle) = playback.handle.take() {
+            let _ = handle.join();
+        }
         match result {
             Ok(false) => {
                 if self.audio_loop_one {
@@ -5884,6 +6027,10 @@ impl SpearmintApp {
                         action = Some(ModalAction::ReloadPlugins);
                     } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::L)) {
                         action = Some(ModalAction::ToggleAudioLoop);
+                    } else if has_audio
+                        && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Space))
+                    {
+                        action = Some(ModalAction::ToggleAudioPause);
                     } else if has_audio && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::H))
                     {
                         action = Some(ModalAction::GotoPlayingTrack);
@@ -6901,6 +7048,14 @@ fn format_playback_position(elapsed: Duration, duration: Option<Duration>) -> St
     )
 }
 
+fn audio_playback_position(
+    base: Duration,
+    segment_elapsed: Duration,
+    paused_at: Option<Duration>,
+) -> Duration {
+    paused_at.unwrap_or_else(|| base.saturating_add(segment_elapsed))
+}
+
 fn clamp_video_position(position: Duration, duration: Option<Duration>) -> Duration {
     duration
         .map(|duration| position.min(duration))
@@ -7064,11 +7219,16 @@ fn draw_playback_bar(ui: &mut Ui, p: &Palette, playback: &AudioPlayback, loop_on
     let height = ui.available_height().max(16.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     let painter = ui.painter().with_clip_rect(rect);
-    let prefix = "♪ 再生中";
+    let paused = playback.is_paused();
+    let prefix = if paused {
+        "♪ 一時停止中"
+    } else {
+        "♪ 再生中"
+    };
     let prefix_font = body_font(11.5);
     let title_font = body_font(12.0);
     let suffix_font = body_font(11.0);
-    let position = format_playback_position(playback.started.elapsed(), playback.duration);
+    let position = format_playback_position(playback.position(), playback.duration);
     let suffix = format!("{position} ・ {} ・ 停止: Shift+P", playback.player);
     let prefix_w = text_width(ui, prefix, &prefix_font);
     let suffix_w = text_width(ui, &suffix, &suffix_font);
@@ -7089,13 +7249,13 @@ fn draw_playback_bar(ui: &mut Ui, p: &Palette, playback: &AudioPlayback, loop_on
         Align2::LEFT_CENTER,
         prefix,
         prefix_font,
-        p.accent,
+        if paused { p.mark } else { p.accent },
     );
     if loop_one {
         draw_loop_indicator(
             &painter,
             Pos2::new(rect.left() + prefix_w + 8.0 + 5.5, rect.center().y),
-            p.accent,
+            if paused { p.mark } else { p.accent },
         );
     }
     if !title.is_empty() {
@@ -8255,6 +8415,7 @@ impl SpearmintApp {
             }
             ModalAction::GotoPlayingTrack => self.goto_playing_track(),
             ModalAction::ToggleAudioLoop => self.toggle_audio_loop(),
+            ModalAction::ToggleAudioPause => self.toggle_audio_pause(),
             ModalAction::ClearMarks => {
                 self.pane_mut(self.active).clear_marks();
                 self.modal = None;
@@ -8923,6 +9084,7 @@ impl SpearmintApp {
             (
                 audio_display_title(&playback.title, &playback.artist),
                 playback.player.clone(),
+                playback.is_paused(),
             )
         });
         let audio_backends = plugin::audio_backend_summary();
@@ -9222,7 +9384,7 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 11] = [
             ("Shift+X", "カレントフォルダでシェルを開く"),
             (
                 "Shift+P",
-                "プラグイン一覧（R 再読込 / L 1曲ループ / H 曲へ / S 停止）",
+                "プラグイン一覧（R 再読込 / L 1曲ループ / Space 一時停止・再開 / H 曲へ / S 停止）",
             ),
             ("P", "選択項目を ZIP / 7z に圧縮"),
             ("R", "名前を変更"),
@@ -12216,7 +12378,7 @@ fn draw_plugins(
     ui: &mut Ui,
     p: &Palette,
     store: &plugin::PluginStore,
-    audio_playing: Option<&(String, String)>,
+    audio_playing: Option<&(String, String, bool)>,
     loop_one: bool,
     audio_backends: &str,
     max_content_h: f32,
@@ -12250,13 +12412,21 @@ fn draw_plugins(
         .font(body_font(11.0))
         .color(p.text_muted),
     );
-    if let Some((name, player)) = audio_playing {
+    if let Some((name, player, paused)) = audio_playing {
+        let paused = *paused;
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new(format!("♪ 再生中: {name}（{player}）"))
-                    .font(body_font(12.0))
-                    .color(p.accent),
+                RichText::new(format!(
+                    "{}: {name}（{player}）",
+                    if paused {
+                        "♪ 一時停止中"
+                    } else {
+                        "♪ 再生中"
+                    }
+                ))
+                .font(body_font(12.0))
+                .color(if paused { p.mark } else { p.accent }),
             );
         });
     }
@@ -12358,7 +12528,7 @@ fn draw_plugins(
     });
     ui.add_space(10.0);
     let hint = if audio_playing.is_some() {
-        "R: 再読み込み ・ L: 1曲ループ ・ H: 再生中の曲へ ・ S: 再生停止 ・ Enter / Esc: 閉じる"
+        "R: 再読み込み ・ L: 1曲ループ ・ Space: 一時停止 / 再開 ・ H: 再生中の曲へ ・ S: 停止 ・ Enter / Esc: 閉じる"
     } else {
         "R: 再読み込み ・ L: 1曲ループ ・ Enter / Esc: 閉じる"
     };
@@ -12395,6 +12565,20 @@ fn draw_plugins(
                 p,
             ) {
                 *action = Some(ModalAction::ToggleAudioLoop);
+            }
+            if audio_playing.is_some()
+                && dialog_button(
+                    ui,
+                    if audio_playing.is_some_and(|(_, _, paused)| *paused) {
+                        "再開"
+                    } else {
+                        "一時停止"
+                    },
+                    BtnKind::Primary,
+                    p,
+                )
+            {
+                *action = Some(ModalAction::ToggleAudioPause);
             }
             if audio_playing.is_some() && dialog_button(ui, "停止", BtnKind::Normal, p) {
                 *action = Some(ModalAction::StopAudio);
@@ -12763,6 +12947,31 @@ mod tests {
         assert_eq!(audio_display_title("Song", "Artist"), "Artist - Song");
         assert_eq!(audio_display_title("Song", ""), "Song");
         assert_eq!(audio_display_title("Song", "  "), "Song");
+    }
+
+    #[test]
+    fn audio_position_advances_by_segment_and_freezes_while_paused() {
+        let base = Duration::from_secs(3);
+        assert_eq!(
+            audio_playback_position(base, Duration::from_millis(1500), None),
+            Duration::from_millis(4500)
+        );
+        assert_eq!(
+            audio_playback_position(
+                Duration::from_secs(5),
+                Duration::from_secs(99),
+                Some(Duration::from_secs(5))
+            ),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            audio_playback_position(
+                Duration::from_millis(4500),
+                Duration::from_millis(500),
+                Some(Duration::from_millis(4500))
+            ),
+            Duration::from_millis(4500)
+        );
     }
 
     #[test]

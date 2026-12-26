@@ -658,16 +658,6 @@ fn start_ffplay_stream(
     }))
 }
 
-/// Spawn the best available player for `path`.
-pub fn start_audio(
-    path: &Path,
-    duration: Option<Duration>,
-    fade_in: bool,
-    fade_out: bool,
-) -> Result<AudioStart, String> {
-    start_audio_from(path, duration, fade_in, fade_out, Duration::ZERO)
-}
-
 /// Spawn the best available player starting at `start_at`. Seeking is exact
 /// for the ffplay + ffmpeg PCM pipeline; players that cannot seek are skipped
 /// when `start_at` is non-zero so audio never restarts from the beginning.
@@ -679,10 +669,16 @@ pub fn start_audio_from(
     start_at: Duration,
 ) -> Result<AudioStart, String> {
     let ext = extension_lower(path).unwrap_or_default();
-    if start_at.is_zero() && is_tracker_extension(&ext) {
+    if is_tracker_extension(&ext) {
         if let Some(openmpt) = find_program("openmpt123") {
             let mut command = Command::new(openmpt);
-            command.arg("--batch").arg("--quiet").arg("--").arg(path);
+            command.arg("--batch").arg("--quiet");
+            if !start_at.is_zero() {
+                command
+                    .arg("--seek")
+                    .arg(format!("{:.3}", start_at.as_secs_f64()));
+            }
+            command.arg("--").arg(path);
             return spawn_managed(command, "openmpt123", path);
         }
     }
@@ -704,7 +700,8 @@ pub fn start_audio_from(
                 .arg("-ss")
                 .arg(format!("{:.3}", start_at.as_secs_f64()));
         }
-        if let Some(filter) = audio_fade_filter(duration, fade_in, fade_out) {
+        let remaining = duration.map(|duration| duration.saturating_sub(start_at));
+        if let Some(filter) = audio_fade_filter(remaining, fade_in, fade_out) {
             command.arg("-af").arg(filter);
         }
         command.arg(path);
@@ -742,7 +739,7 @@ pub fn start_audio_from(
         return spawn_managed(command, "VLC", path);
     }
     if !start_at.is_zero() {
-        return Err("シーク後の音声再生には ffplay / mpv / VLC が必要です".to_owned());
+        return Err("シーク・一時停止後の音声再生には ffplay / mpv / VLC が必要です".to_owned());
     }
     #[cfg(target_os = "linux")]
     {
@@ -767,6 +764,13 @@ pub fn start_audio_from(
     {
         Err(audio_missing_message(&ext))
     }
+}
+
+/// Whether a managed backend can be paused and resumed from an offset. The
+/// ffplay pipeline and openmpt123/mpv/VLC accept an explicit start position;
+/// afplay, mpg123 and detached OS associations cannot.
+pub fn audio_player_supports_pause(player: &str) -> bool {
+    matches!(player, "ffplay" | "openmpt123" | "mpv" | "VLC")
 }
 
 /// Best-effort metadata read through FFprobe. Missing fields stay `None`, so
@@ -1546,6 +1550,16 @@ mod tests {
             audio_fade_filter(Some(Duration::from_millis(200)), true, true).as_deref(),
             Some("afade=t=in:st=0:d=0.200,afade=t=out:st=0.000:d=0.200")
         );
+    }
+
+    #[test]
+    fn pause_support_matches_backends_that_can_restart_at_an_offset() {
+        for player in ["ffplay", "openmpt123", "mpv", "VLC"] {
+            assert!(audio_player_supports_pause(player), "{player}");
+        }
+        for player in ["afplay", "mpg123", "既定のアプリ"] {
+            assert!(!audio_player_supports_pause(player), "{player}");
+        }
     }
 
     #[test]
