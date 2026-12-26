@@ -2810,6 +2810,8 @@ impl SpearmintApp {
         announce: bool,
     ) {
         let metadata = plugin::read_audio_metadata(&path);
+        // Tracker files prefer the title reported by openmpt123 --info;
+        // the file name is only a fallback when no metadata title exists.
         let title = metadata
             .as_ref()
             .and_then(|metadata| metadata.title.clone())

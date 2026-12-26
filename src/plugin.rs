@@ -779,22 +779,29 @@ pub struct AudioMetadata {
 }
 
 pub fn read_audio_metadata(path: &Path) -> Option<AudioMetadata> {
-    let mut metadata = read_ffprobe_metadata(path).unwrap_or(AudioMetadata {
+    let tracker = extension_lower(path).is_some_and(|ext| is_tracker_extension(&ext));
+    let mut metadata = if tracker {
+        read_openmpt_metadata(path)
+    } else {
+        None
+    }
+    .unwrap_or(AudioMetadata {
         title: None,
         artist: None,
         duration: None,
     });
-    let tracker = extension_lower(path).is_some_and(|ext| is_tracker_extension(&ext));
-    if tracker {
-        if let Some(openmpt) = read_openmpt_metadata(path) {
-            if openmpt.title.is_some() {
-                metadata.title = openmpt.title;
+    // OpenMPT is authoritative for tracker metadata (especially the title).
+    // Only ask ffprobe for fields that openmpt123 could not provide.
+    if metadata.title.is_none() || metadata.duration.is_none() {
+        if let Some(probe) = read_ffprobe_metadata(path) {
+            if metadata.title.is_none() {
+                metadata.title = probe.title;
             }
-            if openmpt.artist.is_some() {
-                metadata.artist = openmpt.artist;
+            if metadata.artist.is_none() {
+                metadata.artist = probe.artist;
             }
-            if openmpt.duration.is_some() {
-                metadata.duration = openmpt.duration;
+            if metadata.duration.is_none() {
+                metadata.duration = probe.duration;
             }
         }
     }
@@ -833,30 +840,95 @@ fn read_ffprobe_metadata(path: &Path) -> Option<AudioMetadata> {
 
 fn read_openmpt_metadata(path: &Path) -> Option<AudioMetadata> {
     let openmpt = find_program("openmpt123")?;
-    let output = Command::new(openmpt)
-        .args([
-            "--info",
-            "--banner",
-            "0",
-            "--no-message",
-            "--no-progress",
-            "--no-meters",
-            "--",
-        ])
-        .arg(path)
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    parse_openmpt_info(&stdout).or_else(|| {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        parse_openmpt_info(&stderr)
+    read_openmpt_metadata_with(&openmpt, path)
+}
+
+fn read_openmpt_metadata_with(openmpt: &Path, path: &Path) -> Option<AudioMetadata> {
+    let run = |arguments: &[&str]| -> Option<AudioMetadata> {
+        let output = Command::new(openmpt)
+            .args(arguments)
+            .arg("--")
+            .arg(path)
+            .output()
+            .ok()?;
+        // Some wrappers/older builds print useful info even when returning a
+        // non-zero status, so trust the parsed metadata rather than the code.
+        parse_openmpt_output(&output.stdout, &output.stderr)
+    };
+    run(&[
+        "--info",
+        "--banner",
+        "0",
+        "--no-message",
+        "--no-progress",
+        "--no-meters",
+    ])
+    .or_else(|| {
+        // Older openmpt123 versions can reject one of the suppression flags.
+        // Plain --info still prints the metadata (banner lines are ignored).
+        run(&["--info"])
     })
 }
 
+fn parse_openmpt_output(stdout: &[u8], stderr: &[u8]) -> Option<AudioMetadata> {
+    let mut text = String::from_utf8_lossy(stdout).into_owned();
+    text.push('\n');
+    text.push_str(&String::from_utf8_lossy(stderr));
+    parse_openmpt_info(&text)
+}
+
+/// Remove ANSI/VT control sequences and carriage returns from captured CLI
+/// output while keeping UTF-8 text intact.
+fn strip_terminal_sequences(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut output = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == 0x1b {
+            index += 1;
+            if index >= bytes.len() {
+                break;
+            }
+            if bytes[index] == b'[' {
+                // CSI: parameters/intermediates followed by a final byte.
+                index += 1;
+                while index < bytes.len() {
+                    let byte = bytes[index];
+                    index += 1;
+                    if (0x40..=0x7e).contains(&byte) {
+                        break;
+                    }
+                }
+            } else if bytes[index] == b']' {
+                // OSC: terminated by BEL or ST (ESC \).
+                index += 1;
+                while index < bytes.len() {
+                    if bytes[index] == 0x07 {
+                        index += 1;
+                        break;
+                    }
+                    if bytes[index] == 0x1b && index + 1 < bytes.len() && bytes[index + 1] == b'\\'
+                    {
+                        index += 2;
+                        break;
+                    }
+                    index += 1;
+                }
+            } else {
+                index += 1;
+            }
+        } else {
+            if bytes[index] != b'\r' {
+                output.push(bytes[index]);
+            }
+            index += 1;
+        }
+    }
+    String::from_utf8(output).unwrap_or_else(|_| text.replace('\r', ""))
+}
+
 fn parse_openmpt_info(text: &str) -> Option<AudioMetadata> {
+    let text = strip_terminal_sequences(text);
     let mut title = None;
     let mut artist = None;
     let mut duration = None;
@@ -1380,6 +1452,47 @@ mod tests {
         assert_eq!(long.duration, Some(Duration::from_secs_f64(3723.5)));
 
         assert!(parse_openmpt_info("Title......: untitled\nDuration...: 00:00.000\n").is_none());
+    }
+
+    #[test]
+    fn openmpt_info_parses_ansi_combined_streams_and_colons_in_title() {
+        let stdout = b"\x1b[32mTitle......\x1b[0m: Cafe: Remix\r\n";
+        let stderr = b"\x1b[1mArtist.....:\x1b[0m Module Artist\nDuration...: 1:02:03.500\n";
+        let metadata = parse_openmpt_output(stdout, stderr).expect("combined OpenMPT info");
+        assert_eq!(metadata.title.as_deref(), Some("Cafe: Remix"));
+        assert_eq!(metadata.artist.as_deref(), Some("Module Artist"));
+        assert_eq!(metadata.duration, Some(Duration::from_secs_f64(3723.5)));
+        assert_eq!(
+            strip_terminal_sequences("a\x1b]0;window title\x07b\r\n"),
+            "ab\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn openmpt_info_retries_without_unsupported_suppression_flags() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = test_dir("openmpt-retry");
+        let script = dir.join("openmpt123");
+        fs::write(
+            &script,
+            "#!/bin/sh\n\
+             case \" $* \" in *\" --no-meters \"*) exit 2;; esac\n\
+             printf 'Title......: Retry Title\\nDuration...: 00:01.500\\n'\n\
+             printf 'Artist.....: Retry Artist\\n' >&2\n\
+             exit 3\n",
+        )
+        .unwrap();
+        let mut permissions = fs::metadata(&script).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&script, permissions).unwrap();
+        let metadata = read_openmpt_metadata_with(&script, Path::new("song.mod"))
+            .expect("fallback OpenMPT invocation");
+        assert_eq!(metadata.title.as_deref(), Some("Retry Title"));
+        assert_eq!(metadata.artist.as_deref(), Some("Retry Artist"));
+        assert_eq!(metadata.duration, Some(Duration::from_millis(1500)));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
