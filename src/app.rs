@@ -556,6 +556,7 @@ struct AudioPlayback {
     player: String,
     started: Instant,
     cancel: Arc<AtomicBool>,
+    fade_out: Option<Arc<AtomicBool>>,
     handle: thread::JoinHandle<()>,
 }
 
@@ -2722,7 +2723,11 @@ impl SpearmintApp {
                 .any(|candidate| candidate.is_file());
         match plugin::start_audio(&path, duration, fade_in, fade_out) {
             Ok(plugin::AudioStart::Managed(audio)) => {
-                let plugin::ManagedAudio { player, child } = audio;
+                let plugin::ManagedAudio {
+                    player,
+                    child,
+                    fade_out,
+                } = audio;
                 let _ = self.stop_audio_playback();
                 let id = self.next_job_id;
                 self.next_job_id += 1;
@@ -2747,6 +2752,7 @@ impl SpearmintApp {
                     player: player.clone(),
                     started: Instant::now(),
                     cancel,
+                    fade_out,
                     handle,
                 });
                 let wake_ctx = self.ctx.clone();
@@ -2785,6 +2791,23 @@ impl SpearmintApp {
         playback.cancel.store(true, Ordering::Relaxed);
         let _ = playback.handle.join();
         true
+    }
+
+    fn fade_audio_before_exit(&mut self) {
+        let Some(playback) = self.audio_playback.take() else {
+            return;
+        };
+        if let Some(fade_out) = &playback.fade_out {
+            fade_out.store(true, Ordering::Relaxed);
+            let deadline = Instant::now() + Duration::from_millis(2500);
+            while !playback.handle.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        if !playback.handle.is_finished() {
+            playback.cancel.store(true, Ordering::Relaxed);
+        }
+        let _ = playback.handle.join();
     }
 
     fn handle_audio_done(&mut self, id: u64, result: Result<bool, String>) {
@@ -4458,9 +4481,7 @@ impl eframe::App for SpearmintApp {
                 }
                 ctx.request_repaint();
             } else {
-                if self.audio_playback.is_some() {
-                    self.stop_audio_playback();
-                }
+                self.fade_audio_before_exit();
                 self.save_settings();
             }
         }

@@ -8,10 +8,11 @@
 use std::collections::HashSet;
 use std::env;
 use std::fs;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -352,6 +353,8 @@ pub fn launch_plugin(plugin: &Plugin, target: &Path) -> Result<(), String> {
 pub struct ManagedAudio {
     pub player: String,
     pub child: Child,
+    /// Set to fade the remaining PCM stream to silence over 0.1 seconds.
+    pub fade_out: Option<Arc<AtomicBool>>,
 }
 
 #[allow(dead_code)] // `Detached` is constructed only on Windows
@@ -451,6 +454,7 @@ fn spawn_managed(mut command: Command, player: &str, path: &Path) -> Result<Audi
     Ok(AudioStart::Managed(ManagedAudio {
         player: player.to_owned(),
         child,
+        fade_out: None,
     }))
 }
 
@@ -484,6 +488,171 @@ fn audio_fade_filter(duration: Option<Duration>, fade_in: bool, fade_out: bool) 
     (!filters.is_empty()).then(|| filters.join(","))
 }
 
+const AUDIO_STREAM_RATE: u32 = 48_000;
+const AUDIO_STREAM_CHANNELS: usize = 2;
+const AUDIO_QUIT_FADE_SECS: f64 = 0.1;
+const AUDIO_STREAM_CHUNK_BYTES: usize = 8_192;
+
+fn audio_quit_fade_samples() -> usize {
+    (AUDIO_QUIT_FADE_SECS * AUDIO_STREAM_RATE as f64 * AUDIO_STREAM_CHANNELS as f64).round()
+        as usize
+}
+
+/// Scale the next `total_samples - *applied` samples down to silence with a
+/// linear envelope. Returns the number of processed bytes.
+fn apply_stream_fade(buffer: &mut [u8], total_samples: usize, applied: &mut usize) -> usize {
+    if total_samples == 0 {
+        return 0;
+    }
+    let mut processed = 0;
+    for sample in buffer.as_chunks_mut::<4>().0 {
+        if *applied >= total_samples {
+            break;
+        }
+        let value = f32::from_le_bytes(*sample);
+        let remaining = total_samples - *applied;
+        let gain = remaining.saturating_sub(1) as f32 / total_samples as f32;
+        *sample = (value * gain).to_le_bytes();
+        *applied += 1;
+        processed += 4;
+    }
+    processed
+}
+
+fn read_stream_chunk(reader: &mut impl Read, buffer: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0;
+    while filled < buffer.len() {
+        match reader.read(&mut buffer[filled..]) {
+            Ok(0) => break,
+            Ok(read) => filled += read,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(filled)
+}
+
+fn pump_ffplay_stream(mut source: impl Read, mut sink: impl Write, fade_out: &AtomicBool) {
+    let total_samples = audio_quit_fade_samples();
+    let mut applied = 0;
+    let mut fading = false;
+    let mut buffer = vec![0u8; AUDIO_STREAM_CHUNK_BYTES];
+    loop {
+        if !fading && fade_out.load(Ordering::Relaxed) {
+            fading = true;
+        }
+        let read = match read_stream_chunk(&mut source, &mut buffer) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(_) => break,
+        };
+        if !fading && fade_out.load(Ordering::Relaxed) {
+            fading = true;
+        }
+        if fading {
+            let usable = read - read % 4;
+            let written = apply_stream_fade(&mut buffer[..usable], total_samples, &mut applied);
+            if written > 0 && sink.write_all(&buffer[..written]).is_err() {
+                break;
+            }
+            if applied >= total_samples {
+                break;
+            }
+        } else if sink.write_all(&buffer[..read]).is_err() {
+            break;
+        }
+    }
+    drop(sink);
+}
+
+fn start_ffplay_stream(
+    ffplay: &Path,
+    ffmpeg: &Path,
+    path: &Path,
+    duration: Option<Duration>,
+    fade_in: bool,
+    fade_out: bool,
+) -> Result<AudioStart, String> {
+    let dir = path.parent();
+    let mut decoder = Command::new(ffmpeg);
+    decoder
+        .arg("-v")
+        .arg("error")
+        .arg("-nostdin")
+        .arg("-re")
+        .arg("-i")
+        .arg(path)
+        .arg("-vn")
+        .arg("-f")
+        .arg("f32le")
+        .arg("-ar")
+        .arg(AUDIO_STREAM_RATE.to_string())
+        .arg("-ch_layout")
+        .arg("stereo")
+        .arg("-");
+    if let Some(dir) = dir {
+        decoder.current_dir(dir);
+    }
+    decoder
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut decoder = decoder
+        .spawn()
+        .map_err(|err| format!("ffmpeg を起動できません: {err}"))?;
+
+    let mut player = Command::new(ffplay);
+    player
+        .arg("-nodisp")
+        .arg("-autoexit")
+        .arg("-hide_banner")
+        .arg("-loglevel")
+        .arg("error");
+    if let Some(filter) = audio_fade_filter(duration, fade_in, fade_out) {
+        player.arg("-af").arg(filter);
+    }
+    player
+        .arg("-f")
+        .arg("f32le")
+        .arg("-ar")
+        .arg(AUDIO_STREAM_RATE.to_string())
+        .arg("-ch_layout")
+        .arg("stereo")
+        .arg("-i")
+        .arg("-");
+    if let Some(dir) = dir {
+        player.current_dir(dir);
+    }
+    player
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = match player.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            let _ = decoder.kill();
+            let _ = decoder.wait();
+            return Err(format!("ffplay を起動できません: {err}"));
+        }
+    };
+    let source = decoder.stdout.take().expect("ffmpeg stdout is piped");
+    let sink = child.stdin.take().expect("ffplay stdin is piped");
+    let fade = Arc::new(AtomicBool::new(false));
+    let worker_fade = fade.clone();
+    thread::spawn(move || {
+        pump_ffplay_stream(source, sink, &worker_fade);
+        if !matches!(decoder.try_wait(), Ok(Some(_))) {
+            let _ = decoder.kill();
+            let _ = decoder.wait();
+        }
+    });
+    Ok(AudioStart::Managed(ManagedAudio {
+        player: "ffplay".to_owned(),
+        child,
+        fade_out: Some(fade),
+    }))
+}
+
 /// Spawn the best available player for `path`.
 pub fn start_audio(
     path: &Path,
@@ -500,6 +669,9 @@ pub fn start_audio(
         }
     }
     if let Some(ffplay) = find_program("ffplay") {
+        if let Some(ffmpeg) = find_program("ffmpeg") {
+            return start_ffplay_stream(&ffplay, &ffmpeg, path, duration, fade_in, fade_out);
+        }
         let mut command = Command::new(ffplay);
         command
             .arg("-nodisp")
@@ -1225,6 +1397,26 @@ mod tests {
             audio_fade_filter(Some(Duration::from_millis(200)), true, true).as_deref(),
             Some("afade=t=in:st=0:d=0.200,afade=t=out:st=0.000:d=0.200")
         );
+    }
+
+    #[test]
+    fn quit_fade_is_100ms_and_ramps_samples_to_silence() {
+        assert_eq!(audio_quit_fade_samples(), 9_600);
+        let mut buffer: Vec<u8> = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let mut applied = 0;
+        let written = apply_stream_fade(&mut buffer, 4, &mut applied);
+        assert_eq!(applied, 4);
+        assert_eq!(written, 16);
+        let values: Vec<f32> = buffer
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|sample| f32::from_le_bytes(*sample))
+            .collect();
+        assert_eq!(values, [0.75, 1.0, 0.75, 0.0, 5.0, 6.0]);
     }
 
     #[test]
