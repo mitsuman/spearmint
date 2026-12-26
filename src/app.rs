@@ -28,6 +28,10 @@ const ROW_H: f32 = 26.0;
 const TOPBAR_H: f32 = 50.0;
 const FNBAR_H: f32 = 40.0;
 const HEADER_H: f32 = 34.0;
+const HISTORY_LIMIT: usize = 256;
+const MENU_PAGE_ROWS: usize = 8;
+const HISTORY_SIDE_SCROLL_STEP: f32 = 24.0;
+const MENU_ROW_H: f32 = 44.0;
 const COL_H: f32 = 24.0;
 const FOOTER_H: f32 = 24.0;
 const PANE_GAP: f32 = 12.0;
@@ -191,7 +195,7 @@ impl MenuKind {
             MenuKind::Places => "ホーム・ルート・ボリュームを選んでください。",
             MenuKind::Favorites => "登録済みのフォルダを選んでください。",
             MenuKind::History => {
-                "最近開いたフォルダを選んでください。← / → で左右ペインの履歴を切り替えできます。"
+                "最近開いたフォルダを選んでください。a-z / 0-9 で絞り込み、← / → で左右の履歴を切替。"
             }
             MenuKind::Network => "マウント済みのネットワークの場所、または接続先を選んでください。",
         }
@@ -233,6 +237,14 @@ struct MenuModal {
     entries: Vec<MenuEntry>,
     selected: usize,
     active_side: Side,
+    /// Unfiltered history entries; `entries` holds the filtered view.
+    history_all: Vec<MenuEntry>,
+    history_filter: String,
+    side_scroll_accum: f32,
+    side_scroll_lock_until: Option<Instant>,
+    /// Last vertical scroll offset of the menu list, used to bring keyboard
+    /// selection into view without laying out off-screen rows.
+    scroll_y: f32,
     /// Current real folder (only for Favorites), and whether it is registered.
     current: Option<PathBuf>,
     current_registered: bool,
@@ -250,6 +262,11 @@ impl MenuModal {
             entries,
             selected: 0,
             active_side,
+            history_all: Vec::new(),
+            history_filter: String::new(),
+            side_scroll_accum: 0.0,
+            side_scroll_lock_until: None,
+            scroll_y: 0.0,
             current: None,
             current_registered: false,
             error: None,
@@ -257,6 +274,56 @@ impl MenuModal {
             scroll_selected: false,
         }
     }
+
+    fn apply_history_filter(&mut self) {
+        if self.kind != MenuKind::History {
+            return;
+        }
+        self.entries = filter_history_entries(&self.history_all, &self.history_filter);
+        self.selected = 0;
+        self.scroll_reset = true;
+        self.scroll_selected = false;
+    }
+}
+
+fn filter_history_entries(entries: &[MenuEntry], query: &str) -> Vec<MenuEntry> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return entries.to_vec();
+    }
+    entries
+        .iter()
+        .filter(|entry| {
+            entry.label.to_lowercase().contains(&needle)
+                || entry.hint.to_lowercase().contains(&needle)
+        })
+        .cloned()
+        .collect()
+}
+
+fn menu_scroll_target_y(
+    selected: usize,
+    scroll_y: f32,
+    view_h: f32,
+    reset_scroll: bool,
+    follow_selection: bool,
+) -> Option<f32> {
+    if reset_scroll {
+        return Some(0.0);
+    }
+    if !follow_selection {
+        return None;
+    }
+    let row_top = selected as f32 * MENU_ROW_H;
+    let row_bottom = row_top + MENU_ROW_H;
+    if row_top < scroll_y {
+        Some(row_top)
+    } else if row_bottom > scroll_y + view_h {
+        Some(row_bottom - view_h)
+    } else {
+        None
+    }
+    .map(|target| target.max(0.0))
 }
 
 const SORT_KEYS: [SortKey; 3] = [SortKey::Name, SortKey::Size, SortKey::Modified];
@@ -725,6 +792,7 @@ impl Modal {
         match self {
             Modal::Help { .. } => 740.0,
             Modal::Settings => 600.0,
+            Modal::Menu(menu) if menu.kind == MenuKind::History => 900.0,
             Modal::Menu(_) => 640.0,
             Modal::Sort(_) => 560.0,
             Modal::Jump { .. } => 650.0,
@@ -1278,7 +1346,7 @@ impl Pane {
     fn note_visit(&mut self, path: &Path) {
         self.history.retain(|entry| entry != path);
         self.history.insert(0, path.to_path_buf());
-        self.history.truncate(60);
+        self.history.truncate(HISTORY_LIMIT);
     }
 
     fn toggle_mark_at(&mut self, index: usize) {
@@ -2349,7 +2417,8 @@ impl SpearmintApp {
                 });
             }
             MenuKind::History => {
-                modal.entries = self.history_entries_for(side);
+                modal.history_all = self.history_entries_for(side);
+                modal.entries = modal.history_all.clone();
             }
             MenuKind::Network => {
                 let mut entries: Vec<MenuEntry> = fs::list_network_locations()
@@ -4001,7 +4070,7 @@ fn history_from_config(values: &[String]) -> Vec<PathBuf> {
         if !history.contains(&path) {
             history.push(path);
         }
-        if history.len() >= 60 {
+        if history.len() >= HISTORY_LIMIT {
             break;
         }
     }
@@ -5190,6 +5259,14 @@ impl SpearmintApp {
             return;
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            if let Some(Modal::Menu(menu)) = self.modal.as_mut() {
+                if menu.kind == MenuKind::History && !menu.history_filter.is_empty() {
+                    menu.history_filter.clear();
+                    menu.apply_history_filter();
+                    ctx.request_repaint();
+                    return;
+                }
+            }
             if let Some(Modal::Viewer(viewer)) = self.modal.as_mut() {
                 if viewer.search.open {
                     viewer.search.open = false;
@@ -5577,9 +5654,9 @@ impl SpearmintApp {
         if let Some(Modal::Menu(menu)) = self.modal.as_mut() {
             if menu.kind == MenuKind::History && menu.active_side != side {
                 menu.active_side = side;
-                menu.entries = entries;
-                menu.selected = 0;
-                menu.scroll_reset = true;
+                menu.history_all = entries;
+                menu.apply_history_filter();
+                menu.side_scroll_accum = 0.0;
             }
         }
     }
@@ -5592,13 +5669,43 @@ impl SpearmintApp {
         if !is_history {
             return;
         }
-        let target = if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowLeft)) {
+        let mut target = if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowLeft)) {
             Some(Side::Left)
         } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowRight)) {
             Some(Side::Right)
         } else {
             None
         };
+        if target.is_none() {
+            let scroll = ctx.input(|input| input.smooth_scroll_delta);
+            let horizontal = if scroll.x.abs() > scroll.y.abs() {
+                scroll.x
+            } else {
+                0.0
+            };
+            let now = Instant::now();
+            if let Some(Modal::Menu(menu)) = self.modal.as_mut() {
+                if menu.side_scroll_lock_until.is_some_and(|until| now < until) {
+                    menu.side_scroll_accum = 0.0;
+                } else if horizontal.abs() > 0.01 {
+                    if menu.side_scroll_accum * horizontal < 0.0 {
+                        menu.side_scroll_accum = 0.0;
+                    }
+                    menu.side_scroll_accum += horizontal;
+                    if menu.side_scroll_accum.abs() >= HISTORY_SIDE_SCROLL_STEP {
+                        // Positive X means the content moved right, as when swiping
+                        // right to reveal the preceding (left) history.
+                        target = Some(if menu.side_scroll_accum > 0.0 {
+                            Side::Left
+                        } else {
+                            Side::Right
+                        });
+                        menu.side_scroll_accum = 0.0;
+                        menu.side_scroll_lock_until = Some(now + Duration::from_millis(450));
+                    }
+                }
+            }
+        }
         if let Some(side) = target {
             self.switch_history_side(side);
         }
@@ -5608,6 +5715,41 @@ impl SpearmintApp {
         let Some(Modal::Menu(menu)) = self.modal.as_mut() else {
             return None;
         };
+        if menu.kind == MenuKind::History {
+            let typed: String = ctx.input(|input| {
+                input
+                    .events
+                    .iter()
+                    .filter_map(|event| match event {
+                        egui::Event::Text(text) => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("")
+            });
+            let typed: String = typed
+                .chars()
+                .filter(|ch| ch.is_ascii_alphanumeric())
+                .collect();
+            let backspace = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Backspace));
+            let mut changed = false;
+            if backspace && menu.history_filter.pop().is_some() {
+                changed = true;
+            }
+            if !typed.is_empty() {
+                for ch in typed.chars() {
+                    if menu.history_filter.chars().count() >= 64 {
+                        break;
+                    }
+                    menu.history_filter.push(ch);
+                    changed = true;
+                }
+            }
+            if changed {
+                menu.apply_history_filter();
+                ctx.request_repaint();
+            }
+        }
         let len = menu.entries.len();
         let mut jump = false;
         let mut toggle = false;
@@ -5632,12 +5774,22 @@ impl SpearmintApp {
                 } else {
                     menu.selected - 1
                 };
+                menu.scroll_selected = true;
             } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) {
                 menu.selected = (menu.selected + 1) % len;
+                menu.scroll_selected = true;
+            } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::PageUp)) {
+                menu.selected = menu.selected.saturating_sub(MENU_PAGE_ROWS);
+                menu.scroll_selected = true;
+            } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::PageDown)) {
+                menu.selected = (menu.selected + MENU_PAGE_ROWS).min(len - 1);
+                menu.scroll_selected = true;
             } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Home)) {
                 menu.selected = 0;
+                menu.scroll_selected = true;
             } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::End)) {
                 menu.selected = len - 1;
+                menu.scroll_selected = true;
             }
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter))
@@ -5650,25 +5802,28 @@ impl SpearmintApp {
         {
             toggle = true;
         }
-        let numeric_keys = [
-            (Key::Num0, 0usize),
-            (Key::Num1, 1),
-            (Key::Num2, 2),
-            (Key::Num3, 3),
-            (Key::Num4, 4),
-            (Key::Num5, 5),
-            (Key::Num6, 6),
-            (Key::Num7, 7),
-            (Key::Num8, 8),
-            (Key::Num9, 9),
-        ];
-        for (key, index) in numeric_keys {
-            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, key)) {
-                if index < len {
-                    menu.selected = index;
-                    jump = true;
+        if menu.kind != MenuKind::History {
+            let numeric_keys = [
+                (Key::Num0, 0usize),
+                (Key::Num1, 1),
+                (Key::Num2, 2),
+                (Key::Num3, 3),
+                (Key::Num4, 4),
+                (Key::Num5, 5),
+                (Key::Num6, 6),
+                (Key::Num7, 7),
+                (Key::Num8, 8),
+                (Key::Num9, 9),
+            ];
+            for (key, index) in numeric_keys {
+                if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, key)) {
+                    if index < len {
+                        menu.selected = index;
+                        menu.scroll_selected = true;
+                        jump = true;
+                    }
+                    break;
                 }
-                break;
             }
         }
         if toggle {
@@ -7787,7 +7942,14 @@ impl SpearmintApp {
             modal,
             Modal::Progress { .. } | Modal::ArchiveProgress { .. }
         );
-        let max_content_h = (viewport.height() * 0.68).clamp(180.0, 620.0);
+        let max_content_h = if matches!(
+            &modal,
+            Modal::Menu(menu) if menu.kind == MenuKind::History
+        ) {
+            (viewport.height() * 0.86).clamp(240.0, 760.0)
+        } else {
+            (viewport.height() * 0.68).clamp(180.0, 620.0)
+        };
         let show_hidden = self.show_hidden;
         let scanlines = self.scanlines;
         let show_key_hints = self.show_key_hints;
@@ -8063,7 +8225,7 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 11] = [
             ("Shift+Backspace", "書庫から出る"),
             (
                 "H / J / L / N",
-                "履歴 / 登録先 / 場所 / ネットワークへジャンプ（H は ← / → で左右の履歴）",
+                "履歴 / 登録先 / 場所 / ネットワークへジャンプ（H は a-z / 0-9 で絞り込み、← / → で左右の履歴）",
             ),
             ("Alt+← / →", "履歴を戻る / 進む"),
             ("Alt+↑ / ↓", "ページ単位で移動"),
@@ -8242,7 +8404,14 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 11] = [
         &[
             ("↑ / ↓", "メニューの選択"),
             ("Shift+↑↓", "登録先メニューで順番を入れ替え"),
-            ("Enter / 0〜9", "選択中の項目 / 数字の位置へ移動"),
+            (
+                "Enter / 0〜9",
+                "選択中の項目 / 登録先・場所・ネットワークの番号へ移動",
+            ),
+            (
+                "a-z / 0-9",
+                "履歴メニューで絞り込み（Backspace: 削除、Esc: クリア）",
+            ),
             ("Space", "登録先メニューで現在のフォルダを登録・解除"),
             ("Esc", "閉じる / キャンセル"),
             ("O / S", "同名項目を上書き / スキップ"),
@@ -8715,117 +8884,178 @@ fn draw_menu(
             .color(p.text_muted),
     );
     ui.add_space(4.0);
-    let entries = menu.entries.clone();
+    if menu.kind == MenuKind::History {
+        Frame::new()
+            .fill(p.bg_deep)
+            .stroke(Stroke::new(1.0, p.line_dim))
+            .inner_margin(Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("絞り込み")
+                            .font(body_font(11.0))
+                            .color(p.mark),
+                    );
+                    if menu.history_filter.is_empty() {
+                        ui.label(
+                            RichText::new("a-z / 0-9")
+                                .font(body_font(11.0))
+                                .color(p.text_dim),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(&menu.history_filter)
+                                .font(mono_font(12.0))
+                                .color(p.text),
+                        );
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} / {} 件",
+                                menu.entries.len(),
+                                menu.history_all.len()
+                            ))
+                            .font(body_font(10.5))
+                            .color(p.text_muted),
+                        );
+                    });
+                });
+            });
+        ui.add_space(6.0);
+    }
+    let kind = menu.kind;
+    let history_filter_active = !menu.history_filter.is_empty();
+    let entries_len = menu.entries.len();
     let selected_now = menu.selected;
     let reset_scroll = menu.scroll_reset;
     let scroll_selected = menu.scroll_selected;
-    menu.scroll_reset = false;
-    menu.scroll_selected = false;
-    let list_h = if menu.kind == MenuKind::Favorites {
+    let scroll_y = menu.scroll_y;
+    let list_h = if kind == MenuKind::Favorites {
         (max_h - 230.0).clamp(100.0, 360.0)
+    } else if kind == MenuKind::History {
+        (max_h - 190.0).clamp(120.0, 560.0)
     } else {
         (max_h - 150.0).clamp(120.0, 430.0)
     };
     let mut chosen: Option<(usize, MenuTarget)> = None;
-    let mut scroll = ScrollArea::vertical()
-        .id_salt("spearmint-menu-scroll")
-        .max_height(list_h)
-        .auto_shrink([false, true]);
-    if reset_scroll {
-        scroll = scroll.vertical_scroll_offset(0.0);
-    }
-    scroll.show(ui, |ui| {
-        if entries.is_empty() {
-            let text = match menu.kind {
-                MenuKind::Favorites => "登録されたフォルダはまだありません。",
-                MenuKind::History => {
-                    "このペインの履歴はありません。← / → で左右の履歴を切り替えできます。"
-                }
-                MenuKind::Places => "場所が見つかりません。",
-                MenuKind::Network => "ネットワークの場所はまだありません。",
-            };
-            ui.label(
-                RichText::new(text)
-                    .font(body_font(13.0))
-                    .color(p.text_muted),
-            );
-            return;
+    if entries_len == 0 {
+        let text = match kind {
+            MenuKind::Favorites => "登録されたフォルダはまだありません。",
+            MenuKind::History if history_filter_active => "一致する履歴がありません。",
+            MenuKind::History => {
+                "このペインの履歴はありません。← / → で左右の履歴を切り替えできます。"
+            }
+            MenuKind::Places => "場所が見つかりません。",
+            MenuKind::Network => "ネットワークの場所はまだありません。",
+        };
+        ui.label(
+            RichText::new(text)
+                .font(body_font(13.0))
+                .color(p.text_muted),
+        );
+        menu.scroll_y = 0.0;
+    } else {
+        let target_offset = menu_scroll_target_y(
+            selected_now,
+            scroll_y,
+            list_h,
+            reset_scroll,
+            scroll_selected,
+        );
+        let mut scroll = ScrollArea::vertical()
+            .id_salt("spearmint-menu-scroll")
+            .max_height(list_h)
+            .auto_shrink([false, true]);
+        if let Some(y) = target_offset {
+            scroll = scroll.vertical_scroll_offset(y);
         }
+        let entries = &menu.entries;
+        let old_spacing = ui.spacing().item_spacing.y;
         ui.spacing_mut().item_spacing.y = 0.0;
-        for (index, entry) in entries.iter().enumerate() {
-            let width = ui.available_width();
-            let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 44.0), Sense::click());
-            let selected = index == selected_now;
-            if selected && scroll_selected {
-                ui.scroll_to_rect(rect, None);
-            }
-            let hovered = response.hovered();
-            let bg = if selected {
-                p.accent
-            } else if hovered {
-                p.accent_deep
-            } else {
-                p.panel
-            };
-            let painter = ui.painter().with_clip_rect(rect);
-            painter.rect_filled(rect, 0.0, bg);
-            painter.line_segment(
-                [rect.left_bottom(), rect.right_bottom()],
-                Stroke::new(1.0, p.line_dim),
-            );
-            let icon_rect = Rect::from_center_size(
-                Pos2::new(rect.left() + 24.0, rect.center().y),
-                Vec2::new(16.0, 16.0),
-            );
-            sprites::draw_entry_icon(
-                &painter,
-                icon_rect,
-                "folder",
-                EntryKind::Directory,
-                false,
-                selected,
-                bg,
-                p,
-            );
-            let reserve = if index < 10 { 28.0 } else { 12.0 };
-            let max_w = (width - 44.0 - reserve).max(40.0);
-            let label_font = body_font(13.0);
-            let hint_font = body_font(10.5);
-            let label = elide_middle(ui, &entry.label, &label_font, max_w).0;
-            let hint = elide_start(ui, &entry.hint, &hint_font, max_w);
-            let label_color = if selected { p.on_accent } else { p.text };
-            let hint_color = if selected { p.on_accent } else { p.text_muted };
-            painter.text(
-                Pos2::new(rect.left() + 44.0, rect.center().y - 7.0),
-                Align2::LEFT_CENTER,
-                label,
-                label_font,
-                label_color,
-            );
-            painter.text(
-                Pos2::new(rect.left() + 44.0, rect.center().y + 9.0),
-                Align2::LEFT_CENTER,
-                hint,
-                hint_font,
-                hint_color,
-            );
-            if index < 10 {
-                painter.text(
-                    Pos2::new(rect.right() - 14.0, rect.center().y),
-                    Align2::RIGHT_CENTER,
-                    index.to_string(),
-                    display_font(10.0),
-                    if selected { p.on_accent } else { p.accent },
+        // Only lay out rows intersecting the viewport. This keeps menus with
+        // up to 256 history entries cheap to paint and scroll.
+        let output = scroll.show_rows(ui, MENU_ROW_H, entries.len(), |ui, range| {
+            for index in range {
+                let entry = &entries[index];
+                let width = ui.available_width();
+                let (rect, response) =
+                    ui.allocate_exact_size(Vec2::new(width, MENU_ROW_H), Sense::click());
+                let selected = index == selected_now;
+                let hovered = response.hovered();
+                let bg = if selected {
+                    p.accent
+                } else if hovered {
+                    p.accent_deep
+                } else {
+                    p.panel
+                };
+                let painter = ui.painter().with_clip_rect(rect);
+                painter.rect_filled(rect, 0.0, bg);
+                painter.line_segment(
+                    [rect.left_bottom(), rect.right_bottom()],
+                    Stroke::new(1.0, p.line_dim),
                 );
+                let icon_rect = Rect::from_center_size(
+                    Pos2::new(rect.left() + 24.0, rect.center().y),
+                    Vec2::new(16.0, 16.0),
+                );
+                sprites::draw_entry_icon(
+                    &painter,
+                    icon_rect,
+                    "folder",
+                    EntryKind::Directory,
+                    false,
+                    selected,
+                    bg,
+                    p,
+                );
+                let show_number = kind != MenuKind::History && index < 10;
+                let reserve = if show_number { 28.0 } else { 12.0 };
+                let max_w = (width - 44.0 - reserve).max(40.0);
+                let label_font = body_font(13.0);
+                let hint_font = body_font(10.5);
+                let label = elide_middle(ui, &entry.label, &label_font, max_w).0;
+                let hint = elide_start(ui, &entry.hint, &hint_font, max_w);
+                let label_color = if selected { p.on_accent } else { p.text };
+                let hint_color = if selected { p.on_accent } else { p.text_muted };
+                painter.text(
+                    Pos2::new(rect.left() + 44.0, rect.center().y - 7.0),
+                    Align2::LEFT_CENTER,
+                    label,
+                    label_font,
+                    label_color,
+                );
+                painter.text(
+                    Pos2::new(rect.left() + 44.0, rect.center().y + 9.0),
+                    Align2::LEFT_CENTER,
+                    hint,
+                    hint_font,
+                    hint_color,
+                );
+                if show_number {
+                    painter.text(
+                        Pos2::new(rect.right() - 14.0, rect.center().y),
+                        Align2::RIGHT_CENTER,
+                        index.to_string(),
+                        display_font(10.0),
+                        if selected { p.on_accent } else { p.accent },
+                    );
+                }
+                if hovered {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                if response.clicked() {
+                    chosen = Some((index, entry.target.clone()));
+                }
             }
-            if hovered {
-                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            }
-            if response.clicked() {
-                chosen = Some((index, entry.target.clone()));
-            }
-        }
-    });
+        });
+        ui.spacing_mut().item_spacing.y = old_spacing;
+        menu.scroll_y = output.state.clamped_offset().y;
+    }
+    menu.scroll_reset = false;
+    menu.scroll_selected = false;
     if let Some((index, target)) = chosen {
         menu.selected = index;
         *action = Some(menu_target_action(&target, menu.active_side));
@@ -8897,7 +9127,9 @@ fn draw_menu(
         MenuKind::Favorites => {
             "↑↓: 選択 ・ Shift+↑↓: 並べ替え ・ Enter / 0〜9: 移動 ・ Space: 登録/解除 ・ Esc: 閉じる"
         }
-        MenuKind::History => "↑↓: 選択 ・ ← / →: ペイン切替 ・ Enter / 0〜9: 移動 ・ Esc: 閉じる",
+        MenuKind::History => {
+            "↑↓: 選択 ・ ←→/横スクロール: 左右履歴 ・ a-z/0-9: 絞り込み ・ Enter: 移動 ・ Esc: 戻る"
+        }
         MenuKind::Places => "↑↓: 選択 ・ Enter / 0〜9: 移動 ・ Esc: 閉じる",
         MenuKind::Network => "↑↓: 選択 ・ Enter / 0〜9: 移動 / 接続 ・ Esc: 閉じる",
     };
@@ -11056,8 +11288,10 @@ mod tests {
             history_from_config(&values),
             vec![PathBuf::from("/a"), PathBuf::from("/b")]
         );
-        let many: Vec<String> = (0..70).map(|index| format!("/dir{index}")).collect();
-        assert_eq!(history_from_config(&many).len(), 60);
+        let many: Vec<String> = (0..300).map(|index| format!("/dir{index}")).collect();
+        let loaded = history_from_config(&many);
+        assert_eq!(loaded.len(), HISTORY_LIMIT);
+        assert_eq!(loaded.last(), Some(&PathBuf::from("/dir255")));
         assert_eq!(
             paths_from_config(&["/x".to_owned(), String::new(), "/y".to_owned()]),
             vec![PathBuf::from("/x"), PathBuf::from("/y")]
@@ -11242,6 +11476,74 @@ mod tests {
             .map(|path| path.to_string_lossy().into_owned())
             .collect();
         assert_eq!(history, ["/a", "/b"]);
+    }
+
+    #[test]
+    fn pane_history_remembers_256_entries() {
+        let mut pane = Pane::new(PathBuf::from("/start"), SortSpec::default());
+        for index in 0..300 {
+            pane.note_visit(Path::new(&format!("/dir{index}")));
+        }
+        assert_eq!(pane.history.len(), HISTORY_LIMIT);
+        assert_eq!(pane.history.first(), Some(&PathBuf::from("/dir299")));
+        assert_eq!(pane.history.last(), Some(&PathBuf::from("/dir44")));
+        pane.note_visit(Path::new("/dir100"));
+        assert_eq!(pane.history.len(), HISTORY_LIMIT);
+        assert_eq!(pane.history.first(), Some(&PathBuf::from("/dir100")));
+    }
+
+    #[test]
+    fn history_filter_matches_label_and_path_case_insensitively() {
+        let entry = |label: &str, hint: &str| MenuEntry {
+            label: label.to_owned(),
+            hint: hint.to_owned(),
+            target: MenuTarget::Location(PathBuf::from(hint)),
+        };
+        let entries = vec![
+            entry("Projects", "/Users/me/Projects"),
+            entry("Spearmint", "/Users/me/github/spearmint"),
+            entry("写真", "/Users/me/Pictures/2026"),
+            entry("Archive", "/Volumes/Backup/old"),
+        ];
+        let labels = |query: &str| -> Vec<String> {
+            filter_history_entries(&entries, query)
+                .into_iter()
+                .map(|entry| entry.label)
+                .collect()
+        };
+        assert_eq!(labels("PROJECTS"), ["Projects"]);
+        assert_eq!(labels("git"), ["Spearmint"]);
+        assert_eq!(labels("2026"), ["写真"]);
+        assert_eq!(labels("backup"), ["Archive"]);
+        assert!(labels("missing").is_empty());
+        assert_eq!(labels("").len(), entries.len());
+    }
+
+    #[test]
+    fn history_scroll_target_keeps_keyboard_selection_visible() {
+        // Jumping to the last filtered entry scrolls to its bottom.
+        assert_eq!(
+            menu_scroll_target_y(254, 0.0, 489.4, false, true),
+            Some(254.0 * MENU_ROW_H + MENU_ROW_H - 489.4)
+        );
+        // Going back to the first entry scrolls to the top.
+        assert_eq!(
+            menu_scroll_target_y(0, 10_730.6, 489.4, false, true),
+            Some(0.0)
+        );
+        // A selection already within the viewport leaves the offset alone.
+        assert_eq!(menu_scroll_target_y(5, 0.0, 440.0, false, true), None);
+        assert_eq!(
+            menu_scroll_target_y(10, 0.0, 440.0, false, true),
+            Some(44.0)
+        );
+        // Filter changes reset to the top; wheel scrolling alone does not
+        // force a new offset.
+        assert_eq!(
+            menu_scroll_target_y(5, 100.0, 440.0, true, false),
+            Some(0.0)
+        );
+        assert_eq!(menu_scroll_target_y(5, 100.0, 440.0, false, false), None);
     }
 
     #[test]
