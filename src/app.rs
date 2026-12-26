@@ -1530,6 +1530,7 @@ pub struct SpearmintApp {
     viewer_video: Option<ViewerVideoPlayback>,
     viewer_video_audio: Option<ViewerVideoAudio>,
     filename_search: Option<FilenameSearch>,
+    filer_fullscreen: bool,
     viewer_fullscreen: bool,
     next_job_id: u64,
     viewer_seq: u64,
@@ -1604,6 +1605,7 @@ impl SpearmintApp {
             viewer_video: None,
             viewer_video_audio: None,
             filename_search: None,
+            filer_fullscreen: false,
             viewer_fullscreen: false,
             next_job_id: 1,
             viewer_seq: 0,
@@ -2801,6 +2803,16 @@ impl SpearmintApp {
         self.ctx.request_repaint();
     }
 
+    fn toggle_filer_fullscreen(&mut self, ctx: &egui::Context) {
+        let fullscreen = !self.filer_fullscreen;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(fullscreen));
+        self.filer_fullscreen = fullscreen;
+        if fullscreen {
+            self.viewer_fullscreen = false;
+        }
+        ctx.request_repaint();
+    }
+
     fn apply_pane_name_filter(&mut self, side: Side) {
         let show_hidden = self.show_hidden;
         self.pane_mut(side).apply_name_filter(show_hidden);
@@ -3409,6 +3421,13 @@ impl SpearmintApp {
 
     fn open_viewer(&mut self, path: PathBuf, name: String) {
         self.stop_viewer_video();
+        if self.filer_fullscreen {
+            // The native window is already fullscreen: open the viewer in its
+            // fullscreen content-only layout. Closing it returns to the filer
+            // in normal windowed mode via the usual viewer-fullscreen exit.
+            self.filer_fullscreen = false;
+            self.viewer_fullscreen = true;
+        }
         self.viewer_seq = self.viewer_seq.wrapping_add(1).max(1);
         let request_id = self.viewer_seq;
         let viewer = ViewerState {
@@ -5250,7 +5269,7 @@ fn consume_help_shortcut(ctx: &egui::Context) -> bool {
     consume_text_event(ctx, "?")
 }
 
-fn consume_viewer_search_shortcut(ctx: &egui::Context) -> bool {
+fn consume_search_shortcut(ctx: &egui::Context) -> bool {
     // `consume_key` ignores extra Shift/Alt modifiers; do not treat Shift+Slash
     // or Alt+Slash as the `/` shortcut.
     let modified = ctx.input_mut(|i| {
@@ -5378,22 +5397,27 @@ impl eframe::App for SpearmintApp {
             }
             return;
         }
-        let top_actions = egui::Panel::top("spearmint-topbar")
-            .exact_size(TOPBAR_H)
-            .show_separator_line(false)
-            .frame(
-                Frame::new()
-                    .fill(p.bg_deep)
-                    .inner_margin(Margin {
-                        left: 14,
-                        right: 14,
-                        top: 11,
-                        bottom: 11,
-                    })
-                    .stroke(Stroke::new(1.0, p.line_dim)),
-            )
-            .show(ui, |ui| self.draw_topbar(ui, &p))
-            .inner;
+        let filer_fullscreen = self.filer_fullscreen;
+        let top_actions = if filer_fullscreen {
+            Vec::new()
+        } else {
+            egui::Panel::top("spearmint-topbar")
+                .exact_size(TOPBAR_H)
+                .show_separator_line(false)
+                .frame(
+                    Frame::new()
+                        .fill(p.bg_deep)
+                        .inner_margin(Margin {
+                            left: 14,
+                            right: 14,
+                            top: 11,
+                            bottom: 11,
+                        })
+                        .stroke(Stroke::new(1.0, p.line_dim)),
+                )
+                .show(ui, |ui| self.draw_topbar(ui, &p))
+                .inner
+        };
 
         if self.filename_search.is_some() {
             egui::Panel::top("spearmint-findbar")
@@ -5418,22 +5442,26 @@ impl eframe::App for SpearmintApp {
                 });
         }
 
-        let fn_action = egui::Panel::bottom("spearmint-fnbar")
-            .exact_size(FNBAR_H)
-            .show_separator_line(false)
-            .frame(
-                Frame::new()
-                    .fill(p.panel_footer)
-                    .inner_margin(Margin {
-                        left: 10,
-                        right: 10,
-                        top: 6,
-                        bottom: 6,
-                    })
-                    .stroke(Stroke::new(1.0, p.line_dim)),
-            )
-            .show(ui, |ui| self.draw_fnbar(ui, &p))
-            .inner;
+        let fn_action = if filer_fullscreen {
+            None
+        } else {
+            egui::Panel::bottom("spearmint-fnbar")
+                .exact_size(FNBAR_H)
+                .show_separator_line(false)
+                .frame(
+                    Frame::new()
+                        .fill(p.panel_footer)
+                        .inner_margin(Margin {
+                            left: 10,
+                            right: 10,
+                            top: 6,
+                            bottom: 6,
+                        })
+                        .stroke(Stroke::new(1.0, p.line_dim)),
+                )
+                .show(ui, |ui| self.draw_fnbar(ui, &p))
+                .inner
+        };
 
         if self.audio_playback.is_some() {
             egui::Panel::bottom("spearmint-playback")
@@ -5633,8 +5661,12 @@ impl SpearmintApp {
             self.toggle_thumbnail_view();
             return;
         }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F)) {
+        if consume_search_shortcut(ctx) {
             self.open_filename_search();
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F)) {
+            self.toggle_filer_fullscreen(ctx);
             return;
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::X)) {
@@ -6092,7 +6124,7 @@ impl SpearmintApp {
                     ViewerContent::Text(_) | ViewerContent::Binary(_)
                 )
         );
-        if searchable && consume_viewer_search_shortcut(ctx) {
+        if searchable && consume_search_shortcut(ctx) {
             if let Some(Modal::Viewer(viewer)) = self.modal.as_mut() {
                 viewer.search.open = true;
                 viewer.search.focus = true;
@@ -7141,7 +7173,7 @@ fn draw_filename_search_bar(ui: &mut Ui, p: &Palette, search: &FilenameSearch, c
     let prefix_font = body_font(11.5);
     let suffix_font = body_font(11.0);
     let query_font = body_font(12.0);
-    let prefix = format!("F ファイル名検索（{}）", search.side.pane_label());
+    let prefix = format!("/ ファイル名検索（{}）", search.side.pane_label());
     let suffix = format!("一致 {count} ・ ↑↓: 移動 ・ Enter: 確定 ・ Esc: キャンセル");
     let prefix_w = text_width(ui, &prefix, &prefix_font);
     let suffix_w = text_width(ui, &suffix, &suffix_font);
@@ -9377,8 +9409,12 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 11] = [
             ),
             (":", "カレントペインのファイルマスク（空欄・*・*.* で解除）"),
             (
-                "F",
+                "/",
                 "ファイル名検索（部分一致で絞り込み。Enter 確定 / Esc キャンセル）",
+            ),
+            (
+                "F",
+                "全画面表示の切替（ファイラ / ビューア共通。ファイラでは上部バーとキーストリップを隠す）",
             ),
             ("X", "カーソル位置の項目に任意のコマンドを実行（%f / %n）"),
             ("Shift+X", "カレントフォルダでシェルを開く"),
@@ -9403,7 +9439,7 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 11] = [
         &[
             (
                 "Shift+P",
-                "プラグイン一覧（R 再読込 / L 1曲ループ / H 曲へ / S 停止）",
+                "プラグイン一覧（R 再読込 / L 1曲ループ / Space 一時停止・再開 / H 曲へ / S 停止）",
             ),
             (
                 "再生バー",
@@ -13588,7 +13624,7 @@ mod tests {
     }
 
     #[test]
-    fn viewer_search_shortcut_accepts_slash_key_and_text() {
+    fn search_shortcut_accepts_slash_key_and_text() {
         fn consumed(events: Vec<egui::Event>) -> bool {
             let ctx = egui::Context::default();
             let raw = egui::RawInput {
@@ -13597,7 +13633,7 @@ mod tests {
             };
             let mut consumed = false;
             let output = ctx.run_ui(raw, |ui| {
-                consumed |= consume_viewer_search_shortcut(ui.ctx());
+                consumed |= consume_search_shortcut(ui.ctx());
             });
             output.drop_without_applying_deltas();
             consumed
