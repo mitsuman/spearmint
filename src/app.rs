@@ -321,6 +321,25 @@ struct ViewerImage {
 }
 
 #[derive(Clone)]
+struct ViewerVideo {
+    info: crate::video::VideoInfo,
+    texture: Option<egui::TextureHandle>,
+    started: Instant,
+    finished: bool,
+}
+
+struct ViewerVideoPlayback {
+    request_id: u64,
+    decoder: crate::video::VideoDecoder,
+}
+
+struct ViewerVideoAudio {
+    cancel: Arc<AtomicBool>,
+    fade_out: Option<Arc<AtomicBool>>,
+    handle: thread::JoinHandle<()>,
+}
+
+#[derive(Clone)]
 struct ViewerBinary {
     /// First byte displayed at the top of the page (always a multiple of 16).
     offset: u64,
@@ -384,6 +403,7 @@ enum ViewerContent {
     Text(TextPreview),
     Binary(ViewerBinary),
     Image(ViewerImage),
+    Video(ViewerVideo),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1330,6 +1350,8 @@ pub struct SpearmintApp {
     plugins: plugin::PluginStore,
     audio_playback: Option<AudioPlayback>,
     audio_loop_one: bool,
+    viewer_video: Option<ViewerVideoPlayback>,
+    viewer_video_audio: Option<ViewerVideoAudio>,
     filename_search: Option<FilenameSearch>,
     viewer_fullscreen: bool,
     next_job_id: u64,
@@ -1396,6 +1418,8 @@ impl SpearmintApp {
             plugins,
             audio_playback: None,
             audio_loop_one,
+            viewer_video: None,
+            viewer_video_audio: None,
             filename_search: None,
             viewer_fullscreen: false,
             next_job_id: 1,
@@ -2961,6 +2985,7 @@ impl SpearmintApp {
     }
 
     fn open_viewer(&mut self, path: PathBuf, name: String) {
+        self.stop_viewer_video();
         self.viewer_seq = self.viewer_seq.wrapping_add(1).max(1);
         let request_id = self.viewer_seq;
         let viewer = ViewerState {
@@ -3001,6 +3026,7 @@ impl SpearmintApp {
             return;
         }
         let mut text_job = None;
+        let mut start_video = false;
         let content = match result {
             Ok(Preview::Text(text)) => {
                 text_job = numbered_text_layout(&text.text, palette.accent, palette.text);
@@ -3025,6 +3051,15 @@ impl SpearmintApp {
                     format: image.format,
                 })
             }
+            Ok(Preview::Video(info)) => {
+                start_video = true;
+                ViewerContent::Video(ViewerVideo {
+                    info,
+                    texture: None,
+                    started: Instant::now(),
+                    finished: false,
+                })
+            }
             Err(err) => ViewerContent::Failed(err),
         };
         viewer.content = content;
@@ -3039,6 +3074,173 @@ impl SpearmintApp {
         viewer.zoom = 1.0;
         viewer.fit_scale = 0.0;
         self.ctx.request_repaint();
+        if start_video {
+            self.start_viewer_video(request_id);
+        }
+    }
+
+    fn start_viewer_video(&mut self, request_id: u64) {
+        self.stop_viewer_video();
+        let (path, info) = {
+            let Some(Modal::Viewer(viewer)) = self.modal.as_ref() else {
+                return;
+            };
+            if viewer.request_id != request_id {
+                return;
+            }
+            let ViewerContent::Video(video) = &viewer.content else {
+                return;
+            };
+            (viewer.path.clone(), video.info.clone())
+        };
+        if self.audio_playback.is_some() {
+            self.stop_audio_playback();
+        }
+        match crate::video::VideoDecoder::spawn(&path, self.ctx.clone()) {
+            Ok(decoder) => {
+                self.viewer_video = Some(ViewerVideoPlayback {
+                    request_id,
+                    decoder,
+                });
+            }
+            Err(err) => {
+                if let Some(Modal::Viewer(viewer)) = self.modal.as_mut() {
+                    if viewer.request_id == request_id {
+                        viewer.content = ViewerContent::Failed(err);
+                    }
+                }
+                return;
+            }
+        }
+        if info.has_audio {
+            self.start_viewer_video_audio(&path, info.duration);
+        }
+    }
+
+    fn start_viewer_video_audio(&mut self, path: &Path, duration: Option<Duration>) {
+        self.stop_viewer_video_audio(false);
+        if let Ok(plugin::AudioStart::Managed(audio)) =
+            plugin::start_audio(path, duration, false, false)
+        {
+            let plugin::ManagedAudio {
+                player: _,
+                child,
+                fade_out,
+            } = audio;
+            let cancel = Arc::new(AtomicBool::new(false));
+            let worker_cancel = cancel.clone();
+            let handle = thread::spawn(move || {
+                let _ = plugin::wait_audio(child, &worker_cancel);
+            });
+            self.viewer_video_audio = Some(ViewerVideoAudio {
+                cancel,
+                fade_out,
+                handle,
+            });
+        }
+    }
+
+    fn stop_viewer_video(&mut self) {
+        if let Some(mut playback) = self.viewer_video.take() {
+            playback.decoder.stop();
+        }
+        self.stop_viewer_video_audio(false);
+    }
+
+    fn stop_viewer_video_audio(&mut self, wait_for_fade: bool) {
+        let Some(audio) = self.viewer_video_audio.take() else {
+            return;
+        };
+        if let Some(fade_out) = &audio.fade_out {
+            fade_out.store(true, Ordering::Relaxed);
+            if wait_for_fade {
+                let deadline = Instant::now() + Duration::from_millis(2500);
+                while !audio.handle.is_finished() && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+        } else {
+            audio.cancel.store(true, Ordering::Relaxed);
+        }
+        if wait_for_fade {
+            if !audio.handle.is_finished() {
+                audio.cancel.store(true, Ordering::Relaxed);
+            }
+            let _ = audio.handle.join();
+        }
+    }
+
+    fn finish_viewer_video_before_exit(&mut self) {
+        if let Some(mut playback) = self.viewer_video.take() {
+            playback.decoder.stop();
+        }
+        self.stop_viewer_video_audio(true);
+    }
+
+    fn poll_viewer_video(&mut self, ctx: &egui::Context) {
+        let active_video = matches!(
+            self.modal.as_ref(),
+            Some(Modal::Viewer(viewer)) if matches!(viewer.content, ViewerContent::Video(_))
+        );
+        if !active_video {
+            if self.viewer_video.is_some() || self.viewer_video_audio.is_some() {
+                self.stop_viewer_video();
+            }
+            return;
+        }
+        let Some(request_id) = self
+            .viewer_video
+            .as_ref()
+            .map(|playback| playback.request_id)
+        else {
+            return;
+        };
+        let mut frame = None;
+        let mut finished = false;
+        let mut error = None;
+        if let Some(playback) = self.viewer_video.as_ref() {
+            while let Some(message) = playback.decoder.try_next() {
+                match message {
+                    crate::video::VideoMessage::Frame(pixels) => frame = Some(pixels),
+                    crate::video::VideoMessage::Finished => finished = true,
+                    crate::video::VideoMessage::Error(err) => error = Some(err),
+                }
+            }
+        }
+        if frame.is_none() && !finished && error.is_none() {
+            return;
+        }
+        let ended = finished || error.is_some();
+        if let Some(Modal::Viewer(viewer)) = self.modal.as_mut() {
+            if viewer.request_id == request_id {
+                if let Some(err) = error {
+                    viewer.content = ViewerContent::Failed(err);
+                } else if let ViewerContent::Video(video) = &mut viewer.content {
+                    if let Some(pixels) = frame {
+                        let image = egui::ColorImage::from_rgba_unmultiplied(
+                            [crate::video::FRAME_WIDTH, crate::video::FRAME_HEIGHT],
+                            &pixels,
+                        );
+                        if let Some(texture) = &mut video.texture {
+                            texture.set(image, egui::TextureOptions::LINEAR);
+                        } else {
+                            video.texture = Some(ctx.load_texture(
+                                format!("spearmint-video-{request_id}"),
+                                image,
+                                egui::TextureOptions::LINEAR,
+                            ));
+                        }
+                    }
+                    if finished {
+                        video.finished = true;
+                    }
+                }
+            }
+        }
+        if ended {
+            self.stop_viewer_video();
+        }
+        ctx.request_repaint();
     }
 
     fn step_viewer_image(&mut self, delta: isize) {
@@ -4481,6 +4683,7 @@ impl eframe::App for SpearmintApp {
                 }
                 ctx.request_repaint();
             } else {
+                self.finish_viewer_video_before_exit();
                 self.fade_audio_before_exit();
                 self.save_settings();
             }
@@ -4491,6 +4694,7 @@ impl eframe::App for SpearmintApp {
         self.handle_modal_keys(&ctx);
         self.handle_global_keys(&ctx);
         self.handle_dropped_files(&ctx);
+        self.poll_viewer_video(&ctx);
         if self.viewer_fullscreen && !matches!(self.modal, Some(Modal::Viewer(_))) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
             self.viewer_fullscreen = false;
@@ -5260,6 +5464,10 @@ impl SpearmintApp {
             if viewer.fit {
                 return false;
             }
+        }
+
+        if matches!(viewer.content, ViewerContent::Video(_)) {
+            return false;
         }
 
         if matches!(viewer.content, ViewerContent::Binary(_)) {
@@ -8011,6 +8219,10 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 11] = [
                 "バイナリ",
                 "J K: 1 行 ・ PgUp/PgDn: 1 ページ ・ Home/End: 先頭/末尾（0x オフセット表示）",
             ),
+            (
+                "動画",
+                "自動再生（シーク・一時停止は未対応、F で全画面表示）",
+            ),
             ("PgUp / PgDn", "ページ単位でスクロール"),
             ("G / Shift+G", "先頭 / 末尾へ"),
             ("+ / -", "画像を拡大・縮小"),
@@ -9749,6 +9961,17 @@ fn draw_viewer(
             image.height,
             format_size(image.file_size)
         ),
+        ViewerContent::Video(video) => format!(
+            "{} ・ {} × {} ・ {}",
+            video.info.format,
+            video.info.width,
+            video.info.height,
+            video
+                .info
+                .duration
+                .map(format_playback_elapsed)
+                .unwrap_or_else(|| "長さ不明".to_owned())
+        ),
     };
     if !fullscreen {
         if !meta.is_empty() {
@@ -9991,6 +10214,41 @@ fn draw_viewer(
                         sync_viewer_scroll(viewer, &output, ui.ctx());
                     }
                 }
+                ViewerContent::Video(video) => {
+                    if let Some(texture) = &video.texture {
+                        let frame_w = crate::video::FRAME_WIDTH as f32;
+                        let frame_h = crate::video::FRAME_HEIGHT as f32;
+                        let scale = (content_rect.width() / frame_w)
+                            .min(content_rect.height() / frame_h)
+                            .max(0.01);
+                        let target = Rect::from_center_size(
+                            content_rect.center(),
+                            Vec2::new(frame_w * scale, frame_h * scale),
+                        );
+                        child.painter().image(
+                            texture.id(),
+                            target,
+                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                    } else {
+                        child.vertical_centered(|ui| {
+                            ui.add_space((view_h / 2.0 - 24.0).max(8.0));
+                            let message = if video.finished {
+                                "再生できる映像がありません"
+                            } else {
+                                "動画を読み込み中…"
+                            };
+                            ui.label(RichText::new(message).font(display_font(11.0)).color(
+                                if video.finished {
+                                    p.text_muted
+                                } else {
+                                    p.accent
+                                },
+                            ));
+                        });
+                    }
+                }
             }
         });
 
@@ -10000,20 +10258,36 @@ fn draw_viewer(
 
     let image_mode = matches!(viewer.content, ViewerContent::Image(_));
     let hint = if viewer.search.open {
-        "検索: Enter 次へ ・ Shift+Enter 前へ ・ Esc で検索を閉じる"
+        "検索: Enter 次へ ・ Shift+Enter 前へ ・ Esc で検索を閉じる".to_owned()
     } else {
         match &viewer.content {
             ViewerContent::Loading | ViewerContent::Failed(_) => {
-                "F: 全画面 ・ Enter / V / Q / Esc: 閉じる"
+                "F: 全画面 ・ Enter / V / Q / Esc: 閉じる".to_owned()
             }
             ViewerContent::Text(_) => {
-                "/: 検索 ・ F: 全画面 ・ HJKL / 矢印: スクロール ・ PgUp/PgDn ・ Home/End ・ Enter / V / Q / Esc: 閉じる"
+                "/: 検索 ・ F: 全画面 ・ HJKL / 矢印: スクロール ・ PgUp/PgDn ・ Home/End ・ Enter / V / Q / Esc: 閉じる".to_owned()
             }
             ViewerContent::Binary(_) => {
-                "/: 検索 ・ F: 全画面 ・ ↑↓ / J K: 1 行 ・ PgUp/PgDn ・ Home/End ・ Enter / V / Q / Esc: 閉じる"
+                "/: 検索 ・ F: 全画面 ・ ↑↓ / J K: 1 行 ・ PgUp/PgDn ・ Home/End ・ Enter / V / Q / Esc: 閉じる".to_owned()
             }
             ViewerContent::Image(_) => {
-                "↑↓: 前後の画像 ・ HJKL / ←→: 移動 ・ +/-: ズーム ・ [ ]: Fit / 100% ・ F: 全画面 ・ Enter / V / Q / Esc: 閉じる"
+                "↑↓: 前後の画像 ・ HJKL / ←→: 移動 ・ +/-: ズーム ・ [ ]: Fit / 100% ・ F: 全画面 ・ Enter / V / Q / Esc: 閉じる".to_owned()
+            }
+            ViewerContent::Video(video) => {
+                let status = if video.finished {
+                    "再生終了".to_owned()
+                } else {
+                    let elapsed = video
+                        .info
+                        .duration
+                        .map(|duration| video.started.elapsed().min(duration))
+                        .unwrap_or_else(|| video.started.elapsed());
+                    format!(
+                        "再生中 {}",
+                        format_playback_position(elapsed, video.info.duration)
+                    )
+                };
+                format!("{status} ・ F: 全画面 ・ Enter / V / Q / Esc: 閉じる")
             }
         }
     };

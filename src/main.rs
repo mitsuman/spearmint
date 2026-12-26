@@ -10,6 +10,7 @@ mod plugin;
 mod shell;
 mod sprites;
 mod theme;
+mod video;
 
 fn main() -> eframe::Result {
     let mut viewport = eframe::egui::ViewportBuilder::default()

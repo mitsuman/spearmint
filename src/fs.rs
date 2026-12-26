@@ -2380,6 +2380,7 @@ pub enum Preview {
     Text(TextPreview),
     Binary(BinaryPreview),
     Image(ImagePreview),
+    Video(crate::video::VideoInfo),
 }
 
 fn read_prefix(path: &Path, limit: usize) -> Result<(Vec<u8>, bool), String> {
@@ -2462,6 +2463,38 @@ pub fn is_image_name(name: &str) -> bool {
     )
 }
 
+/// True for file names the built-in viewer opens as video.
+pub fn is_video_name(name: &str) -> bool {
+    let ext = name
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "mp4"
+            | "m4v"
+            | "mov"
+            | "mkv"
+            | "webm"
+            | "avi"
+            | "wmv"
+            | "flv"
+            | "mpg"
+            | "mpeg"
+            | "m2v"
+            | "ts"
+            | "m2ts"
+            | "mts"
+            | "ogv"
+            | "3gp"
+            | "3g2"
+            | "asf"
+            | "rm"
+            | "rmvb"
+            | "vob"
+    )
+}
+
 fn preview_text_or_binary(bytes: Vec<u8>, truncated: bool, size: u64) -> Preview {
     if classify_binary(&bytes) {
         let sample = bytes[..bytes.len().min(BINARY_PREVIEW_LIMIT)].to_vec();
@@ -2541,6 +2574,9 @@ fn preview_virtual(location: &archive::VirtualLocation) -> Result<Preview, Strin
         .last()
         .map(String::as_str)
         .unwrap_or_default();
+    if is_video_name(name) {
+        return Err("書庫内の動画は再生できません。書庫を展開してから開いてください".to_owned());
+    }
     if is_image_name(name) {
         let chunk = archive::read_entry(location, IMAGE_MAX_BYTES as usize)?;
         if chunk.truncated || chunk.size > IMAGE_MAX_BYTES {
@@ -2585,6 +2621,9 @@ pub fn preview_file(path: &Path) -> Result<Preview, String> {
         }
         let bytes = fs::read(path).map_err(|e| fs_error(path, &e))?;
         return decode_image_preview(&bytes, md.len());
+    }
+    if is_video_name(&name) {
+        return crate::video::probe(path).map(Preview::Video);
     }
 
     let (bytes, truncated) = read_prefix(path, TEXT_PREVIEW_LIMIT)?;
@@ -3215,6 +3254,23 @@ mod tests {
         assert!(matches!(outcome, TransferOutcome::Cancelled(_)));
         assert!(!dst.join("big.txt").exists());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn video_extensions_are_recognized_case_insensitively() {
+        for name in [
+            "clip.mp4",
+            "CLIP.MOV",
+            "movie.mkv",
+            "sample.webm",
+            "old.avi",
+            "tape.m2ts",
+        ] {
+            assert!(is_video_name(name), "{name} should be a video");
+        }
+        for name in ["photo.png", "song.mp3", "notes.txt", "archive.zip", "video"] {
+            assert!(!is_video_name(name), "{name} should not be a video");
+        }
     }
 
     #[test]
