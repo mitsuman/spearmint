@@ -540,6 +540,15 @@ struct ViewerState {
 }
 
 impl ViewerState {
+    /// Point the viewer at the next file without clearing the currently
+    /// displayed content. The old image stays on screen until the matching
+    /// `ViewerReady` arrives and replaces it in one step.
+    fn begin_replacement(&mut self, path: PathBuf, name: String, request_id: u64) {
+        self.path = path;
+        self.name = name;
+        self.request_id = request_id;
+    }
+
     fn fit_base(&self) -> f32 {
         if self.fit_scale > 0.001 {
             self.fit_scale
@@ -3449,8 +3458,13 @@ impl SpearmintApp {
             view_height: 0.0,
         };
         self.open_modal(Modal::Viewer(viewer));
+        self.request_viewer_preview(&path, request_id);
+    }
+
+    fn request_viewer_preview(&self, path: &Path, request_id: u64) {
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
+        let path = path.to_path_buf();
         thread::spawn(move || {
             let result = fs::preview_file(&path);
             let _ = tx.send(AppEvent::ViewerReady { request_id, result });
@@ -3908,8 +3922,19 @@ impl SpearmintApp {
         };
         if let Some((index, path, name)) = candidate {
             self.pane_mut(side).set_cursor(index);
-            self.open_viewer(path, name);
+            self.replace_viewer_image(path, name);
         }
+    }
+
+    fn replace_viewer_image(&mut self, path: PathBuf, name: String) {
+        self.viewer_seq = self.viewer_seq.wrapping_add(1).max(1);
+        let request_id = self.viewer_seq;
+        let Some(Modal::Viewer(viewer)) = self.modal.as_mut() else {
+            return;
+        };
+        viewer.begin_replacement(path.clone(), name, request_id);
+        self.request_viewer_preview(&path, request_id);
+        self.ctx.request_repaint();
     }
 
     fn load_more_binary(&mut self) {
@@ -13522,6 +13547,41 @@ mod tests {
         viewer.scroll_to_bottom = false;
         assert!(viewer.scroll_by(-1.0e9, -1.0e9));
         assert_eq!((viewer.scroll_x, viewer.scroll_y), (0.0, 0.0));
+    }
+
+    #[test]
+    fn replacing_viewer_image_keeps_the_previous_frame_and_view_state() {
+        let ctx = egui::Context::default();
+        let texture = ctx.load_texture(
+            "viewer-old-image",
+            egui::ColorImage::from_rgba_unmultiplied([1, 1], &[255, 0, 0, 255]),
+            egui::TextureOptions::LINEAR,
+        );
+        let mut viewer = viewer_for_scroll_test(40.0, 100.0);
+        viewer.content = ViewerContent::Image(ViewerImage {
+            texture,
+            width: 1200,
+            height: 800,
+            file_size: 1234,
+            format: "PNG".to_owned(),
+        });
+        viewer.fit = false;
+        viewer.zoom = 2.0;
+        viewer.scroll_x = 12.0;
+        viewer.scroll_y = 34.0;
+        viewer.begin_replacement(PathBuf::from("/tmp/next.png"), "next.png".to_owned(), 42);
+        assert_eq!(viewer.path, PathBuf::from("/tmp/next.png"));
+        assert_eq!(viewer.name, "next.png");
+        assert_eq!(viewer.request_id, 42);
+        match &viewer.content {
+            ViewerContent::Image(image) => {
+                assert_eq!((image.width, image.height), (1200, 800));
+            }
+            _ => panic!("previous image must stay visible while the next one loads"),
+        }
+        assert!(!viewer.fit);
+        assert_eq!(viewer.zoom, 2.0);
+        assert_eq!((viewer.scroll_x, viewer.scroll_y), (12.0, 34.0));
     }
 
     #[test]
