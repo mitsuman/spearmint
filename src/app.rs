@@ -27,7 +27,6 @@ use crate::theme::{self, body_font, display_bold_font, display_font, mono_font, 
 const ROW_H: f32 = 26.0;
 const TOPBAR_H: f32 = 50.0;
 const FNBAR_H: f32 = 40.0;
-const KEY_HINT_H: f32 = 24.0;
 const HEADER_H: f32 = 34.0;
 const COL_H: f32 = 24.0;
 const FOOTER_H: f32 = 24.0;
@@ -139,6 +138,24 @@ impl FunctionKey {
         }
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FnbarAction {
+    Function(FunctionKey),
+    History,
+    Favorites,
+    Places,
+    Network,
+    Settings,
+}
+
+const FNBAR_HINTS: [(&str, &str, FnbarAction); 5] = [
+    ("H", "履歴", FnbarAction::History),
+    ("J", "登録先", FnbarAction::Favorites),
+    ("L", "場所", FnbarAction::Places),
+    ("N", "ネットワーク", FnbarAction::Network),
+    ("Z", "設定", FnbarAction::Settings),
+];
 
 #[derive(Clone, Debug)]
 enum PromptKind {
@@ -4047,16 +4064,86 @@ fn rect_button(
     response
 }
 
-fn fkey_button(ui: &mut Ui, key: &str, label: &str, p: &Palette) -> egui::Response {
-    let key_font = display_font(9.5);
-    let label_font = body_font(12.0);
-    let key_w = text_width(ui, key, &key_font) + 8.0;
+#[derive(Clone, Copy)]
+struct FkeyStyle {
+    key_size: f32,
+    label_size: f32,
+    pad: f32,
+    gap: f32,
+    key_pad: f32,
+    height: f32,
+    badge_height: f32,
+}
+
+impl FkeyStyle {
+    fn new(compact: bool) -> Self {
+        if compact {
+            Self {
+                key_size: 9.0,
+                label_size: 11.0,
+                pad: 3.0,
+                gap: 3.0,
+                key_pad: 4.0,
+                height: 26.0,
+                badge_height: 15.0,
+            }
+        } else {
+            Self {
+                key_size: 9.5,
+                label_size: 12.0,
+                pad: 6.0,
+                gap: 5.0,
+                key_pad: 8.0,
+                height: 28.0,
+                badge_height: 17.0,
+            }
+        }
+    }
+}
+
+fn fkey_spacing(compact: bool) -> f32 {
+    if compact {
+        1.5
+    } else {
+        3.0
+    }
+}
+
+fn fkey_width(ui: &Ui, key: &str, label: &str, compact: bool) -> f32 {
+    let style = FkeyStyle::new(compact);
+    let key_font = display_font(style.key_size);
+    let label_font = body_font(style.label_size);
+    text_width(ui, key, &key_font)
+        + style.key_pad
+        + style.gap
+        + text_width(ui, label, &label_font)
+        + style.pad * 2.0
+}
+
+fn fnbar_width(ui: &Ui, compact: bool, show_hints: bool) -> f32 {
+    let mut count = FunctionKey::ALL.len();
+    let mut width: f32 = FunctionKey::ALL
+        .iter()
+        .map(|(_, key, label)| fkey_width(ui, key, label, compact))
+        .sum();
+    if show_hints {
+        count += FNBAR_HINTS.len();
+        width += FNBAR_HINTS
+            .iter()
+            .map(|(key, label, _)| fkey_width(ui, key, label, compact))
+            .sum::<f32>();
+    }
+    width + count.saturating_sub(1) as f32 * fkey_spacing(compact)
+}
+
+fn fkey_button(ui: &mut Ui, key: &str, label: &str, p: &Palette, compact: bool) -> egui::Response {
+    let style = FkeyStyle::new(compact);
+    let key_font = display_font(style.key_size);
+    let label_font = body_font(style.label_size);
+    let key_w = text_width(ui, key, &key_font) + style.key_pad;
     let label_w = text_width(ui, label, &label_font);
-    let pad = 6.0;
-    let gap = 5.0;
-    let width = key_w + gap + label_w + pad * 2.0;
-    let height = 28.0;
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+    let width = key_w + style.gap + label_w + style.pad * 2.0;
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, style.height), Sense::click());
     let hovered = response.hovered();
     let pressed = response.is_pointer_button_down_on();
     let (fill, border) = if pressed {
@@ -4070,8 +4157,8 @@ fn fkey_button(ui: &mut Ui, key: &str, label: &str, p: &Palette) -> egui::Respon
     ui.painter()
         .rect_stroke(rect, 0.0, Stroke::new(1.0, border), StrokeKind::Inside);
     let badge_rect = Rect::from_center_size(
-        Pos2::new(rect.left() + pad + key_w / 2.0, rect.center().y),
-        Vec2::new(key_w, 17.0),
+        Pos2::new(rect.left() + style.pad + key_w / 2.0, rect.center().y),
+        Vec2::new(key_w, style.badge_height),
     );
     let (badge_fill, badge_border, badge_fg) = if pressed {
         (p.on_accent, p.on_accent, p.accent)
@@ -4100,7 +4187,7 @@ fn fkey_button(ui: &mut Ui, key: &str, label: &str, p: &Palette) -> egui::Respon
         p.text
     };
     ui.painter().text(
-        Pos2::new(badge_rect.right() + gap, rect.center().y),
+        Pos2::new(badge_rect.right() + style.gap, rect.center().y),
         Align2::LEFT_CENTER,
         label,
         label_font,
@@ -4448,32 +4535,6 @@ impl eframe::App for SpearmintApp {
                 });
         }
 
-        if self.show_key_hints {
-            egui::Panel::bottom("spearmint-keyhints")
-                .exact_size(KEY_HINT_H)
-                .show_separator_line(false)
-                .frame(
-                    Frame::new()
-                        .fill(p.bg_deep)
-                        .inner_margin(Margin {
-                            left: 14,
-                            right: 14,
-                            top: 4,
-                            bottom: 4,
-                        })
-                        .stroke(Stroke::new(1.0, p.line_dim)),
-                )
-                .show(ui, |ui| {
-                    ui.horizontal_centered(|ui| {
-                        ui.label(
-                            RichText::new("H 履歴  J 登録先  L 場所  N ネットワーク  Z 設定")
-                                .font(body_font(10.5))
-                                .color(p.text_dim),
-                        );
-                    });
-                });
-        }
-
         let fn_action = egui::Panel::bottom("spearmint-fnbar")
             .exact_size(FNBAR_H)
             .show_separator_line(false)
@@ -4526,8 +4587,15 @@ impl eframe::App for SpearmintApp {
         for action in top_actions {
             self.apply_top_action(action);
         }
-        if let Some(key) = fn_action {
-            self.perform_function(key);
+        if let Some(action) = fn_action {
+            match action {
+                FnbarAction::Function(key) => self.perform_function(key),
+                FnbarAction::History => self.open_history(),
+                FnbarAction::Favorites => self.open_favorites(),
+                FnbarAction::Places => self.open_places(),
+                FnbarAction::Network => self.open_network(),
+                FnbarAction::Settings => self.open_settings(),
+            }
         }
         self.apply_pane_actions(pane_actions);
 
@@ -5698,18 +5766,26 @@ impl SpearmintApp {
         }
     }
 
-    fn draw_fnbar(&self, ui: &mut Ui, p: &Palette) -> Option<FunctionKey> {
+    fn draw_fnbar(&self, ui: &mut Ui, p: &Palette) -> Option<FnbarAction> {
         let mut clicked = None;
+        let compact = fnbar_width(ui, false, self.show_key_hints) > ui.available_width();
         ui.horizontal_centered(|ui| {
-            ui.spacing_mut().item_spacing.x = 3.0;
+            ui.spacing_mut().item_spacing.x = fkey_spacing(compact);
             for (function, key, label) in FunctionKey::ALL {
-                let response = fkey_button(ui, key, label, p);
+                let response = fkey_button(ui, key, label, p, compact);
                 let response = match function.tooltip() {
                     Some(tip) => response.on_hover_text(tip),
                     None => response,
                 };
                 if response.clicked() {
-                    clicked = Some(function);
+                    clicked = Some(FnbarAction::Function(function));
+                }
+            }
+            if self.show_key_hints {
+                for (key, label, action) in FNBAR_HINTS {
+                    if fkey_button(ui, key, label, p, compact).clicked() {
+                        clicked = Some(action);
+                    }
                 }
             }
         });
@@ -10656,6 +10732,29 @@ fn draw_alert(ui: &mut Ui, p: &Palette, message: &str, action: &mut Option<Modal
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fnbar_keeps_all_hints_in_one_row_and_compacts_for_small_windows() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut widths = None;
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            widths = Some((
+                fnbar_width(ui, false, true),
+                fnbar_width(ui, true, true),
+                fnbar_width(ui, false, false),
+            ));
+        });
+        output.drop_without_applying_deltas();
+        let (normal, compact, without_hints) = widths.unwrap();
+        assert!(normal <= 1200.0, "default-width row overflowed: {normal}");
+        assert!(
+            normal > 940.0,
+            "test must exercise the compact layout: {normal}"
+        );
+        assert!(compact <= 940.0, "minimum-width row overflowed: {compact}");
+        assert!(without_hints <= 940.0);
+    }
 
     #[test]
     fn glob_matching_is_case_insensitive() {
