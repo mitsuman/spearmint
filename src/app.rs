@@ -100,6 +100,12 @@ fn horizontal_arrow_policy(active: Side, direction: Side) -> HorizontalArrow {
     }
 }
 
+/// `Shift+O` mirrors the active pane's current path into the other pane
+/// without switching which side is active.
+fn mirror_pane_target(active: Side, active_path: &Path) -> (Side, PathBuf) {
+    (active.other(), active_path.to_path_buf())
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum LoadPurpose {
     Initial,
@@ -1682,6 +1688,13 @@ impl SpearmintApp {
     fn follow_other_pane(&mut self) {
         let target = self.pane(self.active.other()).path.clone();
         self.navigate(self.active, target, None);
+    }
+
+    /// `Shift+O`: make the opposite pane follow the current pane's folder.
+    fn follow_active_pane(&mut self) {
+        let target = self.pane(self.active).path.clone();
+        let (side, target) = mirror_pane_target(self.active, &target);
+        self.navigate(side, target, None);
     }
 
     fn open_command_input(&mut self) {
@@ -5305,6 +5318,10 @@ impl SpearmintApp {
             self.open_compress_modal();
             return;
         }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::O)) {
+            self.follow_active_pane();
+            return;
+        }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::O)) {
             self.follow_other_pane();
             return;
@@ -8557,6 +8574,10 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 11] = [
             ("?", "ヘルプを開く"),
             ("C / M", "反対側へコピー / 移動"),
             ("O", "カレントペインを反対側ペインのフォルダへ移動"),
+            (
+                "Shift+O",
+                "反対側のペインをカレントペインのフォルダへ移動",
+            ),
             (":", "カレントペインのファイルマスク（空欄・*・*.* で解除）"),
             (
                 "F",
@@ -12339,6 +12360,25 @@ mod tests {
         assert_eq!(
             horizontal_arrow_policy(Side::Right, Side::Right),
             HorizontalArrow::Parent
+        );
+    }
+
+    #[test]
+    fn shift_o_mirrors_the_active_path_into_the_opposite_pane() {
+        let left = Path::new("/tmp/left");
+        let right = Path::new("/tmp/right");
+        assert_eq!(
+            mirror_pane_target(Side::Left, left),
+            (Side::Right, left.to_path_buf())
+        );
+        assert_eq!(
+            mirror_pane_target(Side::Right, right),
+            (Side::Left, right.to_path_buf())
+        );
+        let virtual_path = Path::new("/tmp/pack.zip#inner/sub");
+        assert_eq!(
+            mirror_pane_target(Side::Left, virtual_path),
+            (Side::Right, virtual_path.to_path_buf())
         );
     }
 
