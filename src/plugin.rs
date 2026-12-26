@@ -572,13 +572,18 @@ fn start_ffplay_stream(
     duration: Option<Duration>,
     fade_in: bool,
     fade_out: bool,
+    start_at: Duration,
 ) -> Result<AudioStart, String> {
     let dir = path.parent();
+    let remaining = duration.map(|duration| duration.saturating_sub(start_at));
     let mut decoder = Command::new(ffmpeg);
+    decoder.arg("-v").arg("error").arg("-nostdin");
+    if !start_at.is_zero() {
+        decoder
+            .arg("-ss")
+            .arg(format!("{:.3}", start_at.as_secs_f64()));
+    }
     decoder
-        .arg("-v")
-        .arg("error")
-        .arg("-nostdin")
         .arg("-re")
         .arg("-i")
         .arg(path)
@@ -608,7 +613,7 @@ fn start_ffplay_stream(
         .arg("-hide_banner")
         .arg("-loglevel")
         .arg("error");
-    if let Some(filter) = audio_fade_filter(duration, fade_in, fade_out) {
+    if let Some(filter) = audio_fade_filter(remaining, fade_in, fade_out) {
         player.arg("-af").arg(filter);
     }
     player
@@ -660,8 +665,21 @@ pub fn start_audio(
     fade_in: bool,
     fade_out: bool,
 ) -> Result<AudioStart, String> {
+    start_audio_from(path, duration, fade_in, fade_out, Duration::ZERO)
+}
+
+/// Spawn the best available player starting at `start_at`. Seeking is exact
+/// for the ffplay + ffmpeg PCM pipeline; players that cannot seek are skipped
+/// when `start_at` is non-zero so audio never restarts from the beginning.
+pub fn start_audio_from(
+    path: &Path,
+    duration: Option<Duration>,
+    fade_in: bool,
+    fade_out: bool,
+    start_at: Duration,
+) -> Result<AudioStart, String> {
     let ext = extension_lower(path).unwrap_or_default();
-    if is_tracker_extension(&ext) {
+    if start_at.is_zero() && is_tracker_extension(&ext) {
         if let Some(openmpt) = find_program("openmpt123") {
             let mut command = Command::new(openmpt);
             command.arg("--batch").arg("--quiet").arg("--").arg(path);
@@ -670,7 +688,9 @@ pub fn start_audio(
     }
     if let Some(ffplay) = find_program("ffplay") {
         if let Some(ffmpeg) = find_program("ffmpeg") {
-            return start_ffplay_stream(&ffplay, &ffmpeg, path, duration, fade_in, fade_out);
+            return start_ffplay_stream(
+                &ffplay, &ffmpeg, path, duration, fade_in, fade_out, start_at,
+            );
         }
         let mut command = Command::new(ffplay);
         command
@@ -679,6 +699,11 @@ pub fn start_audio(
             .arg("-hide_banner")
             .arg("-loglevel")
             .arg("error");
+        if !start_at.is_zero() {
+            command
+                .arg("-ss")
+                .arg(format!("{:.3}", start_at.as_secs_f64()));
+        }
         if let Some(filter) = audio_fade_filter(duration, fade_in, fade_out) {
             command.arg("-af").arg(filter);
         }
@@ -687,7 +712,8 @@ pub fn start_audio(
     }
     #[cfg(target_os = "macos")]
     {
-        if is_afplay_extension(&ext) && Path::new("/usr/bin/afplay").is_file() {
+        if start_at.is_zero() && is_afplay_extension(&ext) && Path::new("/usr/bin/afplay").is_file()
+        {
             let mut command = Command::new("/usr/bin/afplay");
             command.arg(path);
             return spawn_managed(command, "afplay", path);
@@ -695,7 +721,11 @@ pub fn start_audio(
     }
     if let Some(mpv) = find_program("mpv") {
         let mut command = Command::new(mpv);
-        command.arg("--no-video").arg("--really-quiet").arg(path);
+        command.arg("--no-video").arg("--really-quiet");
+        if !start_at.is_zero() {
+            command.arg(format!("--start={:.3}", start_at.as_secs_f64()));
+        }
+        command.arg(path);
         return spawn_managed(command, "mpv", path);
     }
     if let Some(vlc) = find_program("vlc").or_else(|| find_program("cvlc")) {
@@ -704,9 +734,15 @@ pub fn start_audio(
             .arg("--intf")
             .arg("dummy")
             .arg("--play-and-exit")
-            .arg("--quiet")
-            .arg(path);
+            .arg("--quiet");
+        if !start_at.is_zero() {
+            command.arg(format!("--start-time={:.3}", start_at.as_secs_f64()));
+        }
+        command.arg(path);
         return spawn_managed(command, "VLC", path);
+    }
+    if !start_at.is_zero() {
+        return Err("シーク後の音声再生には ffplay / mpv / VLC が必要です".to_owned());
     }
     #[cfg(target_os = "linux")]
     {

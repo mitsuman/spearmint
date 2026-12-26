@@ -20,6 +20,7 @@ use crate::plugin;
 pub const FRAME_WIDTH: usize = 1280;
 pub const FRAME_HEIGHT: usize = 720;
 pub const FRAME_BYTES: usize = FRAME_WIDTH * FRAME_HEIGHT * 4;
+pub const VIDEO_FPS: u32 = 30;
 const FRAME_CHANNEL_CAPACITY: usize = 2;
 const VIDEO_FILTER: &str = "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2:black,fps=30";
 
@@ -34,9 +35,14 @@ pub struct VideoInfo {
 }
 
 pub enum VideoMessage {
-    Frame(Vec<u8>),
+    Frame { pixels: Vec<u8>, index: u64 },
     Finished,
     Error(String),
+}
+
+/// Playback timestamp of a decoded frame, relative to the start of the file.
+pub fn frame_timestamp(seek_start: Duration, index: u64) -> Duration {
+    seek_start + Duration::from_secs_f64(index as f64 / f64::from(VIDEO_FPS))
 }
 
 pub struct VideoDecoder {
@@ -47,14 +53,25 @@ pub struct VideoDecoder {
 }
 
 impl VideoDecoder {
-    pub fn spawn(path: &Path, ctx: egui::Context) -> Result<Self, String> {
+    /// Spawn a decoder at `seek_start`. When `first_frame_only` is true, the
+    /// worker decodes exactly one frame (used to preview a paused seek) and
+    /// then waits until the caller stops it.
+    pub fn spawn(
+        path: &Path,
+        ctx: egui::Context,
+        seek_start: Duration,
+        first_frame_only: bool,
+    ) -> Result<Self, String> {
         let ffmpeg = plugin::find_program("ffmpeg")
             .ok_or_else(|| "動画の再生には ffmpeg（FFmpeg）が必要です".to_owned())?;
         let mut command = Command::new(ffmpeg);
+        command.arg("-v").arg("error").arg("-nostdin");
+        if !seek_start.is_zero() {
+            command
+                .arg("-ss")
+                .arg(format!("{:.3}", seek_start.as_secs_f64()));
+        }
         command
-            .arg("-v")
-            .arg("error")
-            .arg("-nostdin")
             .arg("-re")
             .arg("-i")
             .arg(path)
@@ -82,21 +99,39 @@ impl VideoDecoder {
         let child = Arc::new(Mutex::new(Some(child)));
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = cancel.clone();
+        let frame_only = Arc::new(AtomicBool::new(first_frame_only));
+        let worker_frame_only = frame_only.clone();
         let worker_child = child.clone();
         let (tx, frames) = sync_channel(FRAME_CHANNEL_CAPACITY);
         let thread = thread::spawn(move || {
             let mut buffer = vec![0u8; FRAME_BYTES];
             let mut error = None;
+            let mut frame_index = 0u64;
+            let mut primed = false;
             loop {
                 if worker_cancel.load(Ordering::Relaxed) {
                     break;
                 }
+                // A single-frame decoder emits its first frame, then stops
+                // reading until the UI stops the thread.
+                if primed && worker_frame_only.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
                 match stdout.read_exact(&mut buffer) {
                     Ok(()) => {
+                        let index = frame_index;
+                        frame_index = frame_index.saturating_add(1);
+                        primed = true;
                         let frame = std::mem::take(&mut buffer);
-                        match tx.try_send(VideoMessage::Frame(frame)) {
+                        match tx.try_send(VideoMessage::Frame {
+                            pixels: frame,
+                            index,
+                        }) {
                             Ok(()) => buffer = vec![0u8; FRAME_BYTES],
-                            Err(TrySendError::Full(VideoMessage::Frame(frame))) => buffer = frame,
+                            Err(TrySendError::Full(VideoMessage::Frame { pixels, .. })) => {
+                                buffer = pixels;
+                            }
                             Err(_) => break,
                         }
                         ctx.request_repaint();
@@ -132,8 +167,25 @@ impl VideoDecoder {
                     Some(error) => VideoMessage::Error(error),
                     None => VideoMessage::Finished,
                 };
-                let _ = tx.send(message);
-                ctx.request_repaint();
+                // Never block a final message forever: `stop()` joins this
+                // thread and drains the channel while waiting. Retry while
+                // the channel is full, but give cancellation priority.
+                let mut pending = Some(message);
+                while let Some(message) = pending.take() {
+                    if worker_cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    match tx.try_send(message) {
+                        Ok(()) => {
+                            ctx.request_repaint();
+                        }
+                        Err(TrySendError::Full(message)) => {
+                            pending = Some(message);
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(TrySendError::Disconnected(_)) => break,
+                    }
+                }
             }
         });
         Ok(Self {
@@ -280,5 +332,20 @@ mod tests {
         assert!(info.has_audio);
         assert!(parse_probe_json(br#"{"streams":[{"codec_type":"audio"}]}"#).is_err());
         assert!(parse_probe_json(b"not json").is_err());
+    }
+
+    #[test]
+    fn frame_timestamps_follow_the_output_frame_rate_and_seek_offset() {
+        let start = Duration::from_secs(7);
+        assert_eq!(frame_timestamp(start, 0), start);
+        assert_eq!(
+            frame_timestamp(start, 15),
+            start + Duration::from_millis(500)
+        );
+        assert_eq!(frame_timestamp(start, 30), start + Duration::from_secs(1));
+        assert_eq!(
+            frame_timestamp(Duration::ZERO, 449),
+            Duration::from_secs_f64(449.0 / 30.0)
+        );
     }
 }

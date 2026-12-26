@@ -39,6 +39,9 @@ const DATE_W: f32 = 122.0;
 const SIZE_W: f32 = 78.0;
 const BINARY_LOAD_CHUNK: usize = 512 * 1024;
 const VIEWER_BINARY_LINE_H: f32 = 19.0;
+const VIDEO_TRANSPORT_H: f32 = 58.0;
+const VIDEO_SEEK_SMALL_SECS: i64 = 5;
+const VIDEO_SEEK_LARGE_SECS: i64 = 30;
 const PLAYBACK_BAR_H: f32 = 26.0;
 const FIND_BAR_H: f32 = 34.0;
 
@@ -391,19 +394,26 @@ struct ViewerImage {
 struct ViewerVideo {
     info: crate::video::VideoInfo,
     texture: Option<egui::TextureHandle>,
-    started: Instant,
+    position: Duration,
+    paused: bool,
     finished: bool,
+    /// Progress-bar drag preview; committed to a real seek on release.
+    scrub: Option<Duration>,
 }
 
 struct ViewerVideoPlayback {
     request_id: u64,
     decoder: crate::video::VideoDecoder,
+    /// File time corresponding to decoded frame index 0.
+    start_offset: Duration,
+    paused: bool,
 }
 
 struct ViewerVideoAudio {
-    cancel: Arc<AtomicBool>,
     fade_out: Option<Arc<AtomicBool>>,
-    handle: thread::JoinHandle<()>,
+    /// Owned directly so a paused/seeked stream can never signal a reaped
+    /// process; `try_wait` polls for natural exit on the UI thread.
+    child: Option<std::process::Child>,
 }
 
 #[derive(Clone)]
@@ -852,6 +862,8 @@ enum ModalAction {
     ConflictCancel,
     CancelTransfer,
     LoadViewerMore,
+    ToggleViewerVideoPause,
+    SeekViewerVideo(Duration),
     SetTheme(ThemeName),
     ToggleHidden,
     ToggleScanlines,
@@ -3125,8 +3137,10 @@ impl SpearmintApp {
                 ViewerContent::Video(ViewerVideo {
                     info,
                     texture: None,
-                    started: Instant::now(),
+                    position: Duration::ZERO,
+                    paused: false,
                     finished: false,
+                    scrub: None,
                 })
             }
             Err(err) => ViewerContent::Failed(err),
@@ -3165,11 +3179,50 @@ impl SpearmintApp {
         if self.audio_playback.is_some() {
             self.stop_audio_playback();
         }
-        match crate::video::VideoDecoder::spawn(&path, self.ctx.clone()) {
+        self.begin_viewer_video_at(request_id, &path, &info, Duration::ZERO, false);
+    }
+
+    /// Start a fresh decoder (and audio when playing) at `target`. The caller
+    /// has already stopped any previous playback.
+    fn begin_viewer_video_at(
+        &mut self,
+        request_id: u64,
+        path: &Path,
+        info: &crate::video::VideoInfo,
+        target: Duration,
+        paused: bool,
+    ) {
+        let target = info
+            .duration
+            .map(|duration| target.min(duration))
+            .unwrap_or(target);
+        let at_end = info.duration.is_some_and(|duration| target >= duration);
+        {
+            let Some(Modal::Viewer(viewer)) = self.modal.as_mut() else {
+                return;
+            };
+            if viewer.request_id != request_id {
+                return;
+            }
+            let ViewerContent::Video(video) = &mut viewer.content else {
+                return;
+            };
+            video.position = target;
+            video.paused = paused && !at_end;
+            video.finished = at_end;
+            video.scrub = None;
+        }
+        self.ctx.request_repaint();
+        if at_end {
+            return;
+        }
+        match crate::video::VideoDecoder::spawn(path, self.ctx.clone(), target, paused) {
             Ok(decoder) => {
                 self.viewer_video = Some(ViewerVideoPlayback {
                     request_id,
                     decoder,
+                    start_offset: target,
+                    paused,
                 });
             }
             Err(err) => {
@@ -3181,30 +3234,28 @@ impl SpearmintApp {
                 return;
             }
         }
-        if info.has_audio {
-            self.start_viewer_video_audio(&path, info.duration);
+        if !paused && info.has_audio {
+            self.start_viewer_video_audio_at(path, info.duration, target);
         }
     }
 
-    fn start_viewer_video_audio(&mut self, path: &Path, duration: Option<Duration>) {
-        self.stop_viewer_video_audio(false);
+    fn start_viewer_video_audio_at(
+        &mut self,
+        path: &Path,
+        duration: Option<Duration>,
+        start_at: Duration,
+    ) {
         if let Ok(plugin::AudioStart::Managed(audio)) =
-            plugin::start_audio(path, duration, false, false)
+            plugin::start_audio_from(path, duration, false, false, start_at)
         {
             let plugin::ManagedAudio {
                 player: _,
                 child,
                 fade_out,
             } = audio;
-            let cancel = Arc::new(AtomicBool::new(false));
-            let worker_cancel = cancel.clone();
-            let handle = thread::spawn(move || {
-                let _ = plugin::wait_audio(child, &worker_cancel);
-            });
             self.viewer_video_audio = Some(ViewerVideoAudio {
-                cancel,
                 fade_out,
-                handle,
+                child: Some(child),
             });
         }
     }
@@ -3216,26 +3267,85 @@ impl SpearmintApp {
         self.stop_viewer_video_audio(false);
     }
 
-    fn stop_viewer_video_audio(&mut self, wait_for_fade: bool) {
-        let Some(audio) = self.viewer_video_audio.take() else {
+    /// Kill the current audio promptly (used for pausing, seeks, and
+    /// restarts). Paused playback has no running audio process.
+    fn stop_viewer_video_audio_immediate(&mut self) {
+        let Some(mut audio) = self.viewer_video_audio.take() else {
             return;
         };
+        if let Some(mut child) = audio.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    /// Stop audio when closing or quitting. When exiting while playing, fade
+    /// the stream before terminating it; normal cleanup kills immediately.
+    fn stop_viewer_video_audio(&mut self, wait_for_fade: bool) {
+        let Some(mut audio) = self.viewer_video_audio.take() else {
+            return;
+        };
+        let Some(mut child) = audio.child.take() else {
+            return;
+        };
+        let already_exited = matches!(child.try_wait(), Ok(Some(_)) | Err(_));
+        if already_exited {
+            return;
+        }
+        if !wait_for_fade {
+            if let Some(fade_out) = &audio.fade_out {
+                fade_out.store(true, Ordering::Relaxed);
+                // Detach only the reaper; the audio owner is gone, so this pid
+                // will never receive another pause/resume signal.
+                thread::spawn(move || {
+                    let _ = child.wait();
+                });
+            } else {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            return;
+        }
         if let Some(fade_out) = &audio.fade_out {
             fade_out.store(true, Ordering::Relaxed);
-            if wait_for_fade {
-                let deadline = Instant::now() + Duration::from_millis(2500);
-                while !audio.handle.is_finished() && Instant::now() < deadline {
-                    thread::sleep(Duration::from_millis(5));
+            let deadline = Instant::now() + Duration::from_millis(2500);
+            let mut exited = false;
+            while Instant::now() < deadline {
+                match child.try_wait() {
+                    Ok(Some(_)) => {
+                        exited = true;
+                        break;
+                    }
+                    Ok(None) => thread::sleep(Duration::from_millis(5)),
+                    Err(_) => break,
                 }
             }
-        } else {
-            audio.cancel.store(true, Ordering::Relaxed);
-        }
-        if wait_for_fade {
-            if !audio.handle.is_finished() {
-                audio.cancel.store(true, Ordering::Relaxed);
+            if exited {
+                return;
             }
-            let _ = audio.handle.join();
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    fn poll_viewer_video_audio(&mut self) {
+        let remove = match self.viewer_video_audio.as_mut() {
+            Some(audio) => match audio.child.as_mut() {
+                Some(child) => match child.try_wait() {
+                    Ok(Some(_)) => true,
+                    Ok(None) => false,
+                    Err(_) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        true
+                    }
+                },
+                None => true,
+            },
+            None => false,
+        };
+        if remove {
+            self.viewer_video_audio = None;
         }
     }
 
@@ -3246,7 +3356,91 @@ impl SpearmintApp {
         self.stop_viewer_video_audio(true);
     }
 
+    fn toggle_viewer_video_pause(&mut self) {
+        let ctx = self.ctx.clone();
+        let (request_id, finished, paused, position, path, info) = match self.modal.as_ref() {
+            Some(Modal::Viewer(viewer)) => {
+                let ViewerContent::Video(video) = &viewer.content else {
+                    return;
+                };
+                (
+                    viewer.request_id,
+                    video.finished,
+                    video.paused,
+                    video.position,
+                    viewer.path.clone(),
+                    video.info.clone(),
+                )
+            }
+            _ => return,
+        };
+        if finished {
+            if let Some(mut playback) = self.viewer_video.take() {
+                playback.decoder.stop();
+            }
+            self.stop_viewer_video_audio_immediate();
+            self.begin_viewer_video_at(request_id, &path, &info, Duration::ZERO, false);
+            return;
+        }
+        if paused {
+            // Resume at the displayed frame's timestamp with a fresh decoder
+            // and audio stream. This avoids ffmpeg -re catching up in a burst
+            // after a suspended process and keeps audio aligned with video.
+            if let Some(mut playback) = self.viewer_video.take() {
+                playback.decoder.stop();
+            }
+            self.stop_viewer_video_audio_immediate();
+            self.begin_viewer_video_at(request_id, &path, &info, position, false);
+            return;
+        }
+        // Pause: discard the live decoder and audio immediately. The current
+        // texture and frame timestamp stay on screen until playback resumes.
+        if let Some(mut playback) = self.viewer_video.take() {
+            playback.decoder.stop();
+        }
+        self.stop_viewer_video_audio_immediate();
+        if let Some(Modal::Viewer(viewer)) = self.modal.as_mut() {
+            if viewer.request_id == request_id {
+                if let ViewerContent::Video(video) = &mut viewer.content {
+                    video.paused = true;
+                    video.scrub = None;
+                }
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    fn seek_viewer_video(&mut self, target: Duration) {
+        let (request_id, was_paused, path, info) = match self.modal.as_ref() {
+            Some(Modal::Viewer(viewer)) => {
+                let ViewerContent::Video(video) = &viewer.content else {
+                    return;
+                };
+                (
+                    viewer.request_id,
+                    video.paused && !video.finished,
+                    viewer.path.clone(),
+                    video.info.clone(),
+                )
+            }
+            _ => return,
+        };
+        if self
+            .viewer_video
+            .as_ref()
+            .is_some_and(|playback| playback.request_id != request_id)
+        {
+            return;
+        }
+        if let Some(mut playback) = self.viewer_video.take() {
+            playback.decoder.stop();
+        }
+        self.stop_viewer_video_audio_immediate();
+        self.begin_viewer_video_at(request_id, &path, &info, target, was_paused);
+    }
+
     fn poll_viewer_video(&mut self, ctx: &egui::Context) {
+        self.poll_viewer_video_audio();
         let active_video = matches!(
             self.modal.as_ref(),
             Some(Modal::Viewer(viewer)) if matches!(viewer.content, ViewerContent::Video(_))
@@ -3257,10 +3451,10 @@ impl SpearmintApp {
             }
             return;
         }
-        let Some(request_id) = self
+        let Some((request_id, preview)) = self
             .viewer_video
             .as_ref()
-            .map(|playback| playback.request_id)
+            .map(|playback| (playback.request_id, playback.paused))
         else {
             return;
         };
@@ -3270,7 +3464,12 @@ impl SpearmintApp {
         if let Some(playback) = self.viewer_video.as_ref() {
             while let Some(message) = playback.decoder.try_next() {
                 match message {
-                    crate::video::VideoMessage::Frame(pixels) => frame = Some(pixels),
+                    crate::video::VideoMessage::Frame { pixels, index } => {
+                        frame = Some((
+                            pixels,
+                            crate::video::frame_timestamp(playback.start_offset, index),
+                        ));
+                    }
                     crate::video::VideoMessage::Finished => finished = true,
                     crate::video::VideoMessage::Error(err) => error = Some(err),
                 }
@@ -3280,12 +3479,21 @@ impl SpearmintApp {
             return;
         }
         let ended = finished || error.is_some();
+        // A paused seek uses a decoder that emits just its first frame. Once
+        // that frame is installed, stop the decoder and keep the texture as a
+        // still preview while paused.
+        let preview_ready = preview && frame.is_some();
         if let Some(Modal::Viewer(viewer)) = self.modal.as_mut() {
             if viewer.request_id == request_id {
                 if let Some(err) = error {
                     viewer.content = ViewerContent::Failed(err);
                 } else if let ViewerContent::Video(video) = &mut viewer.content {
-                    if let Some(pixels) = frame {
+                    if let Some((pixels, timestamp)) = frame {
+                        video.position = video
+                            .info
+                            .duration
+                            .map(|duration| timestamp.min(duration))
+                            .unwrap_or(timestamp);
                         let image = egui::ColorImage::from_rgba_unmultiplied(
                             [crate::video::FRAME_WIDTH, crate::video::FRAME_HEIGHT],
                             &pixels,
@@ -3302,12 +3510,21 @@ impl SpearmintApp {
                     }
                     if finished {
                         video.finished = true;
+                        video.paused = false;
+                        video.scrub = None;
+                        if let Some(duration) = video.info.duration {
+                            video.position = duration;
+                        }
                     }
                 }
             }
         }
         if ended {
             self.stop_viewer_video();
+        } else if preview_ready {
+            if let Some(mut playback) = self.viewer_video.take() {
+                playback.decoder.stop();
+            }
         }
         ctx.request_repaint();
     }
@@ -5498,6 +5715,36 @@ impl SpearmintApp {
                 return false;
             }
         }
+        let video_view = matches!(
+            self.modal.as_ref(),
+            Some(Modal::Viewer(viewer)) if matches!(viewer.content, ViewerContent::Video(_))
+        );
+        if video_view {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Space)) {
+                self.toggle_viewer_video_pause();
+                return false;
+            }
+            let seek_delta = if ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::ArrowLeft)) {
+                Some(-VIDEO_SEEK_LARGE_SECS)
+            } else if ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::ArrowRight)) {
+                Some(VIDEO_SEEK_LARGE_SECS)
+            } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowLeft)) {
+                Some(-VIDEO_SEEK_SMALL_SECS)
+            } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowRight)) {
+                Some(VIDEO_SEEK_SMALL_SECS)
+            } else {
+                None
+            };
+            if let Some(delta) = seek_delta {
+                if let Some(Modal::Viewer(viewer)) = self.modal.as_ref() {
+                    if let ViewerContent::Video(video) = &viewer.content {
+                        let target = video_seek_target(video.position, delta, video.info.duration);
+                        self.seek_viewer_video(target);
+                    }
+                }
+                return false;
+            }
+        }
         let Some(Modal::Viewer(viewer)) = self.modal.as_mut() else {
             return false;
         };
@@ -6344,13 +6591,67 @@ fn format_playback_position(elapsed: Duration, duration: Option<Duration>) -> St
     let Some(total) = duration.filter(|duration| !duration.is_zero()) else {
         return elapsed_text;
     };
-    let percent = (elapsed.as_secs() as f64 / total.as_secs_f64() * 100.0)
+    let percent = (elapsed.as_secs_f64() / total.as_secs_f64() * 100.0)
         .clamp(0.0, 100.0)
         .round() as u32;
     format!(
         "{elapsed_text} / {} ({percent:>2}%)",
         format_playback_elapsed(total)
     )
+}
+
+fn clamp_video_position(position: Duration, duration: Option<Duration>) -> Duration {
+    duration
+        .map(|duration| position.min(duration))
+        .unwrap_or(position)
+}
+
+fn video_status_label(
+    position: Duration,
+    duration: Option<Duration>,
+    paused: bool,
+    finished: bool,
+    scrub: Option<Duration>,
+) -> String {
+    let label = if scrub.is_some() {
+        "シーク"
+    } else if finished {
+        "再生終了"
+    } else if paused {
+        "一時停止中"
+    } else {
+        "再生中"
+    };
+    let shown = if finished {
+        duration.unwrap_or(position)
+    } else {
+        clamp_video_position(scrub.unwrap_or(position), duration)
+    };
+    format!("{label} {}", format_playback_position(shown, duration))
+}
+
+fn video_progress_fraction(position: Duration, duration: Option<Duration>) -> f32 {
+    let Some(duration) = duration.filter(|duration| !duration.is_zero()) else {
+        return 0.0;
+    };
+    (position.as_secs_f64() / duration.as_secs_f64()).clamp(0.0, 1.0) as f32
+}
+
+fn video_seek_target(position: Duration, delta_secs: i64, duration: Option<Duration>) -> Duration {
+    let seconds = (position.as_secs_f64() + delta_secs as f64).max(0.0);
+    let target = Duration::from_secs_f64(seconds);
+    duration
+        .map(|duration| target.min(duration))
+        .unwrap_or(target)
+}
+
+fn video_scrub_position(x: f32, track: Rect, duration: Duration) -> Duration {
+    let fraction = if track.width() > 0.0 {
+        ((x - track.left()) / track.width()).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    Duration::from_secs_f64(duration.as_secs_f64() * f64::from(fraction))
 }
 
 fn draw_loop_indicator(painter: &egui::Painter, center: Pos2, color: Color32) {
@@ -7343,6 +7644,8 @@ impl SpearmintApp {
                 }
             }
             ModalAction::LoadViewerMore => self.load_more_binary(),
+            ModalAction::ToggleViewerVideoPause => self.toggle_viewer_video_pause(),
+            ModalAction::SeekViewerVideo(position) => self.seek_viewer_video(position),
             ModalAction::SubmitArchive => self.submit_archive(),
             ModalAction::SetArchiveFormat(format) => self.set_archive_format(format),
             ModalAction::CancelArchive => {
@@ -8383,7 +8686,11 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 11] = [
             ),
             (
                 "動画",
-                "自動再生（シーク・一時停止は未対応、F で全画面表示）",
+                "自動再生 ・ Space: 一時停止 / 再生 ・ ← / →: ±5秒 ・ Shift+← / →: ±30秒",
+            ),
+            (
+                "動画の再生位置",
+                "下部バーに現在 / 全体と % を表示。バーをクリック / ドラッグ、または 5秒戻る・進む・30秒戻る・進むボタンでシーク",
             ),
             ("PgUp / PgDn", "ページ単位でスクロール"),
             ("G / Shift+G", "先頭 / 末尾へ"),
@@ -10153,6 +10460,194 @@ fn viewer_content_height(available_height: f32, fullscreen: bool) -> f32 {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn draw_video_transport(
+    ui: &mut Ui,
+    p: &Palette,
+    rect: Rect,
+    request_id: u64,
+    video: &mut ViewerVideo,
+    action: &mut Option<ModalAction>,
+    overlay: bool,
+) {
+    if overlay {
+        ui.painter()
+            .rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(3, 7, 5, 218));
+    }
+    let inner = if overlay {
+        Rect::from_min_max(
+            Pos2::new(rect.left() + 20.0, rect.top() + 4.0),
+            Pos2::new(rect.right() - 20.0, rect.bottom() - 4.0),
+        )
+    } else {
+        rect.shrink2(Vec2::new(2.0, 2.0))
+    };
+    if inner.width() < 120.0 || inner.height() < 28.0 {
+        return;
+    }
+
+    let button_top = inner.top();
+    let button_h = 24.0;
+    let font = body_font(11.0);
+    let toggle_label = if video.finished {
+        "最初から再生"
+    } else if video.paused {
+        "再生"
+    } else {
+        "一時停止"
+    };
+    let toggle_w = (text_width(ui, toggle_label, &font) + 22.0).max(62.0);
+    let toggle_rect = Rect::from_min_size(
+        Pos2::new(inner.left(), button_top),
+        Vec2::new(toggle_w, button_h),
+    );
+    if rect_button(
+        ui,
+        Id::unique(("viewer-video-toggle", request_id)),
+        toggle_rect,
+        toggle_label,
+        &font,
+        BtnKind::Primary,
+        false,
+        true,
+        p,
+    )
+    .clicked()
+    {
+        *action = Some(ModalAction::ToggleViewerVideoPause);
+    }
+    let mut x = toggle_rect.right() + 6.0;
+    for (label, delta) in [
+        ("5秒戻る", -VIDEO_SEEK_SMALL_SECS),
+        ("5秒進む", VIDEO_SEEK_SMALL_SECS),
+        ("30秒戻る", -VIDEO_SEEK_LARGE_SECS),
+        ("30秒進む", VIDEO_SEEK_LARGE_SECS),
+    ] {
+        let width = text_width(ui, label, &font) + 16.0;
+        let rect = Rect::from_min_size(Pos2::new(x, button_top), Vec2::new(width, button_h));
+        if rect.right() > inner.right() {
+            break;
+        }
+        if rect_button(
+            ui,
+            Id::unique(("viewer-video-step", request_id, delta)),
+            rect,
+            label,
+            &font,
+            BtnKind::Normal,
+            false,
+            true,
+            p,
+        )
+        .clicked()
+        {
+            let target = video_seek_target(video.position, delta, video.info.duration);
+            video.scrub = None;
+            *action = Some(ModalAction::SeekViewerVideo(target));
+        }
+        x = rect.right() + 6.0;
+    }
+
+    let status_font = body_font(11.5);
+    let status = video_status_label(
+        video.position,
+        video.info.duration,
+        video.paused,
+        video.finished,
+        video.scrub,
+    );
+    let status_left = x + 4.0;
+    let status_width = (inner.right() - status_left).max(0.0);
+    if status_width > 20.0 {
+        let shown = elide_start(ui, &status, &status_font, status_width);
+        let color = if video.finished {
+            p.text_muted
+        } else if video.paused || video.scrub.is_some() {
+            p.mark
+        } else {
+            p.accent
+        };
+        ui.painter().text(
+            Pos2::new(inner.right(), button_top + button_h / 2.0),
+            Align2::RIGHT_CENTER,
+            shown,
+            status_font,
+            color,
+        );
+    }
+
+    let center_y = inner.bottom() - 8.0;
+    let track_rect = Rect::from_min_max(
+        Pos2::new(inner.left(), center_y - 3.0),
+        Pos2::new(inner.right(), center_y + 3.0),
+    );
+    let hit_rect = Rect::from_min_max(
+        Pos2::new(inner.left(), center_y - 10.0),
+        Pos2::new(inner.right(), center_y + 10.0),
+    );
+    let seekable = video.info.duration.filter(|duration| !duration.is_zero());
+    let response = ui.interact(
+        hit_rect,
+        Id::unique(("viewer-video-progress", request_id)),
+        if seekable.is_some() {
+            Sense::click_and_drag()
+        } else {
+            Sense::hover()
+        },
+    );
+    if let Some(duration) = seekable {
+        if response.is_pointer_button_down_on() {
+            if let Some(position) = response.interact_pointer_pos() {
+                video.scrub = Some(video_scrub_position(position.x, track_rect, duration));
+            }
+        }
+        if response.hovered() || response.is_pointer_button_down_on() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+    }
+    let shown_position = video.scrub.unwrap_or(video.position);
+    let fraction = video_progress_fraction(shown_position, seekable);
+    let painter = ui.painter().with_clip_rect(hit_rect);
+    painter.rect_filled(
+        track_rect,
+        2.0,
+        if overlay {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 45)
+        } else {
+            p.panel_header
+        },
+    );
+    let filled_w = track_rect.width() * fraction;
+    if filled_w > 0.0 {
+        let filled = Rect::from_min_size(track_rect.min, Vec2::new(filled_w, track_rect.height()));
+        painter.rect_filled(
+            filled,
+            2.0,
+            if seekable.is_some() {
+                p.accent
+            } else {
+                p.text_dim
+            },
+        );
+    }
+    if seekable.is_some() {
+        painter.circle_filled(
+            Pos2::new(track_rect.left() + filled_w, center_y),
+            4.5,
+            if response.hovered() || response.is_pointer_button_down_on() {
+                p.text
+            } else {
+                p.accent
+            },
+        );
+        if response.drag_stopped() || response.clicked() {
+            if let Some(target) = video.scrub.take() {
+                *action = Some(ModalAction::SeekViewerVideo(target));
+            }
+        }
+    }
+}
+
 fn draw_viewer(
     ui: &mut Ui,
     p: &Palette,
@@ -10283,8 +10778,13 @@ fn draw_viewer(
         ui.add_space(6.0);
     }
 
-    // Leave room for the hint line and button row below the content.
-    let view_h = viewer_content_height(ui.available_height(), fullscreen);
+    // Leave room for the hint line and button row below the content, plus
+    // the video transport strip when not fullscreen.
+    let video_content = matches!(viewer.content, ViewerContent::Video(_));
+    let mut view_h = viewer_content_height(ui.available_height(), fullscreen);
+    if video_content && !fullscreen {
+        view_h = (view_h - VIDEO_TRANSPORT_H - 6.0).max(100.0);
+    }
     viewer.view_height = view_h;
 
     Frame::new()
@@ -10482,10 +10982,47 @@ fn draw_viewer(
                     }
                 }
             }
+            if fullscreen && matches!(viewer.content, ViewerContent::Video(_)) {
+                let overlay_rect = Rect::from_min_max(
+                    Pos2::new(
+                        content_rect.left(),
+                        content_rect.bottom() - VIDEO_TRANSPORT_H,
+                    ),
+                    content_rect.right_bottom(),
+                );
+                if let ViewerContent::Video(video) = &mut viewer.content {
+                    draw_video_transport(
+                        ui,
+                        p,
+                        overlay_rect,
+                        viewer.request_id,
+                        video,
+                        action,
+                        true,
+                    );
+                }
+            }
         });
 
     if fullscreen {
         return;
+    }
+
+    if let ViewerContent::Video(video) = &mut viewer.content {
+        ui.add_space(6.0);
+        let (transport_rect, _) = ui.allocate_exact_size(
+            Vec2::new(ui.available_width(), VIDEO_TRANSPORT_H),
+            Sense::hover(),
+        );
+        draw_video_transport(
+            ui,
+            p,
+            transport_rect,
+            viewer.request_id,
+            video,
+            action,
+            false,
+        );
     }
 
     let image_mode = matches!(viewer.content, ViewerContent::Image(_));
@@ -10506,20 +11043,14 @@ fn draw_viewer(
                 "↑↓: 前後の画像 ・ HJKL / ←→: 移動 ・ +/-: ズーム ・ [ ]: Fit / 100% ・ F: 全画面 ・ Enter / V / Q / Esc: 閉じる".to_owned()
             }
             ViewerContent::Video(video) => {
-                let status = if video.finished {
-                    "再生終了".to_owned()
+                let toggle = if video.finished {
+                    "Space: 最初から再生"
                 } else {
-                    let elapsed = video
-                        .info
-                        .duration
-                        .map(|duration| video.started.elapsed().min(duration))
-                        .unwrap_or_else(|| video.started.elapsed());
-                    format!(
-                        "再生中 {}",
-                        format_playback_position(elapsed, video.info.duration)
-                    )
+                    "Space: 再生 / 一時停止"
                 };
-                format!("{status} ・ F: 全画面 ・ Enter / V / Q / Esc: 閉じる")
+                format!(
+                    "{toggle} ・ ← / →: 5秒シーク ・ Shift+← / →: 30秒 ・ F: 全画面 ・ Enter / V / Q / Esc: 閉じる"
+                )
             }
         }
     };
@@ -11323,6 +11854,249 @@ mod tests {
         assert_eq!(
             format_playback_position(Duration::from_secs(30), Some(Duration::ZERO)),
             "00:30"
+        );
+        assert_eq!(
+            format_playback_position(Duration::from_millis(1_500), Some(Duration::from_secs(2))),
+            "00:01 / 00:02 (75%)"
+        );
+    }
+
+    #[test]
+    fn video_transport_status_reports_playing_paused_finished_and_scrubbing() {
+        let total = Some(Duration::from_secs(100));
+        assert_eq!(
+            video_status_label(Duration::from_secs(5), total, false, false, None),
+            "再生中 00:05 / 01:40 ( 5%)"
+        );
+        assert_eq!(
+            video_status_label(Duration::from_secs(30), total, true, false, None),
+            "一時停止中 00:30 / 01:40 (30%)"
+        );
+        assert_eq!(
+            video_status_label(Duration::from_secs(125), total, false, true, None),
+            "再生終了 01:40 / 01:40 (100%)"
+        );
+        assert_eq!(
+            video_status_label(
+                Duration::from_secs(5),
+                total,
+                false,
+                false,
+                Some(Duration::from_secs(30))
+            ),
+            "シーク 00:30 / 01:40 (30%)"
+        );
+        assert_eq!(
+            video_status_label(Duration::from_secs(7), None, false, true, None),
+            "再生終了 00:07"
+        );
+    }
+
+    #[test]
+    fn video_transport_progress_and_seek_targets_are_clamped() {
+        let duration = Some(Duration::from_secs(100));
+        assert_eq!(video_progress_fraction(Duration::ZERO, duration), 0.0);
+        assert_eq!(
+            video_progress_fraction(Duration::from_secs(25), duration),
+            0.25
+        );
+        assert_eq!(
+            video_progress_fraction(Duration::from_secs(120), duration),
+            1.0
+        );
+        assert_eq!(video_progress_fraction(Duration::from_secs(5), None), 0.0);
+        assert_eq!(
+            video_progress_fraction(Duration::from_secs(5), Some(Duration::ZERO)),
+            0.0
+        );
+
+        let position = Duration::from_secs(7);
+        assert_eq!(
+            video_seek_target(position, 5, duration),
+            Duration::from_secs(12)
+        );
+        assert_eq!(video_seek_target(position, -30, duration), Duration::ZERO);
+        assert_eq!(
+            video_seek_target(Duration::from_secs(95), 30, duration),
+            Duration::from_secs(100)
+        );
+        assert_eq!(
+            video_seek_target(position, 30, None),
+            Duration::from_secs(37)
+        );
+
+        let track = Rect::from_min_max(Pos2::new(10.0, 0.0), Pos2::new(110.0, 10.0));
+        let total = Duration::from_secs(100);
+        assert_eq!(video_scrub_position(10.0, track, total), Duration::ZERO);
+        assert_eq!(
+            video_scrub_position(35.0, track, total),
+            Duration::from_secs(25)
+        );
+        assert_eq!(
+            video_scrub_position(200.0, track, total),
+            Duration::from_secs(100)
+        );
+        assert_eq!(video_scrub_position(0.0, track, total), Duration::ZERO);
+    }
+
+    #[test]
+    fn video_transport_buttons_and_seekbar_handle_pointer_input() {
+        fn test_video() -> ViewerVideo {
+            ViewerVideo {
+                info: crate::video::VideoInfo {
+                    width: 1280,
+                    height: 720,
+                    duration: Some(Duration::from_secs(100)),
+                    has_audio: true,
+                    format: "MP4".to_owned(),
+                    size: 0,
+                },
+                texture: None,
+                position: Duration::from_secs(10),
+                paused: false,
+                finished: false,
+                scrub: None,
+            }
+        }
+
+        fn frame(
+            ctx: &egui::Context,
+            video: &mut ViewerVideo,
+            action: &mut Option<ModalAction>,
+            time: f64,
+            events: Vec<egui::Event>,
+        ) {
+            let p = Palette::new(ThemeName::Mint);
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 100.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(raw, |ui| {
+                draw_video_transport(
+                    ui,
+                    &p,
+                    Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 58.0)),
+                    7,
+                    video,
+                    action,
+                    false,
+                );
+            })
+            .drop_without_applying_deltas();
+        }
+
+        fn button(pos: Pos2, pressed: bool) -> egui::Event {
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }
+        }
+
+        let ctx = egui::Context::default();
+        let mut video = test_video();
+        let mut action = None;
+        let toggle = Pos2::new(20.0, 14.0);
+        // Hover for a frame first so egui's hit-test has the widget rect.
+        frame(
+            &ctx,
+            &mut video,
+            &mut action,
+            0.0,
+            vec![egui::Event::PointerMoved(toggle)],
+        );
+        frame(
+            &ctx,
+            &mut video,
+            &mut action,
+            0.1,
+            vec![egui::Event::PointerMoved(toggle), button(toggle, true)],
+        );
+        assert!(action.is_none());
+        frame(
+            &ctx,
+            &mut video,
+            &mut action,
+            0.2,
+            vec![egui::Event::PointerMoved(toggle), button(toggle, false)],
+        );
+        assert!(matches!(action, Some(ModalAction::ToggleViewerVideoPause)));
+
+        // A click halfway along the track seeks to the midpoint.
+        let ctx = egui::Context::default();
+        let mut video = test_video();
+        let mut action = None;
+        let half = Pos2::new(400.0, 48.0);
+        frame(
+            &ctx,
+            &mut video,
+            &mut action,
+            0.0,
+            vec![egui::Event::PointerMoved(half)],
+        );
+        frame(
+            &ctx,
+            &mut video,
+            &mut action,
+            0.1,
+            vec![egui::Event::PointerMoved(half), button(half, true)],
+        );
+        assert!(video.scrub.is_some());
+        assert!(action.is_none());
+        frame(
+            &ctx,
+            &mut video,
+            &mut action,
+            0.2,
+            vec![egui::Event::PointerMoved(half), button(half, false)],
+        );
+        assert!(
+            matches!(action, Some(ModalAction::SeekViewerVideo(target)) if target.abs_diff(Duration::from_secs(50)) < Duration::from_millis(1))
+        );
+
+        // Dragging from 75% to 25% previews while held, then seeks on release.
+        let ctx = egui::Context::default();
+        let mut video = test_video();
+        let mut action = None;
+        let start = Pos2::new(599.0, 48.0);
+        let end = Pos2::new(201.0, 48.0);
+        frame(
+            &ctx,
+            &mut video,
+            &mut action,
+            0.0,
+            vec![egui::Event::PointerMoved(start)],
+        );
+        frame(
+            &ctx,
+            &mut video,
+            &mut action,
+            0.1,
+            vec![egui::Event::PointerMoved(start), button(start, true)],
+        );
+        assert_eq!(video.scrub, Some(Duration::from_secs(75)));
+        frame(
+            &ctx,
+            &mut video,
+            &mut action,
+            0.2,
+            vec![egui::Event::PointerMoved(end)],
+        );
+        assert_eq!(video.scrub, Some(Duration::from_secs(25)));
+        assert!(action.is_none());
+        frame(
+            &ctx,
+            &mut video,
+            &mut action,
+            0.3,
+            vec![egui::Event::PointerMoved(end), button(end, false)],
+        );
+        assert!(video.scrub.is_none());
+        assert!(
+            matches!(action, Some(ModalAction::SeekViewerVideo(target)) if target.abs_diff(Duration::from_secs(25)) < Duration::from_millis(1))
         );
     }
 
