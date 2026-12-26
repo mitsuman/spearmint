@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -44,6 +44,14 @@ const VIDEO_SEEK_SMALL_SECS: i64 = 5;
 const VIDEO_SEEK_LARGE_SECS: i64 = 30;
 const PLAYBACK_BAR_H: f32 = 26.0;
 const FIND_BAR_H: f32 = 34.0;
+const THUMB_GRID_MIN_W: f32 = 160.0;
+const THUMB_GRID_GAP: f32 = 12.0;
+const THUMB_GRID_PAD: f32 = 14.0;
+const THUMB_CELL_H: f32 = 176.0;
+const THUMB_PREVIEW_H: f32 = 118.0;
+const THUMB_SCROLLBAR_SPACE: f32 = 16.0;
+const THUMB_CACHE_LIMIT: usize = 192;
+const THUMB_MAX_IN_FLIGHT: usize = 3;
 
 // ---------------------------------------------------------------------------
 // Small state types
@@ -663,6 +671,26 @@ struct AudioPlayback {
     handle: thread::JoinHandle<()>,
 }
 
+enum ThumbnailState {
+    Ready {
+        texture: egui::TextureHandle,
+        width: u32,
+        height: u32,
+    },
+    Failed,
+}
+
+struct ThumbnailCacheEntry {
+    state: ThumbnailState,
+    last_used: u64,
+}
+
+struct ThumbnailDrawState<'a> {
+    cache: &'a HashMap<PathBuf, ThumbnailCacheEntry>,
+    requests: Vec<PathBuf>,
+    columns: usize,
+}
+
 #[derive(Clone)]
 enum Modal {
     Help {
@@ -988,6 +1016,11 @@ pub(crate) enum AppEvent {
         seq: u64,
         result: Result<Option<u64>, String>,
     },
+    ThumbnailReady {
+        generation: u64,
+        path: PathBuf,
+        result: Result<fs::ImageThumbnail, String>,
+    },
     NetworkDone {
         request_id: u64,
         result: Result<JumpResult, String>,
@@ -1169,6 +1202,35 @@ impl Pane {
         } else {
             (self.cursor + delta as usize).min(last)
         };
+        if next != self.cursor {
+            self.cursor = next;
+            self.scroll_to_cursor = true;
+        }
+    }
+
+    fn move_grid_horizontal(&mut self, delta: isize) {
+        if self.rows.is_empty() {
+            return;
+        }
+        let last = self.rows.len() - 1;
+        let next = (self.cursor as isize + delta).clamp(0, last as isize) as usize;
+        if next != self.cursor {
+            self.cursor = next;
+            self.scroll_to_cursor = true;
+        }
+    }
+
+    fn move_grid_row(&mut self, delta: isize, columns: usize) {
+        if self.rows.is_empty() {
+            return;
+        }
+        let columns = columns.max(1);
+        let last = self.rows.len() - 1;
+        let column = self.cursor % columns;
+        let row = self.cursor / columns;
+        let max_row = last / columns;
+        let next_row = (row as isize + delta).clamp(0, max_row as isize) as usize;
+        let next = (next_row * columns + column).min(last);
         if next != self.cursor {
             self.cursor = next;
             self.scroll_to_cursor = true;
@@ -1454,6 +1516,12 @@ pub struct SpearmintApp {
     settings_editor_error: Option<String>,
     context_menu: Option<ContextMenuState>,
     pane_rects: [Rect; 2],
+    thumbnail_view: bool,
+    thumbnail_cache: HashMap<PathBuf, ThumbnailCacheEntry>,
+    thumbnail_pending: HashSet<PathBuf>,
+    thumbnail_generation: u64,
+    thumbnail_clock: u64,
+    thumbnail_columns: usize,
     #[cfg(target_os = "macos")]
     _menu: Option<muda::Menu>,
 }
@@ -1525,6 +1593,12 @@ impl SpearmintApp {
                 Rect::from_min_size(Pos2::ZERO, Vec2::new(500.0, 500.0)),
                 Rect::from_min_size(Pos2::new(512.0, 0.0), Vec2::new(500.0, 500.0)),
             ],
+            thumbnail_view: false,
+            thumbnail_cache: HashMap::new(),
+            thumbnail_pending: HashSet::new(),
+            thumbnail_generation: 0,
+            thumbnail_clock: 0,
+            thumbnail_columns: 5,
             #[cfg(target_os = "macos")]
             _menu: None,
         };
@@ -1683,6 +1757,12 @@ impl SpearmintApp {
 
     fn switch_pane(&mut self) {
         self.active = self.active.other();
+        if self.thumbnail_view {
+            self.invalidate_thumbnails();
+            let pane = self.pane_mut(self.active);
+            pane.scroll_offset = 0.0;
+            pane.scroll_to_cursor = true;
+        }
     }
 
     fn follow_other_pane(&mut self) {
@@ -1881,6 +1961,9 @@ impl SpearmintApp {
         }
         match result {
             Ok(listing) => {
+                if self.thumbnail_view && side == self.active {
+                    self.invalidate_thumbnails();
+                }
                 let old_path = self.pane(side).path.clone();
                 {
                     let show_hidden = self.show_hidden;
@@ -2020,6 +2103,11 @@ impl SpearmintApp {
                     seq,
                     result,
                 } => self.handle_viewer_binary_search(request_id, seq, result),
+                AppEvent::ThumbnailReady {
+                    generation,
+                    path,
+                    result,
+                } => self.handle_thumbnail_ready(generation, path, result),
                 AppEvent::NetworkDone { request_id, result } => {
                     if request_id == self.network_seq {
                         self.handle_network_done(result);
@@ -2029,6 +2117,102 @@ impl SpearmintApp {
                 AppEvent::Menu(id) => self.handle_menu(&id),
             }
         }
+    }
+
+    fn invalidate_thumbnails(&mut self) {
+        self.thumbnail_generation = self.thumbnail_generation.wrapping_add(1);
+        self.thumbnail_cache.clear();
+        self.thumbnail_pending.clear();
+    }
+
+    fn toggle_thumbnail_view(&mut self) {
+        self.thumbnail_view = !self.thumbnail_view;
+        self.invalidate_thumbnails();
+        for side in [Side::Left, Side::Right] {
+            let pane = self.pane_mut(side);
+            pane.scroll_offset = 0.0;
+            pane.scroll_to_cursor = true;
+        }
+        self.ctx.request_repaint();
+    }
+
+    fn handle_thumbnail_ready(
+        &mut self,
+        generation: u64,
+        path: PathBuf,
+        result: Result<fs::ImageThumbnail, String>,
+    ) {
+        if generation != self.thumbnail_generation {
+            return;
+        }
+        self.thumbnail_pending.remove(&path);
+        self.thumbnail_clock = self.thumbnail_clock.wrapping_add(1);
+        let clock = self.thumbnail_clock;
+        let state = match result {
+            Ok(thumbnail) => {
+                let image = egui::ColorImage::from_rgba_unmultiplied(
+                    [thumbnail.width as usize, thumbnail.height as usize],
+                    &thumbnail.pixels,
+                );
+                let texture = self.ctx.load_texture(
+                    format!("spearmint-thumb-{generation}-{clock}"),
+                    image,
+                    egui::TextureOptions::LINEAR,
+                );
+                ThumbnailState::Ready {
+                    texture,
+                    width: thumbnail.width,
+                    height: thumbnail.height,
+                }
+            }
+            Err(_) => ThumbnailState::Failed,
+        };
+        self.thumbnail_cache.insert(
+            path,
+            ThumbnailCacheEntry {
+                state,
+                last_used: clock,
+            },
+        );
+        while self.thumbnail_cache.len() > THUMB_CACHE_LIMIT {
+            let Some(oldest) = self
+                .thumbnail_cache
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(path, _)| path.clone())
+            else {
+                break;
+            };
+            self.thumbnail_cache.remove(&oldest);
+        }
+        self.ctx.request_repaint();
+    }
+
+    fn ensure_thumbnail(&mut self, path: PathBuf) {
+        self.thumbnail_clock = self.thumbnail_clock.wrapping_add(1);
+        let clock = self.thumbnail_clock;
+        if let Some(entry) = self.thumbnail_cache.get_mut(&path) {
+            entry.last_used = clock;
+            return;
+        }
+        if self.thumbnail_pending.contains(&path)
+            || self.thumbnail_pending.len() >= THUMB_MAX_IN_FLIGHT
+        {
+            return;
+        }
+        self.thumbnail_pending.insert(path.clone());
+        let generation = self.thumbnail_generation;
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        thread::spawn(move || {
+            let result = fs::decode_image_thumbnail(&path, fs::THUMBNAIL_MAX_SIDE);
+            let _ = tx.send(AppEvent::ThumbnailReady {
+                generation,
+                path,
+                result,
+            });
+            ctx.request_repaint();
+        });
     }
 
     fn process_due_refreshes(&mut self, ctx: &egui::Context) {
@@ -4866,6 +5050,34 @@ fn consume_text_event(ctx: &egui::Context, wanted: &str) -> bool {
     })
 }
 
+/// `.` toggles the thumbnail grid. Accept both the logical Period key and
+/// text-only layouts, but never steal Shift+. (`>`) or modified shortcuts.
+fn consume_thumbnail_shortcut(ctx: &egui::Context) -> bool {
+    let by_key = ctx.input_mut(|input| {
+        if let Some(index) = input.events.iter().position(|event| {
+            matches!(
+                event,
+                egui::Event::Key {
+                    key: Key::Period,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if *modifiers == Modifiers::NONE
+            )
+        }) {
+            input.events.remove(index);
+            true
+        } else {
+            false
+        }
+    });
+    if by_key {
+        consume_text_event(ctx, ".");
+        return true;
+    }
+    consume_text_event(ctx, ".")
+}
+
 /// Colon is Shift+Semicolon on a US keyboard, but some layouts deliver a
 /// logical `Key::Colon` or only the text event. Accept all of them and remove
 /// an accompanying text event so the colon does not leak into the mask field.
@@ -5274,6 +5486,10 @@ impl SpearmintApp {
             self.open_file_mask();
             return;
         }
+        if consume_thumbnail_shortcut(ctx) {
+            self.toggle_thumbnail_view();
+            return;
+        }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F)) {
             self.open_filename_search();
             return;
@@ -5383,22 +5599,43 @@ impl SpearmintApp {
             }
         }
 
-        // Left/right: move toward that pane; at the outer edge, go up.
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowLeft)) {
-            self.horizontal_arrow(Side::Left);
-            return;
-        }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowRight)) {
-            self.horizontal_arrow(Side::Right);
-            return;
-        }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) {
-            self.pane_mut(self.active).move_cursor(-1);
-            return;
-        }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) {
-            self.pane_mut(self.active).move_cursor(1);
-            return;
+        if self.thumbnail_view {
+            // In the single-pane thumbnail grid, arrows move by cell/row.
+            let columns = self.thumbnail_columns.max(1);
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowLeft)) {
+                self.pane_mut(self.active).move_grid_horizontal(-1);
+                return;
+            }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowRight)) {
+                self.pane_mut(self.active).move_grid_horizontal(1);
+                return;
+            }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) {
+                self.pane_mut(self.active).move_grid_row(-1, columns);
+                return;
+            }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) {
+                self.pane_mut(self.active).move_grid_row(1, columns);
+                return;
+            }
+        } else {
+            // Left/right: move toward that pane; at the outer edge, go up.
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowLeft)) {
+                self.horizontal_arrow(Side::Left);
+                return;
+            }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowRight)) {
+                self.horizontal_arrow(Side::Right);
+                return;
+            }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) {
+                self.pane_mut(self.active).move_cursor(-1);
+                return;
+            }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) {
+                self.pane_mut(self.active).move_cursor(1);
+                return;
+            }
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::PageUp)) {
             self.pane_mut(self.active).move_page(-1.0);
@@ -6461,54 +6698,99 @@ impl SpearmintApp {
 impl SpearmintApp {
     fn draw_body(&mut self, ui: &mut Ui, p: &Palette) -> Vec<PaneAction> {
         let rect = ui.available_rect_before_wrap();
-        let left_w = ((rect.width() - PANE_GAP) / 2.0).floor();
-        let left_rect = Rect::from_min_size(rect.min, Vec2::new(left_w, rect.height()));
-        let right_rect = Rect::from_min_size(
-            Pos2::new(rect.min.x + left_w + PANE_GAP, rect.min.y),
-            Vec2::new(rect.width() - left_w - PANE_GAP, rect.height()),
-        );
-        self.pane_rects = [left_rect, right_rect];
-
-        let drop_side = self.drop_target_side(ui.ctx());
         let mut actions = Vec::new();
-
-        // Dotted divider in the gap between the panes.
-        {
-            let cx = rect.center().x;
-            let mut y = rect.top() + 14.0;
-            while y + 2.0 < rect.bottom() - 14.0 {
-                ui.painter().line_segment(
-                    [Pos2::new(cx, y), Pos2::new(cx, y + 2.0)],
-                    Stroke::new(1.0, p.line_dim),
-                );
-                y += 6.0;
+        if self.thumbnail_view {
+            let side = self.active;
+            self.pane_rects = [Rect::NOTHING, Rect::NOTHING];
+            self.pane_rects[side.index()] = rect;
+            let drop_side = self.drop_target_side(ui.ctx());
+            let drop_hover = drop_side == Some(side);
+            let (pane_actions, requests, columns) = {
+                let mut state = ThumbnailDrawState {
+                    cache: &self.thumbnail_cache,
+                    requests: Vec::new(),
+                    columns: self.thumbnail_columns.max(1),
+                };
+                let pane_actions = match side {
+                    Side::Left => draw_pane(
+                        ui,
+                        rect,
+                        &mut self.left,
+                        Side::Left,
+                        true,
+                        p,
+                        drop_hover,
+                        Some(&mut state),
+                    ),
+                    Side::Right => draw_pane(
+                        ui,
+                        rect,
+                        &mut self.right,
+                        Side::Right,
+                        true,
+                        p,
+                        drop_hover,
+                        Some(&mut state),
+                    ),
+                };
+                (pane_actions, state.requests, state.columns)
+            };
+            self.thumbnail_columns = columns.max(1);
+            for path in requests {
+                self.ensure_thumbnail(path);
             }
-            let mid = rect.center();
-            ui.painter().rect_filled(
-                Rect::from_center_size(mid, Vec2::new(5.0, 5.0)),
-                0.0,
-                p.line_bright,
+            actions = pane_actions;
+        } else {
+            let left_w = ((rect.width() - PANE_GAP) / 2.0).floor();
+            let left_rect = Rect::from_min_size(rect.min, Vec2::new(left_w, rect.height()));
+            let right_rect = Rect::from_min_size(
+                Pos2::new(rect.min.x + left_w + PANE_GAP, rect.min.y),
+                Vec2::new(rect.width() - left_w - PANE_GAP, rect.height()),
             );
-        }
+            self.pane_rects = [left_rect, right_rect];
 
-        actions.extend(draw_pane(
-            ui,
-            left_rect,
-            &mut self.left,
-            Side::Left,
-            self.active == Side::Left,
-            p,
-            drop_side == Some(Side::Left),
-        ));
-        actions.extend(draw_pane(
-            ui,
-            right_rect,
-            &mut self.right,
-            Side::Right,
-            self.active == Side::Right,
-            p,
-            drop_side == Some(Side::Right),
-        ));
+            let drop_side = self.drop_target_side(ui.ctx());
+
+            // Dotted divider in the gap between the panes.
+            {
+                let cx = rect.center().x;
+                let mut y = rect.top() + 14.0;
+                while y + 2.0 < rect.bottom() - 14.0 {
+                    ui.painter().line_segment(
+                        [Pos2::new(cx, y), Pos2::new(cx, y + 2.0)],
+                        Stroke::new(1.0, p.line_dim),
+                    );
+                    y += 6.0;
+                }
+                let mid = rect.center();
+                ui.painter().rect_filled(
+                    Rect::from_center_size(mid, Vec2::new(5.0, 5.0)),
+                    0.0,
+                    p.line_bright,
+                );
+            }
+
+            actions.extend(draw_pane(
+                ui,
+                left_rect,
+                &mut self.left,
+                Side::Left,
+                self.active == Side::Left,
+                p,
+                drop_side == Some(Side::Left),
+                None,
+            ));
+            actions.extend(draw_pane(
+                ui,
+                right_rect,
+                &mut self.right,
+                Side::Right,
+                self.active == Side::Right,
+                p,
+                drop_side == Some(Side::Right),
+                None,
+            ));
+        }
 
         if self.scanlines {
             let painter = ui.painter().with_clip_rect(rect);
@@ -6834,6 +7116,7 @@ fn draw_playback_bar(ui: &mut Ui, p: &Palette, playback: &AudioPlayback, loop_on
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_pane(
     ui: &mut Ui,
     rect: Rect,
@@ -6842,6 +7125,7 @@ fn draw_pane(
     active: bool,
     p: &Palette,
     drop_hover: bool,
+    thumbnail: Option<&mut ThumbnailDrawState<'_>>,
 ) -> Vec<PaneAction> {
     let mut actions = Vec::new();
     let painter = ui.painter().with_clip_rect(rect);
@@ -6996,120 +7280,127 @@ fn draw_pane(
         actions.push(PaneAction::EditPath(side));
     }
 
-    // Column header.
-    let col_rect = Rect::from_min_size(
-        Pos2::new(inner.left(), header.bottom()),
-        Vec2::new(inner.width(), COL_H),
-    );
-    painter.rect_filled(col_rect, 0.0, p.panel_column);
-    painter.line_segment(
-        [col_rect.left_bottom(), col_rect.right_bottom()],
-        Stroke::new(1.0, p.line_dim),
-    );
-    let col_font = body_font(if low_dpi_text(ui) { 12.0 } else { 11.0 });
-    let cols = column_geom(col_rect.left(), col_rect.right());
-    let arrow = if pane.sort.descending { "v" } else { "^" };
-    let name_active = pane.sort.key == SortKey::Name;
-    let name_label = if name_active {
-        format!("名前 {arrow}")
+    let list_top = if thumbnail.is_some() {
+        header.bottom()
     } else {
-        "名前".to_owned()
+        header.bottom() + COL_H
     };
-    let name_area = Rect::from_min_max(
-        Pos2::new(cols.name_left, col_rect.top()),
-        Pos2::new(cols.name_right, col_rect.bottom()),
-    );
-    let name_resp = ui.interact(
-        name_area,
-        Id::unique(("sort-name", side.index())),
-        Sense::click(),
-    );
-    let name_color = if name_active || name_resp.hovered() {
-        p.accent
-    } else {
-        p.text_muted
-    };
-    painter.text(
-        Pos2::new(cols.name_left, col_rect.center().y),
-        Align2::LEFT_CENTER,
-        name_label,
-        col_font.clone(),
-        name_color,
-    );
-    if name_resp.hovered() {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-    if name_resp.clicked() {
-        actions.push(PaneAction::Sort(side, SortKey::Name));
-    }
-
-    if cols.show_size {
-        let size_active = pane.sort.key == SortKey::Size;
-        let label = if size_active {
-            format!("サイズ {arrow}")
-        } else {
-            "サイズ".to_owned()
-        };
-        let size_area = Rect::from_min_max(
-            Pos2::new(cols.size_left, col_rect.top()),
-            Pos2::new(cols.size_right, col_rect.bottom()),
+    if thumbnail.is_none() {
+        // Column header.
+        let col_rect = Rect::from_min_size(
+            Pos2::new(inner.left(), header.bottom()),
+            Vec2::new(inner.width(), COL_H),
         );
-        let resp = ui.interact(
-            size_area,
-            Id::unique(("sort-size", side.index())),
+        painter.rect_filled(col_rect, 0.0, p.panel_column);
+        painter.line_segment(
+            [col_rect.left_bottom(), col_rect.right_bottom()],
+            Stroke::new(1.0, p.line_dim),
+        );
+        let col_font = body_font(if low_dpi_text(ui) { 12.0 } else { 11.0 });
+        let cols = column_geom(col_rect.left(), col_rect.right());
+        let arrow = if pane.sort.descending { "v" } else { "^" };
+        let name_active = pane.sort.key == SortKey::Name;
+        let name_label = if name_active {
+            format!("名前 {arrow}")
+        } else {
+            "名前".to_owned()
+        };
+        let name_area = Rect::from_min_max(
+            Pos2::new(cols.name_left, col_rect.top()),
+            Pos2::new(cols.name_right, col_rect.bottom()),
+        );
+        let name_resp = ui.interact(
+            name_area,
+            Id::unique(("sort-name", side.index())),
             Sense::click(),
         );
-        painter.text(
-            Pos2::new(cols.size_right, col_rect.center().y),
-            Align2::RIGHT_CENTER,
-            label,
-            col_font.clone(),
-            if size_active || resp.hovered() {
-                p.accent
-            } else {
-                p.text_muted
-            },
-        );
-        if resp.hovered() {
-            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        }
-        if resp.clicked() {
-            actions.push(PaneAction::Sort(side, SortKey::Size));
-        }
-    }
-
-    if cols.show_date {
-        let date_active = pane.sort.key == SortKey::Modified;
-        let label = if date_active {
-            format!("日時 {arrow}")
+        let name_color = if name_active || name_resp.hovered() {
+            p.accent
         } else {
-            "日時".to_owned()
+            p.text_muted
         };
-        let date_area = Rect::from_min_max(
-            Pos2::new(cols.date_left, col_rect.top()),
-            Pos2::new(cols.date_right, col_rect.bottom()),
-        );
-        let resp = ui.interact(
-            date_area,
-            Id::unique(("sort-date", side.index())),
-            Sense::click(),
-        );
         painter.text(
-            Pos2::new(cols.date_right, col_rect.center().y),
-            Align2::RIGHT_CENTER,
-            label,
+            Pos2::new(cols.name_left, col_rect.center().y),
+            Align2::LEFT_CENTER,
+            name_label,
             col_font.clone(),
-            if date_active || resp.hovered() {
-                p.accent
-            } else {
-                p.text_muted
-            },
+            name_color,
         );
-        if resp.hovered() {
+        if name_resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
-        if resp.clicked() {
-            actions.push(PaneAction::Sort(side, SortKey::Modified));
+        if name_resp.clicked() {
+            actions.push(PaneAction::Sort(side, SortKey::Name));
+        }
+
+        if cols.show_size {
+            let size_active = pane.sort.key == SortKey::Size;
+            let label = if size_active {
+                format!("サイズ {arrow}")
+            } else {
+                "サイズ".to_owned()
+            };
+            let size_area = Rect::from_min_max(
+                Pos2::new(cols.size_left, col_rect.top()),
+                Pos2::new(cols.size_right, col_rect.bottom()),
+            );
+            let resp = ui.interact(
+                size_area,
+                Id::unique(("sort-size", side.index())),
+                Sense::click(),
+            );
+            painter.text(
+                Pos2::new(cols.size_right, col_rect.center().y),
+                Align2::RIGHT_CENTER,
+                label,
+                col_font.clone(),
+                if size_active || resp.hovered() {
+                    p.accent
+                } else {
+                    p.text_muted
+                },
+            );
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            if resp.clicked() {
+                actions.push(PaneAction::Sort(side, SortKey::Size));
+            }
+        }
+
+        if cols.show_date {
+            let date_active = pane.sort.key == SortKey::Modified;
+            let label = if date_active {
+                format!("日時 {arrow}")
+            } else {
+                "日時".to_owned()
+            };
+            let date_area = Rect::from_min_max(
+                Pos2::new(cols.date_left, col_rect.top()),
+                Pos2::new(cols.date_right, col_rect.bottom()),
+            );
+            let resp = ui.interact(
+                date_area,
+                Id::unique(("sort-date", side.index())),
+                Sense::click(),
+            );
+            painter.text(
+                Pos2::new(cols.date_right, col_rect.center().y),
+                Align2::RIGHT_CENTER,
+                label,
+                col_font.clone(),
+                if date_active || resp.hovered() {
+                    p.accent
+                } else {
+                    p.text_muted
+                },
+            );
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            if resp.clicked() {
+                actions.push(PaneAction::Sort(side, SortKey::Modified));
+            }
         }
     }
 
@@ -7199,7 +7490,7 @@ fn draw_pane(
 
     // The list viewport between the column header and the footer.
     let list_rect = Rect::from_min_max(
-        Pos2::new(inner.left(), col_rect.bottom()),
+        Pos2::new(inner.left(), list_top),
         Pos2::new(inner.right(), footer.top()),
     );
     painter.rect_filled(list_rect, 0.0, p.panel);
@@ -7274,6 +7565,20 @@ fn draw_pane(
                 .font(body_font(13.0))
                 .color(p.text_muted),
         );
+    } else if let Some(thumbnail) = thumbnail {
+        draw_thumbnail_grid(
+            ui,
+            list_rect,
+            pane,
+            side,
+            active,
+            p,
+            thumbnail,
+            &mut actions,
+        );
+        if pane.loading {
+            ui.ctx().request_repaint_after(Duration::from_millis(120));
+        }
     } else {
         let mut list_ui = ui.new_child(
             egui::UiBuilder::new()
@@ -7354,6 +7659,332 @@ fn draw_pane(
     }
 
     actions
+}
+
+fn thumbnail_columns_for_width(width: f32) -> usize {
+    let usable = (width - THUMB_GRID_PAD * 2.0 - THUMB_SCROLLBAR_SPACE).max(THUMB_GRID_MIN_W);
+    (((usable + THUMB_GRID_GAP) / (THUMB_GRID_MIN_W + THUMB_GRID_GAP)).floor() as usize).max(1)
+}
+
+fn thumbnail_cell_width(width: f32, columns: usize) -> f32 {
+    let usable = (width - THUMB_GRID_PAD * 2.0 - THUMB_SCROLLBAR_SPACE).max(THUMB_GRID_MIN_W);
+    let columns = columns.max(1) as f32;
+    ((usable - THUMB_GRID_GAP * (columns - 1.0)) / columns).max(1.0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_thumbnail_grid(
+    ui: &mut Ui,
+    list_rect: Rect,
+    pane: &mut Pane,
+    side: Side,
+    active: bool,
+    p: &Palette,
+    thumbnail: &mut ThumbnailDrawState<'_>,
+    actions: &mut Vec<PaneAction>,
+) {
+    let columns = thumbnail_columns_for_width(list_rect.width());
+    thumbnail.columns = columns;
+    let card_w = thumbnail_cell_width(list_rect.width(), columns);
+    let view_h = list_rect.height().max(1.0);
+    pane.last_list_height = view_h;
+    let rows_per_page = (((view_h - THUMB_GRID_PAD * 2.0 + THUMB_GRID_GAP)
+        / (THUMB_CELL_H + THUMB_GRID_GAP))
+        .floor() as usize)
+        .max(1);
+    pane.last_visible_rows = rows_per_page.saturating_mul(columns).max(1);
+    let row_count = pane.rows.len().div_ceil(columns);
+    let stride = THUMB_CELL_H + THUMB_GRID_GAP;
+    let total_h = THUMB_GRID_PAD * 2.0
+        + row_count as f32 * THUMB_CELL_H
+        + row_count.saturating_sub(1) as f32 * THUMB_GRID_GAP;
+    let max_offset = (total_h - view_h).max(0.0);
+
+    let mut grid_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(list_rect)
+            .layout(Layout::top_down(Align::Min)),
+    );
+    grid_ui.set_clip_rect(list_rect);
+    grid_ui.spacing_mut().item_spacing = Vec2::new(0.0, 0.0);
+    let mut scroll = ScrollArea::vertical()
+        .id_salt(("pane-thumbnail-scroll", side.index()))
+        .auto_shrink([false, false])
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded);
+    if pane.scroll_to_cursor {
+        let row = pane.cursor / columns;
+        let row_top = THUMB_GRID_PAD + row as f32 * stride;
+        let current = pane.scroll_offset.clamp(0.0, max_offset);
+        let target = if row_top < current {
+            row_top
+        } else if row_top + THUMB_CELL_H > current + view_h {
+            row_top + THUMB_CELL_H - view_h
+        } else {
+            current
+        };
+        scroll = scroll.vertical_scroll_offset(target.clamp(0.0, max_offset));
+    }
+    let output = scroll.show_viewport(&mut grid_ui, |ui, viewport| {
+        ui.set_height(total_h);
+        let origin = ui.max_rect().min;
+        if row_count == 0 {
+            return;
+        }
+        let first_row = (((viewport.min.y - THUMB_GRID_PAD) / stride)
+            .floor()
+            .max(0.0) as usize)
+            .min(row_count);
+        let last_row = ((((viewport.max.y - THUMB_GRID_PAD) / stride)
+            .floor()
+            .max(-1.0) as usize)
+            + 1)
+        .min(row_count);
+        for row in first_row..last_row {
+            let y = origin.y + THUMB_GRID_PAD + row as f32 * stride;
+            for column in 0..columns {
+                let index = row * columns + column;
+                let Some(entry) = pane.rows.get(index).cloned() else {
+                    break;
+                };
+                let x = origin.x + THUMB_GRID_PAD + column as f32 * (card_w + THUMB_GRID_GAP);
+                let card_rect =
+                    Rect::from_min_size(Pos2::new(x, y), Vec2::new(card_w, THUMB_CELL_H));
+                draw_thumbnail_card(
+                    ui, card_rect, &entry, index, pane, side, active, p, thumbnail, actions,
+                );
+            }
+        }
+    });
+    pane.scroll_offset = output.state.clamped_offset().y;
+    pane.scroll_to_cursor = false;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_thumbnail_card(
+    ui: &mut Ui,
+    card_rect: Rect,
+    entry: &Entry,
+    index: usize,
+    pane: &mut Pane,
+    side: Side,
+    active: bool,
+    p: &Palette,
+    thumbnail: &mut ThumbnailDrawState<'_>,
+    actions: &mut Vec<PaneAction>,
+) {
+    let response = ui.interact(
+        card_rect,
+        Id::unique(("thumb-card", side.index(), index)),
+        Sense::click(),
+    );
+    let is_cursor = pane.cursor == index;
+    let is_marked = !entry.is_parent() && pane.marked.contains(&entry.path);
+    let hovered = response.hovered();
+    let selected = is_cursor && active;
+    let bg = if selected {
+        p.accent_deep
+    } else if hovered {
+        p.row_hover
+    } else if is_marked {
+        p.row_marked
+    } else {
+        p.panel_header
+    };
+    let border = if selected {
+        p.accent
+    } else if is_marked {
+        p.mark
+    } else if hovered {
+        p.line_bright
+    } else {
+        p.line_dim
+    };
+    let painter = ui.painter().with_clip_rect(card_rect);
+    painter.rect_filled(card_rect, 0.0, bg);
+    painter.rect_stroke(
+        card_rect,
+        0.0,
+        Stroke::new(if selected { 2.0 } else { 1.0 }, border),
+        StrokeKind::Inside,
+    );
+
+    let preview_rect = Rect::from_min_size(
+        Pos2::new(card_rect.left() + 8.0, card_rect.top() + 8.0),
+        Vec2::new((card_rect.width() - 16.0).max(1.0), THUMB_PREVIEW_H),
+    );
+    painter.rect_filled(preview_rect, 0.0, p.bg_deep);
+    painter.rect_stroke(
+        preview_rect,
+        0.0,
+        Stroke::new(1.0, p.line_dim),
+        StrokeKind::Inside,
+    );
+    let is_image = !entry.is_parent() && !entry.is_dir_like() && fs::is_image_name(&entry.name);
+    if is_image {
+        thumbnail.requests.push(entry.path.clone());
+        match thumbnail.cache.get(&entry.path).map(|entry| &entry.state) {
+            Some(ThumbnailState::Ready {
+                texture,
+                width,
+                height,
+            }) => {
+                let aspect = *width as f32 / (*height).max(1) as f32;
+                let area = preview_rect.shrink(4.0);
+                let (fit_w, fit_h) = if area.width() / area.height() > aspect {
+                    (area.height() * aspect, area.height())
+                } else {
+                    (area.width(), area.width() / aspect.max(0.001))
+                };
+                let image_rect = Rect::from_center_size(
+                    area.center(),
+                    Vec2::new(fit_w.max(1.0), fit_h.max(1.0)),
+                );
+                painter.image(
+                    texture.id(),
+                    image_rect,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            }
+            Some(ThumbnailState::Failed) => {
+                painter.text(
+                    preview_rect.center(),
+                    Align2::CENTER_CENTER,
+                    "読込失敗",
+                    body_font(11.0),
+                    p.danger,
+                );
+            }
+            None => {
+                painter.text(
+                    preview_rect.center(),
+                    Align2::CENTER_CENTER,
+                    "読込中…",
+                    body_font(11.0),
+                    p.text_muted,
+                );
+            }
+        }
+    } else {
+        let icon_rect = Rect::from_center_size(preview_rect.center(), Vec2::new(48.0, 48.0));
+        sprites::draw_entry_icon(
+            &painter,
+            icon_rect,
+            &entry.name,
+            entry.kind,
+            entry.is_parent(),
+            false,
+            p.bg_deep,
+            p,
+        );
+    }
+    if is_marked {
+        let mark_rect = Rect::from_center_size(
+            Pos2::new(preview_rect.left() + 9.0, preview_rect.top() + 9.0),
+            Vec2::new(8.0, 8.0),
+        );
+        painter.rect_filled(mark_rect, 0.0, p.mark);
+        painter.rect_stroke(
+            mark_rect,
+            0.0,
+            Stroke::new(1.0, p.bg_deep),
+            StrokeKind::Inside,
+        );
+    }
+
+    let name_font = body_font(if low_dpi_text(ui) { 14.0 } else { 12.5 });
+    let raw_name = if entry.is_parent() { ".." } else { &entry.name };
+    let shown_name = elide_middle(
+        ui,
+        raw_name,
+        &name_font,
+        (card_rect.width() - 16.0).max(8.0),
+    )
+    .0;
+    let name_y = preview_rect.bottom() + 14.0;
+    painter.text(
+        Pos2::new(card_rect.center().x, name_y),
+        Align2::CENTER_CENTER,
+        &shown_name,
+        name_font,
+        if selected {
+            p.accent
+        } else if is_marked {
+            p.mark
+        } else {
+            p.text
+        },
+    );
+    let kind_label = if entry.is_parent() {
+        "親フォルダ"
+    } else if entry.is_dir_like() {
+        "フォルダ"
+    } else if is_image {
+        "画像"
+    } else if fs::is_video_name(&entry.name) {
+        "動画"
+    } else {
+        "ファイル"
+    };
+    let meta = if entry.is_parent() {
+        kind_label.to_owned()
+    } else if let Some(size) = entry.size {
+        format!("{kind_label} ・ {}", format_size(size))
+    } else {
+        kind_label.to_owned()
+    };
+    painter.text(
+        Pos2::new(card_rect.center().x, name_y + 19.0),
+        Align2::CENTER_CENTER,
+        meta,
+        body_font(if low_dpi_text(ui) { 11.0 } else { 10.5 }),
+        if selected { p.text } else { p.text_muted },
+    );
+
+    if response.double_clicked() {
+        actions.push(PaneAction::Activate(side));
+        pane.cursor = index;
+        pane.scroll_to_cursor = true;
+        actions.push(PaneAction::OpenRow(side, index));
+    } else if response.clicked() {
+        actions.push(PaneAction::Activate(side));
+        let modifiers = ui.input(|i| i.modifiers);
+        if modifiers.shift && !entry.is_parent() {
+            let from = pane.cursor.min(index);
+            let to = pane.cursor.max(index);
+            let paths: Vec<PathBuf> = pane.rows[from..=to]
+                .iter()
+                .filter(|entry| !entry.is_parent())
+                .map(|entry| entry.path.clone())
+                .collect();
+            pane.marked.clear();
+            pane.marked.extend(paths);
+            pane.cursor = index;
+            pane.scroll_to_cursor = true;
+        } else if modifiers.command && !entry.is_parent() {
+            pane.cursor = index;
+            pane.scroll_to_cursor = true;
+            pane.toggle_mark_at(index);
+        } else {
+            pane.marked.clear();
+            pane.cursor = index;
+            pane.scroll_to_cursor = true;
+        }
+    }
+    if response.secondary_clicked() {
+        actions.push(PaneAction::Activate(side));
+        if !entry.is_parent() && !pane.marked.contains(&entry.path) {
+            pane.marked.clear();
+        }
+        pane.cursor = index;
+        pane.scroll_to_cursor = true;
+        if let Some(pos) = response.interact_pointer_pos() {
+            actions.push(PaneAction::ContextMenu(side, pos));
+        }
+    }
+    if hovered && shown_name != raw_name && !entry.is_parent() {
+        response.on_hover_text(&entry.name);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8577,6 +9208,10 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 11] = [
             (
                 "Shift+O",
                 "反対側のペインをカレントペインのフォルダへ移動",
+            ),
+            (
+                ".",
+                "サムネイル表示の切替（画像をグリッド表示。ON 中はアクティブペインの1ペイン）",
             ),
             (":", "カレントペインのファイルマスク（空欄・*・*.* で解除）"),
             (
@@ -12380,6 +13015,88 @@ mod tests {
             mirror_pane_target(Side::Left, virtual_path),
             (Side::Right, virtual_path.to_path_buf())
         );
+    }
+
+    #[test]
+    fn thumbnail_grid_columns_and_cell_width_fill_the_single_pane() {
+        let width = 1180.0;
+        let columns = thumbnail_columns_for_width(width);
+        let card_width = thumbnail_cell_width(width, columns);
+        assert_eq!(columns, 6);
+        let used = THUMB_GRID_PAD * 2.0
+            + THUMB_SCROLLBAR_SPACE
+            + columns as f32 * card_width
+            + (columns - 1) as f32 * THUMB_GRID_GAP;
+        assert!((used - width).abs() < 0.01);
+        assert_eq!(thumbnail_columns_for_width(900.0), 5);
+        assert_eq!(thumbnail_columns_for_width(300.0), 1);
+    }
+
+    #[test]
+    fn grid_cursor_moves_by_rows_and_clamps_partial_last_row() {
+        let mut pane = Pane::new(PathBuf::from("/tmp"), SortSpec::default());
+        pane.rows = (0..8)
+            .map(|index| {
+                test_entry(
+                    &format!("f{index}"),
+                    EntryKind::File,
+                    &format!("/tmp/f{index}"),
+                )
+            })
+            .collect();
+        for _ in 0..5 {
+            pane.move_grid_horizontal(1);
+        }
+        assert_eq!(pane.cursor, 5);
+        pane.cursor = 4;
+        pane.move_grid_row(1, 3);
+        assert_eq!(pane.cursor, 7);
+        pane.move_grid_row(1, 3);
+        assert_eq!(pane.cursor, 7);
+        pane.move_grid_row(-1, 3);
+        assert_eq!(pane.cursor, 4);
+        pane.move_grid_row(-1, 3);
+        assert_eq!(pane.cursor, 1);
+        pane.move_grid_row(-1, 3);
+        assert_eq!(pane.cursor, 1);
+        pane.move_grid_horizontal(-1);
+        assert_eq!(pane.cursor, 0);
+        pane.move_grid_horizontal(-1);
+        assert_eq!(pane.cursor, 0);
+    }
+
+    #[test]
+    fn thumbnail_shortcut_ignores_shift_period_and_accepts_text_only_dot() {
+        let ctx = egui::Context::default();
+        let run = |events: Vec<egui::Event>| {
+            let mut triggered = false;
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 300.0))),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(raw, |ui| {
+                triggered = consume_thumbnail_shortcut(ui.ctx());
+            })
+            .drop_without_applying_deltas();
+            triggered
+        };
+        let key = |modifiers| egui::Event::Key {
+            key: Key::Period,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        assert!(!run(vec![
+            key(Modifiers::SHIFT),
+            egui::Event::Text(">".to_owned())
+        ]));
+        assert!(run(vec![
+            key(Modifiers::NONE),
+            egui::Event::Text(".".to_owned())
+        ]));
+        assert!(run(vec![egui::Event::Text(".".to_owned())]));
     }
 
     #[test]

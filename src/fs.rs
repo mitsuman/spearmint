@@ -2514,7 +2514,7 @@ fn preview_text_or_binary(bytes: Vec<u8>, truncated: bool, size: u64) -> Preview
     }
 }
 
-fn decode_image_preview(bytes: &[u8], size: u64) -> Result<Preview, String> {
+fn decode_image_dynamic(bytes: &[u8], size: u64) -> Result<(image::DynamicImage, String), String> {
     if size > IMAGE_MAX_BYTES {
         return Err(format!(
             "画像が大きすぎます（上限 {} MiB）",
@@ -2555,6 +2555,12 @@ fn decode_image_preview(bytes: &[u8], size: u64) -> Result<Preview, String> {
     if width as u64 * height as u64 > IMAGE_MAX_PIXELS {
         return Err("画像の画素数が多すぎます".to_owned());
     }
+    Ok((image, format))
+}
+
+fn decode_image_preview(bytes: &[u8], size: u64) -> Result<Preview, String> {
+    let (image, format) = decode_image_dynamic(bytes, size)?;
+    let (width, height) = (image.width(), image.height());
     let pixels = image.to_rgba8().into_raw();
     Ok(Preview::Image(ImagePreview {
         width,
@@ -2563,6 +2569,61 @@ fn decode_image_preview(bytes: &[u8], size: u64) -> Result<Preview, String> {
         size,
         format,
     }))
+}
+
+pub const THUMBNAIL_MAX_SIDE: u32 = 320;
+
+#[derive(Clone, Debug)]
+pub struct ImageThumbnail {
+    pub width: u32,
+    pub height: u32,
+    /// RGBA pixels, row-major, straight alpha, already scaled for the grid.
+    pub pixels: Vec<u8>,
+}
+
+/// Decode an image file (or image inside an archive) into a small thumbnail.
+/// Aspect ratio is preserved and small images are not upscaled.
+pub fn decode_image_thumbnail(path: &Path, max_side: u32) -> Result<ImageThumbnail, String> {
+    let max_side = max_side.max(1);
+    let (bytes, size) = if let Some(location) = archive::decode_virtual(path) {
+        let chunk = archive::read_entry(&location, IMAGE_MAX_BYTES as usize)?;
+        if chunk.truncated || chunk.size > IMAGE_MAX_BYTES {
+            return Err(format!(
+                "画像が大きすぎます（上限 {} MiB）",
+                IMAGE_MAX_BYTES / 1024 / 1024
+            ));
+        }
+        (chunk.data, chunk.size)
+    } else {
+        let metadata = fs::metadata(path).map_err(|err| fs_error(path, &err))?;
+        if metadata.is_dir() {
+            return Err("フォルダは画像として読み込めません".to_owned());
+        }
+        if !metadata.is_file() {
+            return Err("通常のファイルではありません".to_owned());
+        }
+        let size = metadata.len();
+        if size > IMAGE_MAX_BYTES {
+            return Err(format!(
+                "画像が大きすぎます（上限 {} MiB）",
+                IMAGE_MAX_BYTES / 1024 / 1024
+            ));
+        }
+        let bytes = fs::read(path).map_err(|err| fs_error(path, &err))?;
+        (bytes, size)
+    };
+    let (image, _format) = decode_image_dynamic(&bytes, size)?;
+    let thumbnail = if image.width() > max_side || image.height() > max_side {
+        image.thumbnail(max_side, max_side)
+    } else {
+        image
+    };
+    let rgba = thumbnail.into_rgba8();
+    Ok(ImageThumbnail {
+        width: rgba.width(),
+        height: rgba.height(),
+        pixels: rgba.into_raw(),
+    })
 }
 
 fn preview_virtual(location: &archive::VirtualLocation) -> Result<Preview, String> {
@@ -2901,6 +2962,32 @@ mod tests {
             }
             other => panic!("expected image, got {other:?}"),
         }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn thumbnail_decode_preserves_aspect_and_does_not_upscale() {
+        let root = tmpdir("thumbnail");
+        let wide = root.join("wide.png");
+        let large =
+            image::RgbaImage::from_fn(640, 320, |x, _| image::Rgba([(x % 256) as u8, 20, 40, 255]));
+        large.save(&wide).unwrap();
+        let thumbnail = decode_image_thumbnail(&wide, THUMBNAIL_MAX_SIDE).unwrap();
+        assert_eq!((thumbnail.width, thumbnail.height), (320, 160));
+        assert_eq!(
+            thumbnail.pixels.len(),
+            (thumbnail.width * thumbnail.height * 4) as usize
+        );
+
+        let small = root.join("small.png");
+        image::RgbaImage::from_pixel(3, 2, image::Rgba([1, 2, 3, 255]))
+            .save(&small)
+            .unwrap();
+        let thumbnail = decode_image_thumbnail(&small, THUMBNAIL_MAX_SIDE).unwrap();
+        assert_eq!((thumbnail.width, thumbnail.height), (3, 2));
+        assert_eq!(&thumbnail.pixels[..4], &[1, 2, 3, 255]);
+
+        assert!(decode_image_thumbnail(&root.join("missing.png"), THUMBNAIL_MAX_SIDE).is_err());
         fs::remove_dir_all(root).unwrap();
     }
 
