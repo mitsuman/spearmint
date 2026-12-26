@@ -117,17 +117,19 @@ enum FunctionKey {
 }
 
 impl FunctionKey {
+    /// Display key and label for the bottom strip. Prefer the normal key
+    /// binding; keep F keys only for actions without a normal-key equivalent.
     const ALL: [(FunctionKey, &'static str, &'static str); 10] = [
-        (FunctionKey::Help, "F1", "ヘルプ"),
-        (FunctionKey::Rename, "F2", "名前変更"),
+        (FunctionKey::Help, "?", "ヘルプ"),
+        (FunctionKey::Rename, "R", "名前変更"),
         (FunctionKey::CopyPath, "F3", "パス"),
         (FunctionKey::CopyFilePath, "F4", "フルパス"),
-        (FunctionKey::Copy, "F5", "コピー"),
-        (FunctionKey::Move, "F6", "移動"),
-        (FunctionKey::NewFolder, "F7", "新規フォルダ"),
-        (FunctionKey::Delete, "F8", "ゴミ箱"),
+        (FunctionKey::Copy, "C", "コピー"),
+        (FunctionKey::Move, "M", "移動"),
+        (FunctionKey::NewFolder, "K", "新規フォルダ"),
+        (FunctionKey::Delete, "D", "ゴミ箱"),
         (FunctionKey::Pattern, "F9", "選択"),
-        (FunctionKey::Quit, "F10", "終了"),
+        (FunctionKey::Quit, "Q", "終了"),
     ];
 
     fn tooltip(self) -> Option<&'static str> {
@@ -4673,17 +4675,10 @@ impl SpearmintApp {
             return;
         }
 
-        // Function keys.
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F1)) {
-            self.open_help();
-            return;
-        }
+        // F keys are only assigned to actions without a normal-key equivalent.
+        // The redundant F1/F2/F5-F8/F10 keys stay free for custom bindings.
         if consume_help_shortcut(ctx) {
             self.open_help();
-            return;
-        }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F2)) {
-            self.start_rename();
             return;
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F3)) {
@@ -4694,28 +4689,8 @@ impl SpearmintApp {
             self.copy_current_file_path();
             return;
         }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F5)) {
-            self.do_transfer(TransferOp::Copy);
-            return;
-        }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F6)) {
-            self.do_transfer(TransferOp::Move);
-            return;
-        }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F7)) {
-            self.open_new_folder();
-            return;
-        }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F8)) {
-            self.open_delete(false);
-            return;
-        }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F9)) {
             self.open_pattern();
-            return;
-        }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F10)) {
-            self.open_quit();
             return;
         }
 
@@ -7883,6 +7858,7 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 11] = [
     (
         "AFX 操作キー",
         &[
+            ("?", "ヘルプを開く"),
             ("C / M", "反対側へコピー / 移動"),
             ("O", "カレントペインを反対側ペインのフォルダへ移動"),
             (":", "カレントペインのファイルマスク（空欄・*・*.* で解除）"),
@@ -7959,17 +7935,15 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 11] = [
         ],
     ),
     (
-        "F キー",
+        "残っている F キー",
         &[
-            ("F1 / ?", "ヘルプ"),
-            ("F2", "名前を変更"),
             ("F3", "カレントパスをコピー"),
             ("F4", "カーソル位置の項目のフルパスをコピー"),
-            ("F5 / F6", "反対側へコピー / 移動"),
-            ("F7", "新しいフォルダ"),
-            ("F8", "ゴミ箱へ移動"),
             ("F9", "パターンでマーク"),
-            ("F10", "終了"),
+            (
+                "F1 / F2 / F5〜F8 / F10",
+                "未割り当て（通常キーへ移動、カスタム用）",
+            ),
         ],
     ),
     (
@@ -8167,7 +8141,7 @@ fn draw_help(
         }
         ui.label(
             RichText::new(
-                "Mac では F キーを押すとき、Fn キーも一緒に押します。書庫内の項目は読み取り専用です。",
+                "Mac で残っている F キーを押すときは、Fn キーも一緒に押します。書庫内の項目は読み取り専用です。",
             )
             .font(body_font(11.5))
             .color(p.text_muted),
@@ -10754,6 +10728,15 @@ mod tests {
         );
         assert!(compact <= 940.0, "minimum-width row overflowed: {compact}");
         assert!(without_hints <= 940.0);
+    }
+
+    #[test]
+    fn fnbar_prefers_normal_keys_and_leaves_redundant_f_keys_free() {
+        let display_keys: Vec<&str> = FunctionKey::ALL.iter().map(|(_, key, _)| *key).collect();
+        assert_eq!(
+            display_keys,
+            ["?", "R", "F3", "F4", "C", "M", "K", "D", "F9", "Q"]
+        );
     }
 
     #[test]

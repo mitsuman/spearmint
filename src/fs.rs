@@ -2747,10 +2747,10 @@ pub fn read_text_for_edit(path: &Path) -> Result<String, String> {
     }
     let bytes = fs::read(path).map_err(|e| fs_error(path, &e))?;
     if classify_binary(&bytes) {
-        return Err("バイナリファイルは編集できません（F3 で閲覧）".to_owned());
+        return Err("バイナリファイルは編集できません（Enter / V で閲覧）".to_owned());
     }
     let text = std::str::from_utf8(&bytes)
-        .map_err(|_| "UTF-8 のテキストのみ編集できます（閲覧は F3）".to_owned())?;
+        .map_err(|_| "UTF-8 のテキストのみ編集できます（閲覧は Enter / V）".to_owned())?;
     Ok(text.trim_end_matches('\u{feff}').to_owned())
 }
 
