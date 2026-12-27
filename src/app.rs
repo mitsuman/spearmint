@@ -1209,6 +1209,16 @@ impl Pane {
             .count()
     }
 
+    /// Total size of marked entries that have a known file size. Directories
+    /// have no stored size, so their contents are not included.
+    fn marked_size(&self) -> u64 {
+        self.rows
+            .iter()
+            .filter(|e| !e.is_parent() && self.marked.contains(&e.path))
+            .filter_map(|e| e.size)
+            .fold(0u64, u64::saturating_add)
+    }
+
     fn targets(&self) -> Vec<PathBuf> {
         let marked: Vec<PathBuf> = self
             .rows
@@ -8078,7 +8088,10 @@ fn draw_pane(
     let marked = pane.marked_count();
     let mut content_right = footer.left() + 10.0 + left_width;
     if marked > 0 {
-        let mark_text = format!("  /  {marked} マーク");
+        let mark_text = format!(
+            "  /  {marked} マーク ・ 合計 {}",
+            format_size(pane.marked_size())
+        );
         painter.text(
             Pos2::new(content_right, footer_y),
             Align2::LEFT_CENTER,
@@ -9885,6 +9898,10 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 12] = [
             ("Shift+クリック", "範囲をマーク"),
             ("Esc", "マークを解除（なければ検索の絞り込みを解除）"),
             ("F9", "パターンでマーク（*.png など）"),
+            (
+                "マーク中",
+                "フッターにマーク数と、マークしたファイルの合計サイズを表示（フォルダは含みません）",
+            ),
         ],
     ),
     (
@@ -13734,6 +13751,46 @@ mod tests {
         pane.invert_marks(true);
         assert!(!pane.marked.contains(&file.path));
         assert!(pane.marked.contains(&dir.path));
+    }
+
+    #[test]
+    fn marked_size_sums_visible_marked_files_and_skips_directories() {
+        let mut pane = Pane::new(PathBuf::from("/tmp"), SortSpec::default());
+        let mut first = test_entry("first.bin", EntryKind::File, "/tmp/first.bin");
+        first.size = Some(1_500);
+        let mut second = test_entry("second.bin", EntryKind::File, "/tmp/second.bin");
+        second.size = Some(2_048);
+        let mut unmarked = test_entry("unmarked.bin", EntryKind::File, "/tmp/unmarked.bin");
+        unmarked.size = Some(9_999);
+        let directory = test_entry("folder", EntryKind::Directory, "/tmp/folder");
+        pane.rows = vec![
+            Entry::parent_row(Path::new("/")),
+            directory.clone(),
+            first.clone(),
+            second.clone(),
+            unmarked,
+        ];
+        pane.marked.insert(directory.path.clone());
+        pane.marked.insert(first.path.clone());
+        pane.marked.insert(second.path.clone());
+        pane.marked.insert(PathBuf::from("/tmp/not-visible.bin"));
+
+        assert_eq!(pane.marked_count(), 3);
+        assert_eq!(pane.marked_size(), 3_548);
+
+        pane.marked.remove(&first.path);
+        assert_eq!(pane.marked_count(), 2);
+        assert_eq!(pane.marked_size(), 2_048);
+
+        pane.marked.remove(&second.path);
+        assert_eq!(pane.marked_count(), 1);
+        assert_eq!(pane.marked_size(), 0);
+
+        pane.rows[2].size = Some(u64::MAX);
+        pane.rows[3].size = Some(10);
+        pane.marked.insert(first.path);
+        pane.marked.insert(second.path);
+        assert_eq!(pane.marked_size(), u64::MAX);
     }
 
     #[test]
