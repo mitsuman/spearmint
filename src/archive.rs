@@ -126,7 +126,9 @@ pub fn is_virtual(path: &Path) -> bool {
 
 /// A human-readable version of a real or virtual location.
 pub fn display_location(path: &Path) -> String {
-    if let Some(location) = decode_virtual(path) {
+    if let Some(display) = crate::remote::display_location(path) {
+        display
+    } else if let Some(location) = decode_virtual(path) {
         if location.inner.is_empty() {
             format!("{} [書庫]", location.archive.display())
         } else {
@@ -143,7 +145,9 @@ pub fn display_location(path: &Path) -> String {
 
 /// A short label (last path component, or the archive name at the archive root).
 pub fn location_name(path: &Path) -> String {
-    if let Some(location) = decode_virtual(path) {
+    if let Some(name) = crate::remote::location_name(path) {
+        name
+    } else if let Some(location) = decode_virtual(path) {
         location
             .inner
             .last()
@@ -164,7 +168,9 @@ pub fn location_name(path: &Path) -> String {
 
 /// The real directory that best represents a location for config/shortcuts.
 pub fn real_anchor(path: &Path) -> Option<PathBuf> {
-    if let Some(location) = decode_virtual(path) {
+    if crate::remote::is_remote(path) {
+        None
+    } else if let Some(location) = decode_virtual(path) {
         location.archive.parent().map(Path::to_path_buf)
     } else {
         Some(path.to_path_buf())

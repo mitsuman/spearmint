@@ -20,6 +20,7 @@ use crate::fs::{
     Preview, SortKey, SortSpec, TextPreview, TransferOp, TransferOutcome, TransferProgress,
 };
 use crate::plugin::{self, Plugin, PluginAction};
+use crate::remote;
 use crate::shell;
 use crate::sprites;
 use crate::theme::{self, body_font, display_bold_font, display_font, mono_font, Palette};
@@ -223,6 +224,7 @@ impl MenuKind {
 enum MenuTarget {
     Location(PathBuf),
     ConnectNetwork,
+    ConnectRemote,
 }
 
 #[derive(Clone, Debug)]
@@ -245,6 +247,7 @@ fn menu_target_action(target: &MenuTarget, side: Side) -> ModalAction {
     match target {
         MenuTarget::Location(path) => ModalAction::GotoLocation(path.clone(), side),
         MenuTarget::ConnectNetwork => ModalAction::OpenNetworkConnect,
+        MenuTarget::ConnectRemote => ModalAction::OpenRemoteConnect,
     }
 }
 
@@ -521,6 +524,8 @@ struct ViewerSearch {
 #[derive(Clone)]
 struct ViewerState {
     path: PathBuf,
+    /// Original remote location when the local `path` is a temporary scp cache.
+    source_path: Option<PathBuf>,
     name: String,
     request_id: u64,
     content: ViewerContent,
@@ -543,10 +548,17 @@ impl ViewerState {
     /// Point the viewer at the next file without clearing the currently
     /// displayed content. The old image stays on screen until the matching
     /// `ViewerReady` arrives and replaces it in one step.
-    fn begin_replacement(&mut self, path: PathBuf, name: String, request_id: u64) {
+    fn begin_replacement(
+        &mut self,
+        path: PathBuf,
+        name: String,
+        request_id: u64,
+        source_path: Option<PathBuf>,
+    ) {
         self.path = path;
         self.name = name;
         self.request_id = request_id;
+        self.source_path = source_path;
     }
 
     fn fit_base(&self) -> f32 {
@@ -748,6 +760,11 @@ enum Modal {
         error: Option<String>,
         focus: bool,
     },
+    RemoteConnect {
+        input: String,
+        error: Option<String>,
+        focus: bool,
+    },
     Prompt {
         kind: PromptKind,
         value: String,
@@ -823,6 +840,7 @@ impl Modal {
             Modal::Sort(_) => "ソート".to_owned(),
             Modal::Jump { .. } => "パスを入力".to_owned(),
             Modal::NetworkConnect { .. } => "ネットワークに接続".to_owned(),
+            Modal::RemoteConnect { .. } => "SSH / SCP に接続".to_owned(),
             Modal::Prompt { kind, .. } => match kind {
                 PromptKind::NewFolder => "新しいフォルダ".to_owned(),
                 PromptKind::Rename { .. } => "名前を変更".to_owned(),
@@ -878,6 +896,7 @@ impl Modal {
             Modal::Sort(_) => 560.0,
             Modal::Jump { .. } => 650.0,
             Modal::NetworkConnect { .. } => 650.0,
+            Modal::RemoteConnect { .. } => 650.0,
             Modal::Prompt { .. } => 470.0,
             Modal::Pattern { .. } => 520.0,
             Modal::FileMask { .. } => 620.0,
@@ -920,6 +939,8 @@ enum ModalAction {
     ToggleCommandAppend,
     SubmitNetwork,
     OpenNetworkConnect,
+    SubmitRemoteConnect,
+    OpenRemoteConnect,
     ReloadPlugins,
     OpenPluginsFolder,
     StopAudio,
@@ -1544,6 +1565,9 @@ pub struct SpearmintApp {
     next_job_id: u64,
     viewer_seq: u64,
     network_seq: u64,
+    connecting_remote: Option<(Side, u64)>,
+    remote_cache_dir: Option<PathBuf>,
+    remote_cache_counter: u64,
     pending_delete: bool,
     fs_refresh_due: [Option<Instant>; 2],
     watchers: [Option<RecommendedWatcher>; 2],
@@ -1619,6 +1643,9 @@ impl SpearmintApp {
             next_job_id: 1,
             viewer_seq: 0,
             network_seq: 0,
+            connecting_remote: None,
+            remote_cache_dir: None,
+            remote_cache_counter: 0,
             pending_delete: false,
             fs_refresh_due: [None, None],
             watchers: [None, None],
@@ -1688,6 +1715,10 @@ impl SpearmintApp {
     }
 
     fn request_listing(&mut self, side: Side, path: PathBuf, purpose: LoadPurpose) {
+        if self.thumbnail_view && remote::is_remote(&path) {
+            self.thumbnail_view = false;
+            self.invalidate_thumbnails();
+        }
         {
             let pane = self.pane_mut(side);
             pane.seq += 1;
@@ -1712,7 +1743,11 @@ impl SpearmintApp {
         let ctx = self.ctx.clone();
         let display_path = path.clone();
         thread::spawn(move || {
-            let result = fs::list_dir(&display_path);
+            let result = if remote::is_remote(&display_path) {
+                remote::list_dir(&display_path)
+            } else {
+                fs::list_dir(&display_path)
+            };
             let _ = tx.send(AppEvent::Listing {
                 side,
                 seq,
@@ -1797,6 +1832,17 @@ impl SpearmintApp {
 
     fn switch_pane(&mut self) {
         self.active = self.active.other();
+        if self.thumbnail_view && remote::is_remote(&self.active_pane().path) {
+            // The single-pane thumbnail grid can only decode local files.
+            self.thumbnail_view = false;
+            self.invalidate_thumbnails();
+            self.show_toast(
+                "SSH / SCP モードはサムネイル表示に対応しないため、2ペイン表示に戻しました",
+                false,
+            );
+            self.ctx.request_repaint();
+            return;
+        }
         if self.thumbnail_view {
             self.invalidate_thumbnails();
             let pane = self.pane_mut(self.active);
@@ -1818,6 +1864,10 @@ impl SpearmintApp {
     }
 
     fn open_command_input(&mut self) {
+        if remote::is_remote(&self.active_pane().path) {
+            self.show_toast("SSH / SCP モードではコマンドを実行できません", false);
+            return;
+        }
         if archive::is_virtual(&self.active_pane().path) {
             self.show_toast("書庫内ではコマンドを実行できません", true);
             return;
@@ -1841,6 +1891,10 @@ impl SpearmintApp {
 
     fn open_shell_here(&mut self) {
         let cwd = self.active_pane().path.clone();
+        if remote::is_remote(&cwd) {
+            self.show_toast("SSH / SCP モードではシェルを開けません", false);
+            return;
+        }
         if archive::is_virtual(&cwd) {
             self.show_toast("書庫内ではシェルを開けません", true);
             return;
@@ -2044,11 +2098,42 @@ impl SpearmintApp {
                 let path = self.pane(side).path.clone();
                 self.ensure_watcher(side, &path);
                 self.save_config_if_changed();
+                if let Some((connect_side, expected_seq)) = self.connecting_remote {
+                    if connect_side == side {
+                        self.connecting_remote = None;
+                        if seq == expected_seq && remote::is_remote(&path) {
+                            self.show_toast(
+                                format!(
+                                    "SSH / SCP に接続しました: {}",
+                                    archive::display_location(&path)
+                                ),
+                                false,
+                            );
+                        }
+                    }
+                }
                 self.ctx.request_repaint();
             }
             Err(err) => {
+                let connect_error =
+                    self.connecting_remote
+                        .is_some_and(|(connect_side, expected_seq)| {
+                            connect_side == side && seq == expected_seq
+                        });
+                if self
+                    .connecting_remote
+                    .is_some_and(|(connect_side, _)| connect_side == side)
+                {
+                    self.connecting_remote = None;
+                    if connect_error {
+                        self.pane_mut(side).loading = false;
+                        self.show_alert("SSH / SCP に接続できません", err);
+                        return;
+                    }
+                }
                 let current_path = self.pane(side).path.clone();
-                let allow_fallback = matches!(purpose, LoadPurpose::Refresh | LoadPurpose::Initial);
+                let allow_fallback = !remote::is_remote(&current_path)
+                    && matches!(purpose, LoadPurpose::Refresh | LoadPurpose::Initial);
                 if allow_fallback {
                     let fallback = if archive::is_virtual(&current_path) {
                         archive::real_anchor(&current_path)
@@ -2166,6 +2251,10 @@ impl SpearmintApp {
     }
 
     fn toggle_thumbnail_view(&mut self) {
+        if !self.thumbnail_view && remote::is_remote(&self.active_pane().path) {
+            self.show_toast("SSH / SCP モードではサムネイル表示を使えません", false);
+            return;
+        }
         self.thumbnail_view = !self.thumbnail_view;
         self.invalidate_thumbnails();
         for side in [Side::Left, Side::Right] {
@@ -2279,7 +2368,7 @@ impl SpearmintApp {
 
     fn ensure_watcher(&mut self, side: Side, path: &Path) {
         let idx = side.index();
-        if archive::is_virtual(path) {
+        if archive::is_virtual(path) || remote::is_remote(path) {
             self.watchers[idx] = None;
             self.watched_paths[idx] = None;
             return;
@@ -2305,14 +2394,28 @@ impl SpearmintApp {
     }
 
     fn save_config_if_changed(&mut self) {
-        let left = archive::real_anchor(&self.left.path)
-            .unwrap_or_else(|| self.left.path.clone())
-            .to_string_lossy()
-            .into_owned();
-        let right = archive::real_anchor(&self.right.path)
-            .unwrap_or_else(|| self.right.path.clone())
-            .to_string_lossy()
-            .into_owned();
+        // A remote location is intentionally session-only: keep the last
+        // local folder in config so the next launch never dials a host.
+        let left = if remote::is_remote(&self.left.path) {
+            None
+        } else {
+            Some(
+                archive::real_anchor(&self.left.path)
+                    .unwrap_or_else(|| self.left.path.clone())
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+        };
+        let right = if remote::is_remote(&self.right.path) {
+            None
+        } else {
+            Some(
+                archive::real_anchor(&self.right.path)
+                    .unwrap_or_else(|| self.right.path.clone())
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+        };
         let history_left = paths_to_config(&self.left.history);
         let history_right = paths_to_config(&self.right.history);
         let back_left = paths_to_config(&self.left.back_stack);
@@ -2328,8 +2431,12 @@ impl SpearmintApp {
                 false
             }
         };
-        changed |= set_path(&mut self.config.left_path, left);
-        changed |= set_path(&mut self.config.right_path, right);
+        if let Some(left) = left {
+            changed |= set_path(&mut self.config.left_path, left);
+        }
+        if let Some(right) = right {
+            changed |= set_path(&mut self.config.right_path, right);
+        }
         let set_paths = |slot: &mut Vec<String>, value: Vec<String>| {
             if slot != &value {
                 *slot = value;
@@ -2538,6 +2645,10 @@ impl SpearmintApp {
     }
 
     fn start_rename(&mut self) {
+        if remote::is_remote(&self.active_pane().path) {
+            self.show_toast("SSH / SCP モードでは名前を変更できません", false);
+            return;
+        }
         if archive::is_virtual(&self.active_pane().path) {
             self.show_toast("書庫内は読み取り専用です", false);
             return;
@@ -2581,6 +2692,14 @@ impl SpearmintApp {
 
     fn open_network_connect(&mut self) {
         self.open_modal(Modal::NetworkConnect {
+            input: String::new(),
+            error: None,
+            focus: true,
+        });
+    }
+
+    fn open_remote_connect(&mut self) {
+        self.open_modal(Modal::RemoteConnect {
             input: String::new(),
             error: None,
             focus: true,
@@ -2656,7 +2775,9 @@ impl SpearmintApp {
                         target: MenuTarget::Location(PathBuf::from(&entry.path)),
                     })
                     .collect();
-                let real_current = !archive::is_virtual(&pane.path) && pane.path.is_dir();
+                let real_current = !archive::is_virtual(&pane.path)
+                    && !remote::is_remote(&pane.path)
+                    && pane.path.is_dir();
                 modal.current = real_current.then(|| pane.path.clone());
                 modal.current_registered = modal.current.as_ref().is_some_and(|current| {
                     self.config
@@ -2683,6 +2804,11 @@ impl SpearmintApp {
                     hint: network_connect_hint().to_owned(),
                     target: MenuTarget::ConnectNetwork,
                 });
+                entries.push(MenuEntry {
+                    label: "SSH / SCP 接続…".to_owned(),
+                    hint: "user@host:/path ・ 鍵 / ssh-agent / ~/.ssh/config を使用".to_owned(),
+                    target: MenuTarget::ConnectRemote,
+                });
                 modal.entries = entries;
             }
         }
@@ -2691,6 +2817,10 @@ impl SpearmintApp {
 
     fn toggle_current_favorite(&mut self) {
         let current = self.pane(self.active).path.clone();
+        if remote::is_remote(&current) {
+            self.show_toast("SSH / SCP のフォルダは登録できません", false);
+            return;
+        }
         if archive::is_virtual(&current) {
             self.show_toast("書庫内のフォルダは登録できません", false);
             return;
@@ -2760,6 +2890,10 @@ impl SpearmintApp {
     }
 
     fn open_new_folder(&mut self) {
+        if remote::is_remote(&self.active_pane().path) {
+            self.show_toast("SSH / SCP モードではフォルダを作成できません", false);
+            return;
+        }
         if archive::is_virtual(&self.active_pane().path) {
             self.show_toast("書庫内は読み取り専用です", false);
             return;
@@ -2971,6 +3105,10 @@ impl SpearmintApp {
     }
 
     fn open_delete(&mut self, direct: bool) {
+        if remote::is_remote(&self.active_pane().path) {
+            self.show_toast("SSH / SCP モードでは削除できません", false);
+            return;
+        }
         if archive::is_virtual(&self.active_pane().path) {
             self.show_toast("書庫内は読み取り専用です", false);
             return;
@@ -3000,6 +3138,10 @@ impl SpearmintApp {
         };
         if entry.is_dir_like() {
             self.show_toast("フォルダは閲覧できません", false);
+            return;
+        }
+        if remote::is_remote(&entry.path) {
+            self.open_remote_viewer(entry.path, entry.name);
             return;
         }
         if !archive::is_virtual(&entry.path) {
@@ -3429,6 +3571,10 @@ impl SpearmintApp {
     }
 
     fn open_viewer(&mut self, path: PathBuf, name: String) {
+        self.open_viewer_from(path, name, None);
+    }
+
+    fn open_viewer_from(&mut self, path: PathBuf, name: String, source_path: Option<PathBuf>) {
         self.stop_viewer_video();
         if self.filer_fullscreen {
             // The native window is already fullscreen: open the viewer in its
@@ -3441,6 +3587,7 @@ impl SpearmintApp {
         let request_id = self.viewer_seq;
         let viewer = ViewerState {
             path: path.clone(),
+            source_path: source_path.clone(),
             name,
             request_id,
             content: ViewerContent::Loading,
@@ -3458,7 +3605,67 @@ impl SpearmintApp {
             view_height: 0.0,
         };
         self.open_modal(Modal::Viewer(viewer));
-        self.request_viewer_preview(&path, request_id);
+        if let Some(remote_path) = source_path {
+            self.request_remote_viewer_preview(&remote_path, &path, request_id);
+        } else {
+            self.request_viewer_preview(&path, request_id);
+        }
+    }
+
+    fn remote_cache_target(&mut self, name: &str) -> Result<PathBuf, String> {
+        if self.remote_cache_dir.is_none() {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let dir = std::env::temp_dir()
+                .join(format!("spearmint-remote-{}-{nanos}", std::process::id()));
+            std::fs::create_dir_all(&dir)
+                .map_err(|err| format!("リモート閲覧用フォルダを作成できません: {err}"))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+            }
+            self.remote_cache_dir = Some(dir);
+        }
+        self.remote_cache_counter = self.remote_cache_counter.wrapping_add(1);
+        let dir = self
+            .remote_cache_dir
+            .as_ref()
+            .expect("remote cache directory was just initialized")
+            .join(self.remote_cache_counter.to_string());
+        std::fs::create_dir_all(&dir)
+            .map_err(|err| format!("リモート閲覧用フォルダを作成できません: {err}"))?;
+        // Each download has its own directory, so the cache filename only
+        // needs the original extension (used by preview_file to choose a
+        // decoder). The fixed prefix also avoids Windows reserved names and
+        // NAME_MAX overflow for long remote filenames.
+        let extension: String = std::path::Path::new(name)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or_default()
+            .chars()
+            .filter(|ch| ch.is_ascii_alphanumeric())
+            .take(16)
+            .collect();
+        let filename = if extension.is_empty() {
+            "item".to_owned()
+        } else {
+            format!("item.{extension}")
+        };
+        Ok(dir.join(filename))
+    }
+
+    fn open_remote_viewer(&mut self, remote_path: PathBuf, name: String) {
+        let cache_path = match self.remote_cache_target(&name) {
+            Ok(path) => path,
+            Err(err) => {
+                self.show_alert("リモートファイルを閲覧できません", err);
+                return;
+            }
+        };
+        self.open_viewer_from(cache_path, name, Some(remote_path));
     }
 
     fn request_viewer_preview(&self, path: &Path, request_id: u64) {
@@ -3467,6 +3674,21 @@ impl SpearmintApp {
         let path = path.to_path_buf();
         thread::spawn(move || {
             let result = fs::preview_file(&path);
+            let _ = tx.send(AppEvent::ViewerReady { request_id, result });
+            ctx.request_repaint();
+        });
+    }
+
+    fn request_remote_viewer_preview(&self, remote: &Path, cache: &Path, request_id: u64) {
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        let remote = remote.to_path_buf();
+        let cache = cache.to_path_buf();
+        thread::spawn(move || {
+            let result = remote::download_file_to(&remote, &cache).and_then(|_| {
+                fs::preview_file(&cache)
+                    .map_err(|err| format!("ダウンロードしたファイルを表示できません: {err}"))
+            });
             let _ = tx.send(AppEvent::ViewerReady { request_id, result });
             ctx.request_repaint();
         });
@@ -3908,7 +4130,10 @@ impl SpearmintApp {
         let Some(Modal::Viewer(viewer)) = self.modal.as_ref() else {
             return;
         };
-        let current = viewer.path.clone();
+        let current = viewer
+            .source_path
+            .clone()
+            .unwrap_or_else(|| viewer.path.clone());
         let side = self.active;
         let candidate = {
             let pane = self.pane(side);
@@ -3927,13 +4152,30 @@ impl SpearmintApp {
     }
 
     fn replace_viewer_image(&mut self, path: PathBuf, name: String) {
+        let is_remote = remote::is_remote(&path);
+        let cache_path = if is_remote {
+            match self.remote_cache_target(&name) {
+                Ok(path) => Some(path),
+                Err(err) => {
+                    self.show_alert("リモート画像を読み込めません", err);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         self.viewer_seq = self.viewer_seq.wrapping_add(1).max(1);
         let request_id = self.viewer_seq;
         let Some(Modal::Viewer(viewer)) = self.modal.as_mut() else {
             return;
         };
-        viewer.begin_replacement(path.clone(), name, request_id);
-        self.request_viewer_preview(&path, request_id);
+        if let Some(cache_path) = cache_path {
+            viewer.begin_replacement(cache_path.clone(), name, request_id, Some(path.clone()));
+            self.request_remote_viewer_preview(&path, &cache_path, request_id);
+        } else {
+            viewer.begin_replacement(path.clone(), name, request_id, None);
+            self.request_viewer_preview(&path, request_id);
+        }
         self.ctx.request_repaint();
     }
 
@@ -4149,6 +4391,13 @@ impl SpearmintApp {
     }
 
     fn do_edit(&mut self) {
+        if remote::is_remote(&self.active_pane().path) {
+            self.show_toast(
+                "SSH / SCP モードでは編集できません（閲覧は V / Enter）",
+                false,
+            );
+            return;
+        }
         if archive::is_virtual(&self.active_pane().path) {
             self.show_toast("書庫内は読み取り専用です（閲覧は V / Enter）", false);
             return;
@@ -4186,6 +4435,10 @@ impl SpearmintApp {
         }
         if self.archive_job.is_some() {
             self.show_toast("別の圧縮が完了するまでお待ちください", true);
+            return;
+        }
+        if remote::is_remote(&self.active_pane().path) {
+            self.show_toast("SSH / SCP モードでは圧縮できません", false);
             return;
         }
         let pane = self.active_pane();
@@ -4273,6 +4526,10 @@ impl SpearmintApp {
         }
         if archive::is_virtual(&dest) {
             self.set_archive_error("書庫内にはアーカイブを作成できません");
+            return;
+        }
+        if remote::is_remote(&dest) {
+            self.set_archive_error("SSH / SCP モードではアーカイブを作成できません");
             return;
         }
         let output = dest.join(&normalized);
@@ -4386,6 +4643,19 @@ impl SpearmintApp {
             self.show_toast("圧縮が完了するまでお待ちください", true);
             return;
         }
+        let active_remote = remote::is_remote(&self.active_pane().path);
+        let other_remote = remote::is_remote(&self.pane(self.active.other()).path);
+        if op == TransferOp::Move && (active_remote || other_remote) {
+            self.show_toast(
+                "SSH / SCP モードでは移動できません（C のアップロード / ダウンロードのみ）",
+                false,
+            );
+            return;
+        }
+        if active_remote && other_remote {
+            self.show_toast("リモート同士のコピーには対応していません", false);
+            return;
+        }
         if archive::is_virtual(&self.active_pane().path) {
             self.show_toast("書庫内の項目はコピー・移動できません", false);
             return;
@@ -4418,6 +4688,38 @@ impl SpearmintApp {
             self.show_toast("圧縮が完了するまでお待ちください", true);
             return;
         }
+        let direction = match remote_transfer_direction(&sources, &dest) {
+            Ok(direction) => direction,
+            Err(err) => {
+                self.show_alert("コピーできません", err);
+                return;
+            }
+        };
+        if let Some(direction) = direction {
+            if op != TransferOp::Copy {
+                self.show_toast("SSH / SCP モードでは移動できません", false);
+                return;
+            }
+            let conflicts = match self.remote_transfer_conflicts(direction, &sources, &dest) {
+                Ok(conflicts) => conflicts,
+                Err(err) => {
+                    self.show_alert("コピーできません", err);
+                    return;
+                }
+            };
+            if !conflicts.is_empty() {
+                self.open_modal(Modal::Conflict {
+                    op,
+                    sources,
+                    dest,
+                    origin,
+                    conflicts,
+                });
+            } else {
+                self.start_transfer(op, sources, dest, origin, false);
+            }
+            return;
+        }
         match fs::check_transfer(op, &sources, &dest, &self.home) {
             Ok(check) => {
                 if check.effective == 0 {
@@ -4438,6 +4740,62 @@ impl SpearmintApp {
             }
             Err(err) => self.show_alert(format!("{}できません", op.verb()), err),
         }
+    }
+
+    fn remote_transfer_conflicts(
+        &self,
+        direction: remote::Direction,
+        sources: &[PathBuf],
+        dest: &Path,
+    ) -> Result<Vec<String>, String> {
+        let mut conflicts = Vec::new();
+        match direction {
+            remote::Direction::Upload => {
+                let dest_side = [Side::Left, Side::Right]
+                    .into_iter()
+                    .find(|side| self.pane(*side).path == dest)
+                    .ok_or_else(|| "アップロード先のリモートペインが見つかりません".to_owned())?;
+                let pane = self.pane(dest_side);
+                if !pane.loaded || pane.loading {
+                    return Err("アップロード先の一覧を取得してから操作してください".to_owned());
+                }
+                let existing: HashSet<&str> = pane
+                    .entries
+                    .iter()
+                    .filter(|entry| !entry.parent_link)
+                    .map(|entry| entry.name.as_str())
+                    .collect();
+                for source in sources {
+                    if archive::is_virtual(source) {
+                        return Err("書庫内の項目はアップロードできません".to_owned());
+                    }
+                    let name = source.file_name().ok_or_else(|| {
+                        format!("この項目はアップロードできません: {}", source.display())
+                    })?;
+                    if existing.contains(name.to_string_lossy().as_ref()) {
+                        conflicts.push(name.to_string_lossy().into_owned());
+                    }
+                }
+            }
+            remote::Direction::Download => {
+                if archive::is_virtual(dest) {
+                    return Err("書庫内へはダウンロードできません".to_owned());
+                }
+                if !dest.is_dir() {
+                    return Err(format!(
+                        "ダウンロード先がフォルダではありません: {}",
+                        dest.display()
+                    ));
+                }
+                for source in sources {
+                    let name = remote::download_file_name(source)?;
+                    if std::fs::symlink_metadata(dest.join(&name)).is_ok() {
+                        conflicts.push(name);
+                    }
+                }
+            }
+        }
+        Ok(conflicts)
     }
 
     fn start_transfer(
@@ -4477,24 +4835,31 @@ impl SpearmintApp {
         self.fs_refresh_due = [None, None];
         self.open_modal(Modal::Progress { op });
 
+        let direction = if remote::is_remote(&dest) {
+            Some(remote::Direction::Upload)
+        } else if sources
+            .first()
+            .is_some_and(|source| remote::is_remote(source))
+        {
+            Some(remote::Direction::Download)
+        } else {
+            None
+        };
         let tx = self.tx.clone();
         let tx_progress = self.tx.clone();
         let ctx = self.ctx.clone();
         let home = self.home.clone();
         let ctx_progress = self.ctx.clone();
         thread::spawn(move || {
-            let result = fs::transfer(
-                op,
-                &sources,
-                &dest,
-                &home,
-                skip_conflicts,
-                cancel,
-                move |progress| {
-                    let _ = tx_progress.send(AppEvent::TransferProgress { job_id, progress });
-                    ctx_progress.request_repaint();
-                },
-            );
+            let report = move |progress| {
+                let _ = tx_progress.send(AppEvent::TransferProgress { job_id, progress });
+                ctx_progress.request_repaint();
+            };
+            let result = if let Some(direction) = direction {
+                remote::transfer(direction, &sources, &dest, skip_conflicts, cancel, report)
+            } else {
+                fs::transfer(op, &sources, &dest, &home, skip_conflicts, cancel, report)
+            };
             let _ = tx.send(AppEvent::TransferDone { job_id, result });
             ctx.request_repaint();
         });
@@ -4651,6 +5016,7 @@ fn initial_path(saved: Option<&str>, home: &Path) -> PathBuf {
 fn paths_to_config(paths: &[PathBuf]) -> Vec<String> {
     paths
         .iter()
+        .filter(|path| !remote::is_remote(path))
         .map(|path| path.to_string_lossy().into_owned())
         .collect()
 }
@@ -4660,6 +5026,7 @@ fn paths_from_config(values: &[String]) -> Vec<PathBuf> {
         .iter()
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
+        .filter(|path| !remote::is_remote(path))
         .collect()
 }
 
@@ -4670,6 +5037,9 @@ fn history_from_config(values: &[String]) -> Vec<PathBuf> {
             continue;
         }
         let path = PathBuf::from(value);
+        if remote::is_remote(&path) {
+            continue;
+        }
         if !history.contains(&path) {
             history.push(path);
         }
@@ -5335,6 +5705,33 @@ fn current_file_path_for_clipboard(pane: &Pane) -> Option<String> {
     (!entry.is_parent()).then(|| archive::display_location(&entry.path))
 }
 
+fn remote_transfer_direction(
+    sources: &[PathBuf],
+    dest: &Path,
+) -> Result<Option<remote::Direction>, String> {
+    if sources.is_empty() {
+        return Ok(None);
+    }
+    let dest_remote = remote::is_remote(dest);
+    let remote_sources = sources
+        .iter()
+        .filter(|source| remote::is_remote(source))
+        .count();
+    if dest_remote {
+        if remote_sources > 0 {
+            return Err("リモート同士のコピーには対応していません".to_owned());
+        }
+        Ok(Some(remote::Direction::Upload))
+    } else if remote_sources > 0 {
+        if remote_sources != sources.len() {
+            return Err("ローカルとリモートの項目は同時にコピーできません".to_owned());
+        }
+        Ok(Some(remote::Direction::Download))
+    } else {
+        Ok(None)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Frame entry point
 // ---------------------------------------------------------------------------
@@ -5543,6 +5940,14 @@ impl eframe::App for SpearmintApp {
         ctx.request_repaint_after(Duration::from_millis(1000));
         if ctx.input(|i| !i.events.is_empty()) {
             ctx.request_repaint();
+        }
+    }
+}
+
+impl Drop for SpearmintApp {
+    fn drop(&mut self) {
+        if let Some(dir) = self.remote_cache_dir.take() {
+            let _ = std::fs::remove_dir_all(dir);
         }
     }
 }
@@ -5992,6 +6397,11 @@ impl SpearmintApp {
                 Modal::NetworkConnect { .. } => {
                     if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
                         action = Some(ModalAction::SubmitNetwork);
+                    }
+                }
+                Modal::RemoteConnect { .. } => {
+                    if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+                        action = Some(ModalAction::SubmitRemoteConnect);
                     }
                 }
                 Modal::Prompt { .. } => {
@@ -6639,6 +7049,8 @@ impl SpearmintApp {
             self.go_up(side);
         } else if entry.is_dir_like() {
             self.navigate(side, entry.path.clone(), None);
+        } else if remote::is_remote(&entry.path) {
+            self.open_remote_viewer(entry.path.clone(), entry.name.clone());
         } else if !archive::is_virtual(&entry.path) {
             if let Some(plugin) = self.plugins.find_for_path(&entry.path).cloned() {
                 self.run_plugin(plugin, entry.path.clone(), entry.name.clone());
@@ -6661,6 +7073,10 @@ impl SpearmintApp {
             self.show_toast("書庫内の項目は関連付けアプリで開けません", false);
             return;
         }
+        if remote::is_remote(&entry.path) {
+            self.show_toast("リモートの項目は関連付けアプリで開けません", false);
+            return;
+        }
         match fs::open_path(&entry.path) {
             Ok(()) => {}
             Err(err) => self.show_toast(err, true),
@@ -6671,6 +7087,15 @@ impl SpearmintApp {
         let Some(entry) = self.pane(side).current_real().cloned() else {
             return;
         };
+        if remote::is_remote(&entry.path) {
+            self.active = side;
+            if entry.is_parent() || entry.is_dir_like() {
+                self.show_toast("リモートのフォルダは反対側のペインで開けません", false);
+            } else {
+                self.open_remote_viewer(entry.path, entry.name);
+            }
+            return;
+        }
         let other = side.other();
         let target = if entry.is_parent() || entry.is_dir_like() {
             Some(entry.path.clone())
@@ -7665,6 +8090,8 @@ fn draw_pane(
     }
     let right_info: Option<(String, Color32)> = if let Some(disk) = &pane.disk {
         Some((format!("空き {}", format_size(disk.free)), p.text_muted))
+    } else if remote::is_remote(&pane.path) {
+        Some(("SSH / SCP ・ 読み取り専用".to_owned(), p.info))
     } else if archive::is_virtual(&pane.path) {
         Some(("書庫内 ・ 読み取り専用".to_owned(), p.info))
     } else {
@@ -8463,6 +8890,8 @@ impl SpearmintApp {
             ModalAction::ClearFileMask => self.clear_file_mask(),
             ModalAction::SubmitNetwork => self.submit_network(),
             ModalAction::OpenNetworkConnect => self.open_network_connect(),
+            ModalAction::SubmitRemoteConnect => self.submit_remote_connect(),
+            ModalAction::OpenRemoteConnect => self.open_remote_connect(),
             ModalAction::ReloadPlugins => self.reload_plugins(),
             ModalAction::OpenPluginsFolder => self.open_plugins_folder(),
             ModalAction::StopAudio => {
@@ -8608,6 +9037,35 @@ impl SpearmintApp {
             let _ = tx.send(AppEvent::NetworkDone { request_id, result });
             ctx.request_repaint();
         });
+    }
+
+    fn submit_remote_connect(&mut self) {
+        let Some(input) = self.modal.as_ref().and_then(|m| match m {
+            Modal::RemoteConnect { input, .. } => Some(input.trim().to_owned()),
+            _ => None,
+        }) else {
+            return;
+        };
+        match remote::parse_target(&input) {
+            Ok(location) => {
+                let path = remote::encode(&location);
+                let side = self.active;
+                self.modal = None;
+                self.connecting_remote = None;
+                self.show_toast(
+                    format!("SSH / SCP に接続しています… {}", location.display()),
+                    false,
+                );
+                self.navigate(side, path, None);
+                self.connecting_remote = Some((side, self.pane(side).seq));
+            }
+            Err(err) => {
+                if let Some(Modal::RemoteConnect { error, focus, .. }) = self.modal.as_mut() {
+                    *error = Some(err);
+                    *focus = true;
+                }
+            }
+        }
     }
 
     fn handle_network_done(&mut self, result: Result<JumpResult, String>) {
@@ -8883,6 +9341,9 @@ impl SpearmintApp {
         let other = self.pane(side.other());
         let virtual_pane = archive::is_virtual(&pane.path);
         let virtual_other = archive::is_virtual(&other.path);
+        let remote_pane = remote::is_remote(&pane.path);
+        let remote_other = remote::is_remote(&other.path);
+        let read_only_pane = virtual_pane || remote_pane;
         let current_row = pane.current();
         let current = pane.current_real().cloned();
         let targets = pane.targets();
@@ -8908,39 +9369,42 @@ impl SpearmintApp {
                 label: "閲覧  (V)".to_owned(),
                 cmd: ContextCmd::View,
             });
-            if editable && !virtual_pane {
+            if editable && !read_only_pane {
                 items.push(ContextItem::Item {
                     label: "編集  (E)".to_owned(),
                     cmd: ContextCmd::Edit,
                 });
             }
         }
-        if current.is_some() && !virtual_pane {
+        if current.is_some() && !read_only_pane {
             items.push(ContextItem::Item {
                 label: "既定のアプリで開く  (Cmd/Ctrl+Enter)".to_owned(),
                 cmd: ContextCmd::OpenExternal,
             });
         }
 
-        if current.is_some() && !virtual_pane {
+        if current.is_some() && !read_only_pane {
             push_sep(&mut items);
             items.push(ContextItem::Item {
                 label: "名前変更  (R)".to_owned(),
                 cmd: ContextCmd::Rename,
             });
         }
-        if !targets.is_empty() && !virtual_pane && !virtual_other {
+        if !targets.is_empty() && !virtual_pane && !virtual_other && !(remote_pane && remote_other)
+        {
             push_sep(&mut items);
             items.push(ContextItem::Item {
                 label: "コピー  (C)".to_owned(),
                 cmd: ContextCmd::Copy,
             });
-            items.push(ContextItem::Item {
-                label: "移動  (M)".to_owned(),
-                cmd: ContextCmd::Move,
-            });
+            if !remote_pane && !remote_other {
+                items.push(ContextItem::Item {
+                    label: "移動  (M)".to_owned(),
+                    cmd: ContextCmd::Move,
+                });
+            }
         }
-        if !targets.is_empty() && !virtual_pane {
+        if !targets.is_empty() && !read_only_pane {
             push_sep(&mut items);
             items.push(ContextItem::Item {
                 label: "ゴミ箱へ  (D)".to_owned(),
@@ -8955,7 +9419,7 @@ impl SpearmintApp {
                 cmd: ContextCmd::CopyPath,
             });
         }
-        if current.is_some() && !virtual_pane {
+        if current.is_some() && !read_only_pane {
             items.push(ContextItem::Item {
                 label: reveal_label().to_owned(),
                 cmd: ContextCmd::Reveal,
@@ -9243,6 +9707,11 @@ impl SpearmintApp {
                             error,
                             focus,
                         } => draw_network_connect(ui, &p, input, focus, error, &mut action),
+                        Modal::RemoteConnect {
+                            input,
+                            error,
+                            focus,
+                        } => draw_remote_connect(ui, &p, input, focus, error, &mut action),
                         Modal::Prompt {
                             kind,
                             value,
@@ -9381,7 +9850,7 @@ fn dialog_button(ui: &mut Ui, label: &str, kind: BtnKind, p: &Palette) -> bool {
     .clicked()
 }
 
-const HELP_SECTIONS: [(&str, &[(&str, &str)]); 11] = [
+const HELP_SECTIONS: [(&str, &[(&str, &str)]); 12] = [
     (
         "移動・ジャンプ",
         &[
@@ -9422,7 +9891,10 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 11] = [
         "AFX 操作キー",
         &[
             ("?", "ヘルプを開く"),
-            ("C / M", "反対側へコピー / 移動"),
+            (
+                "C / M",
+                "反対側へコピー / 移動（SSH / SCP モードは C で送受信、M は無効）",
+            ),
             ("O", "カレントペインを反対側ペインのフォルダへ移動"),
             (
                 "Shift+O",
@@ -9582,9 +10054,41 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 11] = [
     (
         "ネットワーク",
         &[
-            ("N", "マウント済みのネットワークの場所 / 接続先を選ぶ"),
+            (
+                "N",
+                "マウント済みのネットワークの場所 / 接続先、SSH / SCP 接続を選ぶ",
+            ),
             ("smb://server/share", "共有の URL（macOS など）"),
             (r"\\server\share", "UNC パス（Windows）"),
+        ],
+    ),
+    (
+        "SSH / SCP 接続モード",
+        &[
+            (
+                "N → SSH / SCP 接続…",
+                "user@host:/path などでアクティブなペインをリモートに切替（反対側はローカルのまま）",
+            ),
+            (
+                "Enter / Backspace / 更新",
+                "リモートのフォルダを開く / 親へ戻る / 一覧を再取得",
+            ),
+            (
+                "C",
+                "アクティブ側がローカルならアップロード、リモートならダウンロード",
+            ),
+            (
+                "Enter / V",
+                "リモートファイルを一時ダウンロードして内蔵ビューアで閲覧（画像は ↑↓ で送り）",
+            ),
+            (
+                "認証",
+                "鍵・ssh-agent・~/.ssh/config のみ。パスワードは入力しません",
+            ),
+            (
+                "読み取り専用",
+                "移動・改名・削除・新規フォルダ・編集・圧縮・コマンド・外部アプリ等は無効",
+            ),
         ],
     ),
     (
@@ -10537,6 +11041,71 @@ fn draw_network_connect(
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if dialog_button(ui, "接続", BtnKind::Primary, p) {
                 *action = Some(ModalAction::SubmitNetwork);
+            }
+            if dialog_button(ui, "キャンセル", BtnKind::Normal, p) {
+                *action = Some(ModalAction::Close);
+            }
+        });
+    });
+}
+
+fn draw_remote_connect(
+    ui: &mut Ui,
+    p: &Palette,
+    input: &mut String,
+    focus: &mut bool,
+    error: &Option<String>,
+    action: &mut Option<ModalAction>,
+) {
+    ui.label(
+        RichText::new("SSH / SCP の接続先（アクティブなペインに開きます）")
+            .font(body_font(12.0))
+            .color(p.text_muted),
+    );
+    ui.add_space(6.0);
+    let mut output = TextEdit::singleline(input)
+        .id(Id::unique("modal-remote-input"))
+        .font(body_font(14.0))
+        .desired_width(f32::INFINITY)
+        .margin(Margin::symmetric(10, 9))
+        .hint_text("例: user@host:/var/www ・ ssh://user@host:2222/path ・ user@host")
+        .show(ui);
+    if *focus {
+        focus_text_edit(&mut output, ui, true);
+        *focus = false;
+    }
+    if let Some(err) = error {
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(err.as_str())
+                .font(body_font(12.0))
+                .color(p.danger),
+        );
+    }
+    ui.add_space(8.0);
+    ui.add(
+        egui::Label::new(
+            RichText::new(
+                "鍵・ssh-agent・~/.ssh/config の設定で接続します。パスワードは入力しません。初回は ssh コマンドで known_hosts にホストを登録してください。",
+            )
+            .font(body_font(11.0))
+            .color(p.text_muted),
+        )
+        .wrap(),
+    );
+    ui.add_space(8.0);
+    ui.label(
+        RichText::new(
+            "反対側のペインはローカルのままです。C でアップロード / ダウンロードします。",
+        )
+        .font(body_font(11.0))
+        .color(p.text_muted),
+    );
+    ui.add_space(14.0);
+    ui.horizontal(|ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if dialog_button(ui, "接続", BtnKind::Primary, p) {
+                *action = Some(ModalAction::SubmitRemoteConnect);
             }
             if dialog_button(ui, "キャンセル", BtnKind::Normal, p) {
                 *action = Some(ModalAction::Close);
@@ -11590,8 +12159,9 @@ fn draw_viewer(
             );
             ui.add_space(2.0);
         }
+        let display_path = viewer.source_path.as_deref().unwrap_or(&viewer.path);
         ui.label(
-            RichText::new(archive::display_location(&viewer.path))
+            RichText::new(archive::display_location(display_path))
                 .font(mono_font(10.5))
                 .color(p.text_dim),
         );
@@ -13504,6 +14074,7 @@ mod tests {
     fn viewer_for_scroll_test(max_x: f32, max_y: f32) -> ViewerState {
         ViewerState {
             path: PathBuf::from("/tmp/viewer-test"),
+            source_path: None,
             name: "test".to_owned(),
             request_id: 0,
             content: ViewerContent::Loading,
@@ -13569,7 +14140,12 @@ mod tests {
         viewer.zoom = 2.0;
         viewer.scroll_x = 12.0;
         viewer.scroll_y = 34.0;
-        viewer.begin_replacement(PathBuf::from("/tmp/next.png"), "next.png".to_owned(), 42);
+        viewer.begin_replacement(
+            PathBuf::from("/tmp/next.png"),
+            "next.png".to_owned(),
+            42,
+            None,
+        );
         assert_eq!(viewer.path, PathBuf::from("/tmp/next.png"));
         assert_eq!(viewer.name, "next.png");
         assert_eq!(viewer.request_id, 42);
@@ -13582,6 +14158,26 @@ mod tests {
         assert!(!viewer.fit);
         assert_eq!(viewer.zoom, 2.0);
         assert_eq!((viewer.scroll_x, viewer.scroll_y), (12.0, 34.0));
+    }
+
+    #[test]
+    fn replacing_with_a_remote_image_tracks_the_original_remote_source() {
+        let remote = remote::encode(&remote::parse_target("alice@host:/srv/next.png").unwrap());
+        let cache = PathBuf::from("/tmp/spearmint-remote/item-next.png");
+        let mut viewer = viewer_for_scroll_test(0.0, 0.0);
+        viewer.source_path = Some(remote::encode(
+            &remote::parse_target("alice@host:/srv/previous.png").unwrap(),
+        ));
+        viewer.begin_replacement(
+            cache.clone(),
+            "next.png".to_owned(),
+            43,
+            Some(remote.clone()),
+        );
+        assert_eq!(viewer.path, cache);
+        assert_eq!(viewer.source_path, Some(remote));
+        assert_eq!(viewer.name, "next.png");
+        assert_eq!(viewer.request_id, 43);
     }
 
     #[test]
@@ -13602,6 +14198,19 @@ mod tests {
         assert_eq!(
             menu_target_action(&MenuTarget::ConnectNetwork, Side::Left),
             ModalAction::OpenNetworkConnect
+        );
+        assert_eq!(
+            menu_target_action(&MenuTarget::ConnectRemote, Side::Right),
+            ModalAction::OpenRemoteConnect
+        );
+        assert_eq!(
+            Modal::RemoteConnect {
+                input: String::new(),
+                error: None,
+                focus: true,
+            }
+            .title(),
+            "SSH / SCP に接続"
         );
         let path = PathBuf::from("/Volumes/share");
         assert_eq!(
@@ -13742,6 +14351,53 @@ mod tests {
             current_file_path_for_clipboard(&pane),
             Some("/tmp/left/sub".to_owned())
         );
+    }
+
+    #[test]
+    fn clipboard_paths_show_remote_locations_not_encoded_virtual_paths() {
+        let mut pane = Pane::new(PathBuf::from("/tmp/left"), SortSpec::default());
+        pane.path = remote::encode(&remote::parse_target("alice@example.com:/srv/").unwrap());
+        assert_eq!(pane_path_for_clipboard(&pane), "alice@example.com:/srv");
+        assert_eq!(archive::location_name(&pane.path), "srv");
+        let file_path = remote::encode(
+            &remote::parse_target("alice@example.com:/srv/report final.txt").unwrap(),
+        );
+        pane.rows = vec![
+            Entry::parent_row(&pane.path),
+            test_entry(
+                "report final.txt",
+                EntryKind::File,
+                file_path.to_str().unwrap(),
+            ),
+        ];
+        pane.cursor = 1;
+        assert_eq!(
+            current_file_path_for_clipboard(&pane),
+            Some("alice@example.com:/srv/report final.txt".to_owned())
+        );
+        assert_eq!(archive::location_name(&file_path), "report final.txt");
+    }
+
+    #[test]
+    fn remote_transfer_direction_only_pairs_a_remote_with_a_local_side() {
+        use remote::Direction::{Download, Upload};
+        let local = PathBuf::from("/tmp/local");
+        let remote_a = remote::encode(&remote::parse_target("alice@example.com:/srv/a").unwrap());
+        let remote_b = remote::encode(&remote::parse_target("alice@example.com:/srv/b").unwrap());
+        assert_eq!(
+            remote_transfer_direction(std::slice::from_ref(&local), &remote_a),
+            Ok(Some(Upload))
+        );
+        assert_eq!(
+            remote_transfer_direction(std::slice::from_ref(&remote_a), &local),
+            Ok(Some(Download))
+        );
+        assert_eq!(
+            remote_transfer_direction(std::slice::from_ref(&local), &local),
+            Ok(None)
+        );
+        assert!(remote_transfer_direction(std::slice::from_ref(&remote_a), &remote_b).is_err());
+        assert!(remote_transfer_direction(&[remote_a, local.clone()], &local).is_err());
     }
 
     #[test]

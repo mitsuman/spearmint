@@ -7,6 +7,7 @@ mod fs;
 #[cfg(target_os = "macos")]
 mod menu;
 mod plugin;
+mod remote;
 mod shell;
 mod sprites;
 mod theme;
