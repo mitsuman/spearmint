@@ -10226,7 +10226,7 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 12] = [
     (
         "書庫（仮想フォルダ）",
         &[
-            ("Enter", "zip / 7z / tar / tar.gz を開く"),
+            ("Enter", "zip / 7z / rar / lzh / tar / tar.gz を開く"),
             ("← / →", "左右のペインを移動（外側では書庫内の親へ）"),
             ("Backspace", "書庫内の親フォルダへ"),
             ("Shift+Backspace", "書庫から出る"),

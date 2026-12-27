@@ -1,6 +1,6 @@
 [package]
 name = "spearmint"
-version = "0.3.40"
+version = "0.3.41"
 edition = "2021"
 rust-version = "1.95"
 description = "A lightweight, keyboard-first two-pane filer inspired by X68000 file managers"
@@ -18,6 +18,8 @@ base64 = "0.23.1"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff", "pnm", "tga"] }
 zip = { version = "9.10.1", default-features = false, features = ["deflate", "deflate64", "lzma", "xz", "ppmd"] }
 sevenz-rust2 = { version = "0.30.0", default-features = false, features = ["ppmd", "deflate", "lz4", "compress"] }
+rar-rs = { version = "0.24.0", default-features = false }
+delharc = { version = "0.8.0", default-features = false, features = ["std", "lh1", "lz", "pm", "lhx"] }
 tar = "0.4.47"
 flate2 = "1.1.11"
 open = "5.4.5"

@@ -28,6 +28,8 @@ const VFS_PREFIX: &str = "spearmint-vfs://";
 pub enum ArchiveFormat {
     Zip,
     SevenZ,
+    Rar,
+    Lzh,
     Tar,
     TarGz,
 }
@@ -73,6 +75,10 @@ pub fn format_for(path: &Path) -> Option<ArchiveFormat> {
         Some(ArchiveFormat::Zip)
     } else if name.ends_with(".7z") {
         Some(ArchiveFormat::SevenZ)
+    } else if name.ends_with(".rar") {
+        Some(ArchiveFormat::Rar)
+    } else if name.ends_with(".lzh") || name.ends_with(".lha") {
+        Some(ArchiveFormat::Lzh)
     } else if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
         Some(ArchiveFormat::TarGz)
     } else if name.ends_with(".tar") {
@@ -346,10 +352,103 @@ fn collect_tar_entries<R: Read>(reader: R, path: &Path) -> Result<Vec<RawEntry>,
     Ok(result)
 }
 
+fn collect_rar_entries(path: &Path) -> Result<Vec<RawEntry>, String> {
+    let archive = rar_rs::ArchiveReader::open(path).map_err(|e| archive_open_error(path, e))?;
+    let mut result = Vec::new();
+    for entry in archive.entries() {
+        let Some((parts, is_dir)) = normalize_member(entry.name(), entry.is_dir()) else {
+            continue;
+        };
+        result.push(RawEntry {
+            parts,
+            is_dir,
+            size: if is_dir { 0 } else { entry.unpacked_size() },
+            modified: entry.modified_time(),
+        });
+    }
+    Ok(result)
+}
+
+/// Reconstruct the raw member path from an LHA header. Historical LHA tools
+/// store Shift_JIS names in either the level-0/1 filename field or the
+/// extended filename/path records. `delharc`'s convenience path helpers
+/// percent-escape non-ASCII bytes, so decode the original bytes here with the
+/// same UTF-8 / Shift_JIS policy as the other archive formats.
+fn lha_header_member(header: &delharc::LhaHeader) -> Option<(Vec<String>, bool)> {
+    let mut raw_path = Vec::new();
+    let mut extra_filename: Option<&[u8]> = None;
+    for extra in header.iter_extra() {
+        match extra {
+            [id, data @ ..]
+                if *id == delharc::header::ext::EXT_HEADER_FILENAME && !data.is_empty() =>
+            {
+                extra_filename = Some(data);
+            }
+            [id, data @ ..] if *id == delharc::header::ext::EXT_HEADER_PATH && !data.is_empty() => {
+                if !raw_path.is_empty() && raw_path.last() != Some(&b'/') {
+                    raw_path.push(b'/');
+                }
+                raw_path.extend_from_slice(data);
+            }
+            _ => {}
+        }
+    }
+    let base = extra_filename.unwrap_or(header.filename.as_ref());
+    if !base.is_empty() {
+        if !raw_path.is_empty() && raw_path.last() != Some(&b'/') {
+            raw_path.push(b'/');
+        }
+        raw_path.extend_from_slice(base);
+    }
+    if let Some(nul) = raw_path.iter().position(|byte| *byte == 0) {
+        raw_path.truncate(nul);
+    }
+    for byte in &mut raw_path {
+        if *byte == 0xff {
+            *byte = b'/';
+        }
+    }
+    let trailing_slash = raw_path.last() == Some(&b'/');
+    let name = decode_member_name(&raw_path, None);
+    let (parts, is_dir) = normalize_member(&name, header.is_directory() || trailing_slash)?;
+    Some((parts, is_dir))
+}
+
+fn collect_lha_entries(path: &Path) -> Result<Vec<RawEntry>, String> {
+    let mut archive = delharc::parse_file(path).map_err(|e| archive_open_error(path, e))?;
+    let mut result = Vec::new();
+    loop {
+        if let Some((parts, is_dir)) = lha_header_member(archive.header()) {
+            result.push(RawEntry {
+                parts,
+                is_dir,
+                size: if is_dir {
+                    0
+                } else {
+                    archive.header().original_size
+                },
+                modified: archive
+                    .header()
+                    .parse_last_modified()
+                    .to_local()
+                    .map(Into::into),
+            });
+        }
+        match archive.seek_next_file() {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(err) => return Err(archive_open_error(path, err)),
+        }
+    }
+    Ok(result)
+}
+
 fn collect_entries(path: &Path, format: ArchiveFormat) -> Result<Vec<RawEntry>, String> {
     match format {
         ArchiveFormat::Zip => collect_zip_entries(path),
         ArchiveFormat::SevenZ => collect_7z_entries(path),
+        ArchiveFormat::Rar => collect_rar_entries(path),
+        ArchiveFormat::Lzh => collect_lha_entries(path),
         ArchiveFormat::Tar => {
             let file = File::open(path).map_err(|e| archive_open_error(path, e))?;
             collect_tar_entries(file, path)
@@ -633,6 +732,156 @@ fn tar_read_entry<R: Read>(
     Err("書庫内にファイルが見つかりません".to_owned())
 }
 
+const RAR_RANGE_COMPLETE: &str = "spearmint: requested RAR byte range is complete";
+
+/// `rar-rs` streams a whole member, so keep only the requested slice. Once
+/// the slice is full, return a sentinel writer error to stop decoding instead
+/// of unpacking the rest of a potentially very large member.
+struct RarRangeWriter {
+    skip: u64,
+    limit: usize,
+    data: Vec<u8>,
+    must_stop: bool,
+    stopped: bool,
+}
+
+impl Write for RarRangeWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let original_len = buf.len();
+        let mut rest = buf;
+        if self.skip > 0 {
+            let skipped = (self.skip.min(rest.len() as u64)) as usize;
+            self.skip -= skipped as u64;
+            rest = &rest[skipped..];
+        }
+        if !rest.is_empty() && self.data.len() < self.limit {
+            let take = (self.limit - self.data.len()).min(rest.len());
+            self.data.extend_from_slice(&rest[..take]);
+        }
+        if self.must_stop && self.data.len() >= self.limit {
+            self.stopped = true;
+            return Err(io::Error::other(RAR_RANGE_COMPLETE));
+        }
+        Ok(original_len)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn rar_read_entry(
+    location: &VirtualLocation,
+    offset: u64,
+    max_bytes: usize,
+) -> Result<ArchiveChunk, String> {
+    let path = &location.archive;
+    let mut archive = rar_rs::ArchiveReader::open(path).map_err(|e| archive_read_error(path, e))?;
+    let mut target = None;
+    let mut target_is_dir = false;
+    for entry in archive.entries() {
+        let Some((parts, is_dir)) = normalize_member(entry.name(), entry.is_dir()) else {
+            continue;
+        };
+        if parts == location.inner {
+            if entry.is_encrypted() {
+                return Err("暗号化された書庫には対応していません".to_owned());
+            }
+            target = Some((entry.id(), entry.unpacked_size()));
+            target_is_dir = is_dir;
+            break;
+        }
+    }
+    if target_is_dir {
+        return Err("フォルダは閲覧できません".to_owned());
+    }
+    let Some((id, size)) = target else {
+        return Err("書庫内にファイルが見つかりません".to_owned());
+    };
+    if offset >= size || max_bytes == 0 {
+        return Ok(ArchiveChunk {
+            data: Vec::new(),
+            size,
+            truncated: offset < size,
+        });
+    }
+    let limit = max_bytes.min((size - offset).min(usize::MAX as u64) as usize);
+    let must_stop = offset.saturating_add(limit as u64) < size;
+    let mut writer = RarRangeWriter {
+        skip: offset,
+        limit,
+        data: Vec::with_capacity(limit),
+        must_stop,
+        stopped: false,
+    };
+    let result = archive.copy_entry_to_with(
+        id,
+        &mut writer,
+        rar_rs::ReadOptions::new().unlimited_unpacked_bytes(),
+    );
+    if result.is_err() && !writer.stopped {
+        return Err(archive_read_error(
+            path,
+            result
+                .err()
+                .unwrap_or_else(|| rar_rs::RarError::format("RAR decode failed")),
+        ));
+    }
+    let data = writer.data;
+    let truncated = range_is_truncated(offset, data.len(), size);
+    Ok(ArchiveChunk {
+        data,
+        size,
+        truncated,
+    })
+}
+
+fn lha_read_entry(
+    location: &VirtualLocation,
+    offset: u64,
+    max_bytes: usize,
+) -> Result<ArchiveChunk, String> {
+    let path = &location.archive;
+    let mut archive = delharc::parse_file(path).map_err(|e| archive_read_error(path, e))?;
+    loop {
+        let member = lha_header_member(archive.header());
+        if member
+            .as_ref()
+            .is_some_and(|(parts, _)| parts == &location.inner)
+        {
+            if member.as_ref().is_some_and(|(_, is_dir)| *is_dir) {
+                return Err("フォルダは閲覧できません".to_owned());
+            }
+            if !archive.is_decoder_supported() {
+                let method = String::from_utf8_lossy(&archive.header().compression);
+                return Err(format!("この LZH の圧縮方式には対応していません: {method}"));
+            }
+            let size = archive.header().original_size;
+            if offset >= size {
+                return Ok(ArchiveChunk {
+                    data: Vec::new(),
+                    size,
+                    truncated: false,
+                });
+            }
+            let data = read_reader_range(&mut archive, offset, max_bytes)
+                .map_err(|e| archive_read_error(path, e))?;
+            let truncated = range_is_truncated(offset, data.len(), size);
+            return Ok(ArchiveChunk {
+                data,
+                size,
+                truncated,
+            });
+        }
+        match archive.seek_next_file() {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(err) => return Err(archive_read_error(path, err)),
+        }
+    }
+    Err("書庫内にファイルが見つかりません".to_owned())
+}
+
 /// Read the first `max_bytes` of a member. `size` is the full member size and
 /// `truncated` is true when bytes remain after the returned prefix.
 pub fn read_entry(location: &VirtualLocation, max_bytes: usize) -> Result<ArchiveChunk, String> {
@@ -658,6 +907,8 @@ pub fn read_entry_range(
     match format {
         ArchiveFormat::Zip => zip_read_entry(location, offset, max_bytes),
         ArchiveFormat::SevenZ => sevenz_read_entry(location, offset, max_bytes),
+        ArchiveFormat::Rar => rar_read_entry(location, offset, max_bytes),
+        ArchiveFormat::Lzh => lha_read_entry(location, offset, max_bytes),
         ArchiveFormat::Tar => {
             let file = File::open(&location.archive)
                 .map_err(|e| archive_read_error(&location.archive, e))?;
@@ -1812,6 +2063,254 @@ mod tests {
         assert!(matches!(outcome, ArchiveOutcome::Cancelled));
         assert!(!output.exists());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn make_rar(path: &Path, legacy: bool) {
+        let mut writer = if legacy {
+            rar_rs::ArchiveWriter::create_with(
+                path,
+                rar_rs::WriterOptions::new().compression(rar_rs::ArchiveVersion::V29),
+            )
+            .unwrap()
+        } else {
+            rar_rs::ArchiveWriter::create(path).unwrap()
+        };
+        writer
+            .add_bytes("dir/hello.txt", b"hello from rar\n")
+            .unwrap();
+        writer
+            .add_bytes("日本語.txt", "日本語の内容".as_bytes())
+            .unwrap();
+        writer.add_bytes("dir/pixel.png", &png_bytes()).unwrap();
+        writer.add_bytes("top.bin", b"0123456789abcdef").unwrap();
+        writer.finish().unwrap();
+    }
+
+    #[test]
+    fn rar5_lists_nested_members_and_reads_bounded_ranges() {
+        let dir = tmpdir("rar5");
+        let archive = dir.join("sample.rar");
+        make_rar(&archive, false);
+        assert_eq!(format_for(&archive), Some(ArchiveFormat::Rar));
+        assert!(is_archive(&archive));
+
+        let root = encode_virtual(&archive, &[]);
+        let listing = list_virtual(&root).unwrap();
+        let mut names: Vec<&str> = listing
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["dir", "top.bin", "日本語.txt"]);
+        let dir_entry = listing
+            .entries
+            .iter()
+            .find(|entry| entry.name == "dir")
+            .unwrap();
+        assert_eq!(dir_entry.kind, EntryKind::Directory);
+        let top_entry = listing
+            .entries
+            .iter()
+            .find(|entry| entry.name == "top.bin")
+            .unwrap();
+        assert_eq!(top_entry.size, Some(16));
+        assert!(top_entry.modified.is_some());
+
+        let inner_path = encode_virtual(&archive, &["dir".into()]);
+        let inner = list_virtual(&inner_path).unwrap();
+        let mut names: Vec<&str> = inner
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["hello.txt", "pixel.png"]);
+
+        let location = VirtualLocation {
+            archive: archive.clone(),
+            inner: vec!["dir".into(), "hello.txt".into()],
+        };
+        let full = read_entry(&location, 1024).unwrap();
+        assert_eq!(full.data, b"hello from rar\n");
+        assert_eq!(full.size, 15);
+        assert!(!full.truncated);
+        let partial = read_entry_range(&location, 6, 4).unwrap();
+        assert_eq!(partial.data, b"from");
+        assert!(partial.truncated);
+        let tail = read_entry_range(&location, 11, 100).unwrap();
+        assert_eq!(tail.data, b"rar\n");
+        assert!(!tail.truncated);
+        assert!(read_entry_range(&location, full.size, 8)
+            .unwrap()
+            .data
+            .is_empty());
+
+        let unicode = VirtualLocation {
+            archive,
+            inner: vec!["日本語.txt".into()],
+        };
+        assert_eq!(
+            read_entry(&unicode, 1024).unwrap().data,
+            "日本語の内容".as_bytes()
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_rar_lists_and_reads() {
+        let dir = tmpdir("rar4");
+        let archive = dir.join("legacy.rar");
+        make_rar(&archive, true);
+        let listing = list_virtual(&encode_virtual(&archive, &[])).unwrap();
+        let mut names: Vec<&str> = listing
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["dir", "top.bin", "日本語.txt"]);
+        let location = VirtualLocation {
+            archive,
+            inner: vec!["dir".into(), "hello.txt".into()],
+        };
+        let chunk = read_entry_range(&location, 5, 4).unwrap();
+        assert_eq!(chunk.data, b" fro");
+        assert!(chunk.truncated);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn real_rar5_compressed_fixture_lists_and_reads_ranges() {
+        let archive =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rar/rar5_m3_default.rar");
+        assert_eq!(format_for(&archive), Some(ArchiveFormat::Rar));
+        let root = encode_virtual(&archive, &[]);
+        let listing = list_virtual(&root).unwrap();
+        assert_eq!(listing.entries.len(), 1);
+        assert_eq!(listing.entries[0].name, "bigtext_64k.bin");
+        assert_eq!(listing.entries[0].size, Some(65_536));
+        assert_eq!(listing.entries[0].kind, EntryKind::File);
+
+        let location = VirtualLocation {
+            archive,
+            inner: vec!["bigtext_64k.bin".into()],
+        };
+        let full = read_entry(&location, 70_000).unwrap();
+        assert_eq!(full.size, 65_536);
+        assert_eq!(full.data.len(), 65_536);
+        assert!(!full.truncated);
+        assert!(full
+            .data
+            .starts_with(b"amet dolor sed sit et labore et incididunt adipiscing"));
+        assert!(full
+            .data
+            .ends_with(b"adipiscing sit sit ipsum eiusmod adipiscing do ut et "));
+        assert_eq!(read_entry(&location, 64).unwrap().data, &full.data[..64]);
+        let middle = read_entry_range(&location, 5_000, 123).unwrap();
+        assert_eq!(middle.data, &full.data[5_000..5_123]);
+        assert!(middle.truncated);
+        let tail = read_entry_range(&location, 65_000, 1_000).unwrap();
+        assert_eq!(tail.data, &full.data[65_000..]);
+        assert!(!tail.truncated);
+    }
+
+    #[test]
+    fn lzh_level0_lh5_lists_reads_and_previews() {
+        let archive = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/lzh/lh5.lzh");
+        assert_eq!(format_for(&archive), Some(ArchiveFormat::Lzh));
+        assert!(is_archive(&archive));
+        let root = encode_virtual(&archive, &[]);
+        let listing = list_virtual(&root).unwrap();
+        assert_eq!(listing.entries.len(), 1);
+        assert_eq!(listing.entries[0].name, "GPL-2");
+        assert_eq!(listing.entries[0].size, Some(18_092));
+        assert_eq!(listing.entries[0].kind, EntryKind::File);
+        assert!(listing.entries[0].modified.is_some());
+
+        let location = VirtualLocation {
+            archive: archive.clone(),
+            inner: vec!["GPL-2".into()],
+        };
+        let full = read_entry(&location, 20_000).unwrap();
+        assert_eq!(full.size, full.data.len() as u64);
+        assert!(!full.truncated);
+        assert!(full
+            .data
+            .starts_with(b"                    GNU GENERAL PUBLIC LICENSE"));
+        let partial = read_entry_range(&location, 100, 32).unwrap();
+        assert_eq!(partial.data, &full.data[100..132]);
+        assert!(partial.truncated);
+        let tail = read_entry_range(&location, 18_060, 100).unwrap();
+        assert_eq!(tail.data, &full.data[18_060..]);
+        assert!(!tail.truncated);
+        assert!(read_entry_range(&location, full.size, 8)
+            .unwrap()
+            .data
+            .is_empty());
+        let virtual_path = encode_virtual(&archive, &["GPL-2".into()]);
+        match crate::fs::preview_file(&virtual_path).unwrap() {
+            crate::fs::Preview::Text(text) => {
+                assert!(text
+                    .text
+                    .starts_with("                    GNU GENERAL PUBLIC LICENSE"));
+            }
+            other => panic!("expected text, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn lzh_level2_extended_paths_and_shift_jis_names() {
+        let archive = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/lzh/subdir.lzh");
+        let root = list_virtual(&encode_virtual(&archive, &[])).unwrap();
+        assert_eq!(
+            root.entries
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            ["subdir"]
+        );
+        assert_eq!(root.entries[0].kind, EntryKind::Directory);
+        let level1 = list_virtual(&encode_virtual(&archive, &["subdir".into()])).unwrap();
+        assert_eq!(level1.entries[0].name, "subdir2");
+        assert_eq!(level1.entries[0].kind, EntryKind::Directory);
+        let level2 = list_virtual(&encode_virtual(
+            &archive,
+            &["subdir".into(), "subdir2".into()],
+        ))
+        .unwrap();
+        assert_eq!(level2.entries[0].name, "HELLO.TXT");
+        assert_eq!(level2.entries[0].size, Some(12));
+        let location = VirtualLocation {
+            archive,
+            inner: vec!["subdir".into(), "subdir2".into(), "HELLO.TXT".into()],
+        };
+        assert_eq!(read_entry(&location, 64).unwrap().data, b"hello world\n");
+
+        let header = delharc::LhaHeader {
+            filename: b"\x93\xfa\x96\x7b.txt".to_vec().into_boxed_slice(),
+            ..delharc::LhaHeader::default()
+        };
+        let (parts, is_dir) = lha_header_member(&header).unwrap();
+        assert_eq!(parts, ["日本.txt"]);
+        assert!(!is_dir);
+        assert!(!lha_header_member(&delharc::LhaHeader {
+            filename: b"../outside.txt".to_vec().into_boxed_slice(),
+            ..delharc::LhaHeader::default()
+        })
+        .is_some());
+    }
+
+    #[test]
+    fn archive_extensions_are_recognized_case_insensitively() {
+        for (name, format) in [
+            ("BOOK.RAR", ArchiveFormat::Rar),
+            ("game.LZH", ArchiveFormat::Lzh),
+            ("disk.LHA", ArchiveFormat::Lzh),
+        ] {
+            assert_eq!(format_for(Path::new(name)), Some(format));
+        }
+        assert_eq!(format_for(Path::new("not.rar.txt")), None);
     }
 
     #[test]
