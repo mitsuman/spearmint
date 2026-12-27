@@ -121,6 +121,7 @@ fn mirror_pane_target(active: Side, active_path: &Path) -> (Side, PathBuf) {
 pub(crate) enum LoadPurpose {
     Initial,
     Navigate { select: Option<PathBuf> },
+    Parent { cursor: usize, scroll_offset: f32 },
     Back { select: Option<PathBuf> },
     Forward { select: Option<PathBuf> },
     Refresh,
@@ -1457,6 +1458,16 @@ impl Pane {
                 self.scroll_to_cursor = true;
                 self.clamp_cursor();
             }
+            LoadPurpose::Parent {
+                cursor,
+                scroll_offset,
+            } => {
+                self.marked.clear();
+                self.cursor = (*cursor).min(self.rows.len().saturating_sub(1));
+                self.scroll_offset = *scroll_offset;
+                self.scroll_to_cursor = true;
+                self.clamp_cursor();
+            }
             LoadPurpose::Initial => {
                 self.marked.clear();
                 self.cursor = self.first_real_index().unwrap_or(0);
@@ -1756,6 +1767,7 @@ impl SpearmintApp {
             if matches!(
                 purpose,
                 LoadPurpose::Navigate { .. }
+                    | LoadPurpose::Parent { .. }
                     | LoadPurpose::Back { .. }
                     | LoadPurpose::Forward { .. }
                     | LoadPurpose::Initial
@@ -1811,21 +1823,29 @@ impl SpearmintApp {
     }
 
     fn go_up(&mut self, side: Side) {
-        let pane = self.pane(side);
-        let Some(parent) = pane.parent.clone() else {
-            self.show_toast("これ以上上のフォルダはありません", false);
-            return;
+        let (parent, cursor, scroll_offset) = {
+            let pane = self.pane(side);
+            let Some(parent) = pane.parent.clone() else {
+                self.show_toast("これ以上上のフォルダはありません", false);
+                return;
+            };
+            (parent, pane.cursor, pane.scroll_offset)
         };
-        let current = pane.path.clone();
-        let select = if archive::is_virtual(&current) {
-            match archive::decode_virtual(&current) {
-                Some(location) if location.inner.is_empty() => Some(location.archive),
-                _ => Some(current),
-            }
-        } else {
-            Some(current)
-        };
-        self.navigate(side, parent, select);
+        if self
+            .filename_search
+            .as_ref()
+            .is_some_and(|search| search.side == side)
+        {
+            self.filename_search = None;
+        }
+        self.request_listing(
+            side,
+            parent,
+            LoadPurpose::Parent {
+                cursor,
+                scroll_offset,
+            },
+        );
     }
 
     /// AFX style `Shift+BS`: leave an archive entirely and select the archive
@@ -2094,7 +2114,7 @@ impl SpearmintApp {
                     let new_path = self.pane(side).path.clone();
                     let pane = self.pane_mut(side);
                     match &purpose {
-                        LoadPurpose::Navigate { .. } => {
+                        LoadPurpose::Navigate { .. } | LoadPurpose::Parent { .. } => {
                             pane.back_stack.push(old_path);
                             pane.forward_stack.clear();
                             pane.note_visit(&new_path);
@@ -10051,7 +10071,10 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 12] = [
             ("Home / End", "先頭 / 末尾へ"),
             ("← / →", "左右のペインを移動（端のペインでは親フォルダへ）"),
             ("Tab", "左右のペインを切り替え"),
-            ("Backspace", "親フォルダへ（書庫内は上の階層へ）"),
+            (
+                "Backspace / 親へ",
+                "親フォルダへ（カーソル行とスクロール位置を保持。書庫内は上の階層へ）",
+            ),
             ("Enter", "フォルダ・書庫を開く / ファイルを閲覧"),
             ("Cmd/Ctrl+Enter", "既定のアプリで開く"),
             ("Shift+Enter", "フォルダ・書庫を反対側のペインで開く"),
@@ -14292,6 +14315,76 @@ mod tests {
         assert_eq!(pane.cursor_position(), (1, 2));
         pane.rows.clear();
         assert_eq!(pane.cursor_position(), (0, 0));
+    }
+
+    #[test]
+    fn returning_to_parent_restores_cursor_row_and_scroll_offset() {
+        let mut pane = Pane::new(PathBuf::from("/tmp/parent/child"), SortSpec::default());
+        pane.cursor = 5;
+        pane.scroll_offset = 42.5;
+        pane.scroll_to_cursor = false;
+        pane.marked.insert(PathBuf::from("/tmp/parent/file1.txt"));
+
+        let entries = (1..=7)
+            .map(|index| {
+                test_entry(
+                    &format!("file{index}.txt"),
+                    EntryKind::File,
+                    &format!("/tmp/parent/file{index}.txt"),
+                )
+            })
+            .collect::<Vec<_>>();
+        let listing = Listing {
+            path: PathBuf::from("/tmp/parent"),
+            parent: Some(PathBuf::from("/tmp")),
+            entries,
+            disk: None,
+        };
+        pane.apply_listing(
+            listing,
+            true,
+            &LoadPurpose::Parent {
+                cursor: 5,
+                scroll_offset: 42.5,
+            },
+        );
+
+        assert_eq!(pane.cursor, 5);
+        assert_eq!(pane.rows[pane.cursor].name, "file5.txt");
+        assert_eq!(pane.scroll_offset, 42.5);
+        assert!(pane.scroll_to_cursor);
+        assert!(pane.marked.is_empty());
+        assert!(!pane.loading);
+        assert!(pane.loaded);
+    }
+
+    #[test]
+    fn returning_to_a_shorter_parent_clamps_only_the_cursor_row() {
+        let mut pane = Pane::new(PathBuf::from("/tmp/parent/child"), SortSpec::default());
+        let entries = ["file1.txt", "file2.txt"]
+            .into_iter()
+            .map(|name| test_entry(name, EntryKind::File, &format!("/tmp/parent/{name}")))
+            .collect();
+        let listing = Listing {
+            path: PathBuf::from("/tmp/parent"),
+            parent: Some(PathBuf::from("/tmp")),
+            entries,
+            disk: None,
+        };
+        pane.apply_listing(
+            listing,
+            true,
+            &LoadPurpose::Parent {
+                cursor: 99,
+                scroll_offset: 802.5,
+            },
+        );
+        assert_eq!(pane.rows.len(), 3);
+        assert_eq!(pane.cursor, 2);
+        assert_eq!(pane.rows[pane.cursor].name, "file2.txt");
+        // The draw step clamps this to the smaller list's scroll range; the
+        // return request itself intentionally does not invent a new row.
+        assert_eq!(pane.scroll_offset, 802.5);
     }
 
     #[test]
