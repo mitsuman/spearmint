@@ -30,6 +30,8 @@ const TOPBAR_H: f32 = 50.0;
 const FNBAR_H: f32 = 40.0;
 const HEADER_H: f32 = 34.0;
 const HISTORY_LIMIT: usize = 256;
+const SAVED_TARGET_LIMIT: usize = 16;
+const SAVED_TARGET_MAX_BYTES: usize = 2048;
 const MENU_PAGE_ROWS: usize = 8;
 const HISTORY_SIDE_SCROLL_STEP: f32 = 24.0;
 const MENU_ROW_H: f32 = 44.0;
@@ -215,16 +217,20 @@ impl MenuKind {
             MenuKind::History => {
                 "最近開いたフォルダを選んでください。a-z / 0-9 で絞り込み、← / → で左右の履歴を切替。"
             }
-            MenuKind::Network => "マウント済みのネットワークの場所、または接続先を選んでください。",
+            MenuKind::Network => {
+                "保存した接続先、マウント済みのネットワークの場所、または新しい接続先を選んでください。"
+            }
         }
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum MenuTarget {
     Location(PathBuf),
     ConnectNetwork,
     ConnectRemote,
+    SavedNetwork(String),
+    SavedRemote(String),
 }
 
 #[derive(Clone, Debug)]
@@ -248,6 +254,8 @@ fn menu_target_action(target: &MenuTarget, side: Side) -> ModalAction {
         MenuTarget::Location(path) => ModalAction::GotoLocation(path.clone(), side),
         MenuTarget::ConnectNetwork => ModalAction::OpenNetworkConnect,
         MenuTarget::ConnectRemote => ModalAction::OpenRemoteConnect,
+        MenuTarget::SavedNetwork(input) => ModalAction::ConnectNetworkTarget(input.clone()),
+        MenuTarget::SavedRemote(input) => ModalAction::ConnectRemoteTarget(input.clone()),
     }
 }
 
@@ -941,6 +949,8 @@ enum ModalAction {
     OpenNetworkConnect,
     SubmitRemoteConnect,
     OpenRemoteConnect,
+    ConnectNetworkTarget(String),
+    ConnectRemoteTarget(String),
     ReloadPlugins,
     OpenPluginsFolder,
     StopAudio,
@@ -1575,7 +1585,8 @@ pub struct SpearmintApp {
     next_job_id: u64,
     viewer_seq: u64,
     network_seq: u64,
-    connecting_remote: Option<(Side, u64)>,
+    connecting_remote: Option<(Side, u64, String)>,
+    pending_network_input: Option<String>,
     remote_cache_dir: Option<PathBuf>,
     remote_cache_counter: u64,
     pending_delete: bool,
@@ -1602,7 +1613,11 @@ pub struct SpearmintApp {
 impl SpearmintApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::install_fonts(&cc.egui_ctx);
-        let config = config::load_config();
+        let mut config = config::load_config();
+        config.saved_network_targets =
+            normalize_saved_network_targets(std::mem::take(&mut config.saved_network_targets));
+        config.saved_remote_targets =
+            normalize_saved_remote_targets(std::mem::take(&mut config.saved_remote_targets));
         let palette = Palette::new(config.theme);
         theme::apply(&cc.egui_ctx, &palette);
 
@@ -1654,6 +1669,7 @@ impl SpearmintApp {
             viewer_seq: 0,
             network_seq: 0,
             connecting_remote: None,
+            pending_network_input: None,
             remote_cache_dir: None,
             remote_cache_counter: 0,
             pending_delete: false,
@@ -2108,10 +2124,11 @@ impl SpearmintApp {
                 let path = self.pane(side).path.clone();
                 self.ensure_watcher(side, &path);
                 self.save_config_if_changed();
-                if let Some((connect_side, expected_seq)) = self.connecting_remote {
+                if let Some((connect_side, expected_seq, input)) = self.connecting_remote.clone() {
                     if connect_side == side {
                         self.connecting_remote = None;
                         if seq == expected_seq && remote::is_remote(&path) {
+                            self.remember_remote_target(&input);
                             self.show_toast(
                                 format!(
                                     "SSH / SCP に接続しました: {}",
@@ -2125,14 +2142,13 @@ impl SpearmintApp {
                 self.ctx.request_repaint();
             }
             Err(err) => {
-                let connect_error =
-                    self.connecting_remote
-                        .is_some_and(|(connect_side, expected_seq)| {
-                            connect_side == side && seq == expected_seq
-                        });
+                let connect_error = self.connecting_remote.as_ref().is_some_and(
+                    |(connect_side, expected_seq, _)| *connect_side == side && seq == *expected_seq,
+                );
                 if self
                     .connecting_remote
-                    .is_some_and(|(connect_side, _)| connect_side == side)
+                    .as_ref()
+                    .is_some_and(|(connect_side, _, _)| *connect_side == side)
                 {
                     self.connecting_remote = None;
                     if connect_error {
@@ -2801,14 +2817,17 @@ impl SpearmintApp {
                 modal.entries = modal.history_all.clone();
             }
             MenuKind::Network => {
-                let mut entries: Vec<MenuEntry> = fs::list_network_locations()
-                    .into_iter()
-                    .map(|location| MenuEntry {
+                let mut entries = saved_network_menu_entries(
+                    &self.config.saved_remote_targets,
+                    &self.config.saved_network_targets,
+                );
+                entries.extend(fs::list_network_locations().into_iter().map(|location| {
+                    MenuEntry {
                         label: location.label,
                         hint: location.detail,
                         target: MenuTarget::Location(location.path),
-                    })
-                    .collect();
+                    }
+                }));
                 entries.push(MenuEntry {
                     label: "接続先を入力…".to_owned(),
                     hint: network_connect_hint().to_owned(),
@@ -5021,6 +5040,118 @@ fn initial_path(saved: Option<&str>, home: &Path) -> PathBuf {
         }
     }
     home.to_path_buf()
+}
+
+fn valid_saved_target_text(target: &str) -> bool {
+    !target.is_empty()
+        && target.len() <= SAVED_TARGET_MAX_BYTES
+        && !target.chars().any(char::is_control)
+}
+
+fn saved_network_input_is_valid(target: &str) -> bool {
+    if !valid_saved_target_text(target) {
+        return false;
+    }
+    if let Some((_, rest)) = target.split_once("://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        // Never persist credentials embedded as URL userinfo. Such targets
+        // are still connected normally, but are not remembered.
+        if authority.contains('@') {
+            return false;
+        }
+    }
+    true
+}
+
+fn normalize_saved_network_targets(values: Vec<String>) -> Vec<String> {
+    let mut targets: Vec<String> = Vec::new();
+    for value in values {
+        let target = value.trim();
+        if !saved_network_input_is_valid(target) || targets.iter().any(|item| item == target) {
+            continue;
+        }
+        targets.push(target.to_owned());
+        if targets.len() >= SAVED_TARGET_LIMIT {
+            break;
+        }
+    }
+    targets
+}
+
+fn normalize_saved_remote_targets(values: Vec<String>) -> Vec<String> {
+    let mut targets: Vec<String> = Vec::new();
+    let mut locations: Vec<remote::RemoteLocation> = Vec::new();
+    for value in values {
+        let target = value.trim();
+        if !valid_saved_target_text(target) {
+            continue;
+        }
+        let Ok(location) = remote::parse_target(target) else {
+            continue;
+        };
+        if locations.contains(&location) {
+            continue;
+        }
+        targets.push(target.to_owned());
+        locations.push(location);
+        if targets.len() >= SAVED_TARGET_LIMIT {
+            break;
+        }
+    }
+    targets
+}
+
+fn push_saved_network_target(slot: &mut Vec<String>, input: &str) -> bool {
+    let target = input.trim();
+    if !saved_network_input_is_valid(target) {
+        return false;
+    }
+    let old = slot.clone();
+    slot.retain(|existing| existing.trim() != target);
+    slot.insert(0, target.to_owned());
+    slot.truncate(SAVED_TARGET_LIMIT);
+    *slot != old
+}
+
+fn push_saved_remote_target(slot: &mut Vec<String>, input: &str) -> bool {
+    let target = input.trim();
+    if !valid_saved_target_text(target) {
+        return false;
+    }
+    let Ok(location) = remote::parse_target(target) else {
+        return false;
+    };
+    let old = slot.clone();
+    slot.retain(|existing| {
+        remote::parse_target(existing.trim())
+            .ok()
+            .is_none_or(|existing_location| existing_location != location)
+    });
+    slot.insert(0, target.to_owned());
+    slot.truncate(SAVED_TARGET_LIMIT);
+    *slot != old
+}
+
+fn saved_network_menu_entries(
+    remote_targets: &[String],
+    network_targets: &[String],
+) -> Vec<MenuEntry> {
+    let mut entries = Vec::new();
+    for target in normalize_saved_remote_targets(remote_targets.to_vec()) {
+        entries.push(MenuEntry {
+            hint: "保存した SSH / SCP 接続先".to_owned(),
+            target: MenuTarget::SavedRemote(target.clone()),
+            label: target,
+        });
+    }
+    for target in normalize_saved_network_targets(network_targets.to_vec()) {
+        entries.push(MenuEntry {
+            hint: "保存したネットワーク接続先".to_owned(),
+            target: MenuTarget::SavedNetwork(target.clone()),
+            label: target,
+        });
+    }
+    entries
 }
 
 fn paths_to_config(paths: &[PathBuf]) -> Vec<String> {
@@ -8905,6 +9036,8 @@ impl SpearmintApp {
             ModalAction::OpenNetworkConnect => self.open_network_connect(),
             ModalAction::SubmitRemoteConnect => self.submit_remote_connect(),
             ModalAction::OpenRemoteConnect => self.open_remote_connect(),
+            ModalAction::ConnectNetworkTarget(input) => self.connect_saved_network_target(input),
+            ModalAction::ConnectRemoteTarget(input) => self.connect_saved_remote_target(input),
             ModalAction::ReloadPlugins => self.reload_plugins(),
             ModalAction::OpenPluginsFolder => self.open_plugins_folder(),
             ModalAction::StopAudio => {
@@ -9036,11 +9169,21 @@ impl SpearmintApp {
             }
             return;
         }
+        self.start_network_connect(input);
+    }
+
+    fn start_network_connect(&mut self, input: String) {
+        let input = input.trim().to_owned();
+        if input.is_empty() {
+            self.show_toast("接続先を入力してください", true);
+            return;
+        }
         let base =
             archive::real_anchor(&self.active_pane().path).unwrap_or_else(|| self.home.clone());
         self.modal = None;
         self.network_seq = self.network_seq.wrapping_add(1).max(1);
         let request_id = self.network_seq;
+        self.pending_network_input = Some(input.clone());
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
         let home = self.home.clone();
@@ -9060,18 +9203,7 @@ impl SpearmintApp {
             return;
         };
         match remote::parse_target(&input) {
-            Ok(location) => {
-                let path = remote::encode(&location);
-                let side = self.active;
-                self.modal = None;
-                self.connecting_remote = None;
-                self.show_toast(
-                    format!("SSH / SCP に接続しています… {}", location.display()),
-                    false,
-                );
-                self.navigate(side, path, None);
-                self.connecting_remote = Some((side, self.pane(side).seq));
-            }
+            Ok(location) => self.start_remote_connect(input, location),
             Err(err) => {
                 if let Some(Modal::RemoteConnect { error, focus, .. }) = self.modal.as_mut() {
                     *error = Some(err);
@@ -9081,9 +9213,56 @@ impl SpearmintApp {
         }
     }
 
+    fn start_remote_connect(&mut self, input: String, location: remote::RemoteLocation) {
+        let input = input.trim().to_owned();
+        let path = remote::encode(&location);
+        let side = self.active;
+        self.modal = None;
+        self.connecting_remote = None;
+        self.show_toast(
+            format!("SSH / SCP に接続しています… {}", location.display()),
+            false,
+        );
+        self.navigate(side, path, None);
+        self.connecting_remote = Some((side, self.pane(side).seq, input));
+    }
+
+    fn connect_saved_network_target(&mut self, input: String) {
+        self.modal = None;
+        if !saved_network_input_is_valid(input.trim()) {
+            self.show_toast("保存したネットワーク接続先を使用できません", true);
+            return;
+        }
+        self.start_network_connect(input);
+    }
+
+    fn connect_saved_remote_target(&mut self, input: String) {
+        self.modal = None;
+        match remote::parse_target(input.trim()) {
+            Ok(location) => self.start_remote_connect(input, location),
+            Err(err) => self.show_alert("保存した SSH / SCP 接続先を使用できません", err),
+        }
+    }
+
+    fn remember_network_target(&mut self, input: &str) {
+        if push_saved_network_target(&mut self.config.saved_network_targets, input) {
+            let _ = config::save_config(&self.config);
+        }
+    }
+
+    fn remember_remote_target(&mut self, input: &str) {
+        if push_saved_remote_target(&mut self.config.saved_remote_targets, input) {
+            let _ = config::save_config(&self.config);
+        }
+    }
+
     fn handle_network_done(&mut self, result: Result<JumpResult, String>) {
+        let pending_input = self.pending_network_input.take();
         match result {
             Ok(JumpResult { directory, select }) => {
+                if let Some(input) = pending_input {
+                    self.remember_network_target(&input);
+                }
                 self.navigate(self.active, directory, select);
                 self.show_toast("ネットワークに接続しました", false);
             }
@@ -10073,7 +10252,11 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 12] = [
         &[
             (
                 "N",
-                "マウント済みのネットワークの場所 / 接続先、SSH / SCP 接続を選ぶ",
+                "保存した接続先 / マウント済みの場所 / 新しいネットワーク・SSH / SCP 接続を選ぶ",
+            ),
+            (
+                "保存した接続先",
+                "接続に成功した SSH / SCP・ネットワーク入力を新しい順に各最大16件。選ぶと直接再接続",
             ),
             ("smb://server/share", "共有の URL（macOS など）"),
             (r"\\server\share", "UNC パス（Windows）"),
@@ -10085,6 +10268,10 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 12] = [
             (
                 "N → SSH / SCP 接続…",
                 "user@host:/path などでアクティブなペインをリモートに切替（反対側はローカルのまま）",
+            ),
+            (
+                "保存した SSH / SCP 接続先",
+                "接続成功時の入力（パスワード等は含まない）を最大16件保存し、N から直接選び直せる",
             ),
             (
                 "Enter / Backspace / 更新",
@@ -14261,6 +14448,20 @@ mod tests {
             ModalAction::OpenRemoteConnect
         );
         assert_eq!(
+            menu_target_action(
+                &MenuTarget::SavedNetwork("smb://nas/share".to_owned()),
+                Side::Left,
+            ),
+            ModalAction::ConnectNetworkTarget("smb://nas/share".to_owned())
+        );
+        assert_eq!(
+            menu_target_action(
+                &MenuTarget::SavedRemote("alice@server:/srv".to_owned()),
+                Side::Right,
+            ),
+            ModalAction::ConnectRemoteTarget("alice@server:/srv".to_owned())
+        );
+        assert_eq!(
             Modal::RemoteConnect {
                 input: String::new(),
                 error: None,
@@ -14274,6 +14475,109 @@ mod tests {
             menu_target_action(&MenuTarget::Location(path.clone()), Side::Right),
             ModalAction::GotoLocation(path, Side::Right)
         );
+    }
+
+    #[test]
+    fn saved_remote_targets_are_normalized_deduplicated_promoted_and_limited() {
+        assert_eq!(
+            normalize_saved_remote_targets(vec![
+                " alice@host:/srv ".to_owned(),
+                "ssh://alice@host/srv".to_owned(),
+                "bad host:/srv".to_owned(),
+                "bob@host".to_owned(),
+                "bob@host:".to_owned(),
+                "line\nbreak".to_owned(),
+            ]),
+            vec!["alice@host:/srv", "bob@host"]
+        );
+
+        let mut targets = Vec::new();
+        assert!(push_saved_remote_target(&mut targets, " alice@host:/srv "));
+        assert!(push_saved_remote_target(&mut targets, "bob@host"));
+        assert!(push_saved_remote_target(&mut targets, "alice@host:/srv"));
+        assert_eq!(targets, vec!["alice@host:/srv", "bob@host"]);
+        assert!(!push_saved_remote_target(&mut targets, "alice@host:/srv"));
+        assert!(push_saved_remote_target(
+            &mut targets,
+            "ssh://alice@host/srv"
+        ));
+        assert_eq!(targets, vec!["ssh://alice@host/srv", "bob@host"]);
+        assert!(!push_saved_remote_target(&mut targets, "bad host:/srv"));
+        assert!(!push_saved_remote_target(&mut targets, ""));
+        assert_eq!(targets, vec!["ssh://alice@host/srv", "bob@host"]);
+
+        for index in 0..20 {
+            assert!(push_saved_remote_target(
+                &mut targets,
+                &format!("user@host{index}:/srv")
+            ));
+        }
+        assert_eq!(targets.len(), SAVED_TARGET_LIMIT);
+        assert_eq!(targets.first().unwrap(), "user@host19:/srv");
+        assert_eq!(targets.last().unwrap(), "user@host4:/srv");
+    }
+
+    #[test]
+    fn saved_network_targets_skip_credentials_and_fill_the_menu() {
+        let remote_targets = vec![
+            " alice@server:/srv ".to_owned(),
+            "bad host:/srv".to_owned(),
+            "bob@server".to_owned(),
+        ];
+        let network_targets = vec![
+            " smb://nas/share ".to_owned(),
+            "smb://nas/share".to_owned(),
+            "smb://user:secret@nas/private".to_owned(),
+            "smb://nas/other".to_owned(),
+            "bad\npath".to_owned(),
+        ];
+        assert_eq!(
+            normalize_saved_network_targets(network_targets.clone()),
+            vec!["smb://nas/share", "smb://nas/other"]
+        );
+
+        let entries = saved_network_menu_entries(&remote_targets, &network_targets);
+        let labels: Vec<&str> = entries.iter().map(|entry| entry.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "alice@server:/srv",
+                "bob@server",
+                "smb://nas/share",
+                "smb://nas/other",
+            ]
+        );
+        assert_eq!(entries[0].hint, "保存した SSH / SCP 接続先");
+        assert_eq!(
+            entries[0].target,
+            MenuTarget::SavedRemote("alice@server:/srv".to_owned())
+        );
+        assert_eq!(entries[2].hint, "保存したネットワーク接続先");
+        assert_eq!(
+            entries[2].target,
+            MenuTarget::SavedNetwork("smb://nas/share".to_owned())
+        );
+
+        let mut targets = Vec::new();
+        assert!(push_saved_network_target(&mut targets, " smb://nas/share "));
+        assert!(push_saved_network_target(&mut targets, "smb://nas/other"));
+        assert!(push_saved_network_target(&mut targets, "smb://nas/share"));
+        assert_eq!(targets, vec!["smb://nas/share", "smb://nas/other"]);
+        assert!(!push_saved_network_target(&mut targets, "smb://nas/share"));
+        assert!(!push_saved_network_target(
+            &mut targets,
+            "smb://user:secret@nas/private"
+        ));
+        assert!(!push_saved_network_target(&mut targets, ""));
+        for index in 0..20 {
+            assert!(push_saved_network_target(
+                &mut targets,
+                &format!("smb://nas{index}/share")
+            ));
+        }
+        assert_eq!(targets.len(), SAVED_TARGET_LIMIT);
+        assert_eq!(targets.first().unwrap(), "smb://nas19/share");
+        assert_eq!(targets.last().unwrap(), "smb://nas4/share");
     }
 
     #[test]

@@ -84,6 +84,12 @@ pub struct Config {
     /// command resolved when the setting is saved.
     #[serde(default)]
     pub external_editor: String,
+    /// Successful manually entered OS network targets, newest first.
+    #[serde(default)]
+    pub saved_network_targets: Vec<String>,
+    /// Successful manually entered SSH / SCP targets, newest first.
+    #[serde(default)]
+    pub saved_remote_targets: Vec<String>,
 }
 
 impl Default for Config {
@@ -108,6 +114,8 @@ impl Default for Config {
             right_path: None,
             jump_dirs: default_jump_dirs(),
             external_editor: String::new(),
+            saved_network_targets: Vec::new(),
+            saved_remote_targets: Vec::new(),
         }
     }
 }
@@ -194,5 +202,22 @@ mod tests {
         let round_trip: Config =
             serde_json::from_str(&serde_json::to_string(&hidden).unwrap()).unwrap();
         assert!(!round_trip.show_key_hints);
+    }
+
+    #[test]
+    fn saved_connection_targets_default_empty_and_round_trip() {
+        let legacy: Config = serde_json::from_str("{}").unwrap();
+        assert!(legacy.saved_network_targets.is_empty());
+        assert!(legacy.saved_remote_targets.is_empty());
+
+        let config = Config {
+            saved_network_targets: vec!["smb://nas/share".to_owned()],
+            saved_remote_targets: vec!["alice@server:/srv/www".to_owned()],
+            ..Config::default()
+        };
+        let encoded = serde_json::to_string(&config).unwrap();
+        let loaded: Config = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(loaded.saved_network_targets, config.saved_network_targets);
+        assert_eq!(loaded.saved_remote_targets, config.saved_remote_targets);
     }
 }
