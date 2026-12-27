@@ -1020,6 +1020,15 @@ struct ActiveJob {
 }
 
 #[derive(Clone, Debug)]
+struct RemoteArchivePending {
+    request_id: u64,
+    side: Side,
+    remote_path: PathBuf,
+    cache_path: PathBuf,
+    name: String,
+}
+
+#[derive(Clone, Debug)]
 struct ArchiveJob {
     id: u64,
     origin: Side,
@@ -1075,6 +1084,10 @@ pub(crate) enum AppEvent {
     ViewerReady {
         request_id: u64,
         result: Result<Preview, String>,
+    },
+    RemoteArchiveReady {
+        request_id: u64,
+        result: Result<(), String>,
     },
     ViewerBinaryChunk {
         request_id: u64,
@@ -1600,6 +1613,8 @@ pub struct SpearmintApp {
     pending_network_input: Option<String>,
     remote_cache_dir: Option<PathBuf>,
     remote_cache_counter: u64,
+    remote_archive_seq: u64,
+    remote_archive_pending: Option<RemoteArchivePending>,
     pending_delete: bool,
     fs_refresh_due: [Option<Instant>; 2],
     watchers: [Option<RecommendedWatcher>; 2],
@@ -1683,6 +1698,8 @@ impl SpearmintApp {
             pending_network_input: None,
             remote_cache_dir: None,
             remote_cache_counter: 0,
+            remote_archive_seq: 0,
+            remote_archive_pending: None,
             pending_delete: false,
             fs_refresh_due: [None, None],
             watchers: [None, None],
@@ -2264,6 +2281,9 @@ impl SpearmintApp {
                 AppEvent::ViewerReady { request_id, result } => {
                     self.handle_viewer_ready(request_id, result)
                 }
+                AppEvent::RemoteArchiveReady { request_id, result } => {
+                    self.handle_remote_archive_ready(request_id, result)
+                }
                 AppEvent::ViewerBinaryChunk {
                     request_id,
                     offset,
@@ -2442,26 +2462,28 @@ impl SpearmintApp {
     fn save_config_if_changed(&mut self) {
         // A remote location is intentionally session-only: keep the last
         // local folder in config so the next launch never dials a host.
-        let left = if remote::is_remote(&self.left.path) {
-            None
-        } else {
-            Some(
-                archive::real_anchor(&self.left.path)
-                    .unwrap_or_else(|| self.left.path.clone())
-                    .to_string_lossy()
-                    .into_owned(),
-            )
-        };
-        let right = if remote::is_remote(&self.right.path) {
-            None
-        } else {
-            Some(
-                archive::real_anchor(&self.right.path)
-                    .unwrap_or_else(|| self.right.path.clone())
-                    .to_string_lossy()
-                    .into_owned(),
-            )
-        };
+        let left =
+            if remote::is_remote(&self.left.path) || archive::is_remote_backed(&self.left.path) {
+                None
+            } else {
+                Some(
+                    archive::real_anchor(&self.left.path)
+                        .unwrap_or_else(|| self.left.path.clone())
+                        .to_string_lossy()
+                        .into_owned(),
+                )
+            };
+        let right =
+            if remote::is_remote(&self.right.path) || archive::is_remote_backed(&self.right.path) {
+                None
+            } else {
+                Some(
+                    archive::real_anchor(&self.right.path)
+                        .unwrap_or_else(|| self.right.path.clone())
+                        .to_string_lossy()
+                        .into_owned(),
+                )
+            };
         let history_left = paths_to_config(&self.left.history);
         let history_right = paths_to_config(&self.right.history);
         let back_left = paths_to_config(&self.left.back_stack);
@@ -3690,14 +3712,18 @@ impl SpearmintApp {
         // needs the original extension (used by preview_file to choose a
         // decoder). The fixed prefix also avoids Windows reserved names and
         // NAME_MAX overflow for long remote filenames.
-        let extension: String = std::path::Path::new(name)
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .unwrap_or_default()
-            .chars()
-            .filter(|ch| ch.is_ascii_alphanumeric())
-            .take(16)
-            .collect();
+        let extension: String = if let Some(format) = archive::format_for(Path::new(name)) {
+            format.extension().to_owned()
+        } else {
+            std::path::Path::new(name)
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .unwrap_or_default()
+                .chars()
+                .filter(|ch| ch.is_ascii_alphanumeric())
+                .take(16)
+                .collect()
+        };
         let filename = if extension.is_empty() {
             "item".to_owned()
         } else {
@@ -3715,6 +3741,70 @@ impl SpearmintApp {
             }
         };
         self.open_viewer_from(cache_path, name, Some(remote_path));
+    }
+
+    fn open_remote_archive(&mut self, side: Side, remote_path: PathBuf, name: String) {
+        if self.remote_archive_pending.is_some() {
+            self.show_toast("別のリモート書庫をダウンロード中です", false);
+            return;
+        }
+        let cache_path = match self.remote_cache_target(&name) {
+            Ok(path) => path,
+            Err(err) => {
+                self.show_alert("リモート書庫を開けません", err);
+                return;
+            }
+        };
+        self.remote_archive_seq = self.remote_archive_seq.wrapping_add(1).max(1);
+        let request_id = self.remote_archive_seq;
+        self.remote_archive_pending = Some(RemoteArchivePending {
+            request_id,
+            side,
+            remote_path: remote_path.clone(),
+            cache_path: cache_path.clone(),
+            name: name.clone(),
+        });
+        self.show_toast(
+            format!("リモート書庫をダウンロードしています… {name}"),
+            false,
+        );
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        thread::spawn(move || {
+            let result = remote::download_file_to(&remote_path, &cache_path);
+            let _ = tx.send(AppEvent::RemoteArchiveReady { request_id, result });
+            ctx.request_repaint();
+        });
+    }
+
+    fn handle_remote_archive_ready(&mut self, request_id: u64, result: Result<(), String>) {
+        if self
+            .remote_archive_pending
+            .as_ref()
+            .is_none_or(|pending| pending.request_id != request_id)
+        {
+            return;
+        }
+        let Some(pending) = self.remote_archive_pending.take() else {
+            return;
+        };
+        if let Err(err) = result {
+            self.show_alert("リモート書庫を開けません", err);
+            return;
+        }
+        let Some(root) = archive::remote_archive_root(&pending.cache_path, &pending.remote_path)
+        else {
+            self.show_alert(
+                "リモート書庫を開けません",
+                format!("対応していない書庫形式です: {}", pending.name),
+            );
+            return;
+        };
+        self.navigate(pending.side, root, None);
+        self.show_toast(
+            format!("リモート書庫を開いています… {}", pending.name),
+            false,
+        );
     }
 
     fn request_viewer_preview(&self, path: &Path, request_id: u64) {
@@ -5177,7 +5267,7 @@ fn saved_network_menu_entries(
 fn paths_to_config(paths: &[PathBuf]) -> Vec<String> {
     paths
         .iter()
-        .filter(|path| !remote::is_remote(path))
+        .filter(|path| !remote::is_remote(path) && !archive::is_remote_backed(path))
         .map(|path| path.to_string_lossy().into_owned())
         .collect()
 }
@@ -5187,7 +5277,7 @@ fn paths_from_config(values: &[String]) -> Vec<PathBuf> {
         .iter()
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
-        .filter(|path| !remote::is_remote(path))
+        .filter(|path| !remote::is_remote(path) && !archive::is_remote_backed(path))
         .collect()
 }
 
@@ -5198,7 +5288,7 @@ fn history_from_config(values: &[String]) -> Vec<PathBuf> {
             continue;
         }
         let path = PathBuf::from(value);
-        if remote::is_remote(&path) {
+        if remote::is_remote(&path) || archive::is_remote_backed(&path) {
             continue;
         }
         if !history.contains(&path) {
@@ -7211,7 +7301,11 @@ impl SpearmintApp {
         } else if entry.is_dir_like() {
             self.navigate(side, entry.path.clone(), None);
         } else if remote::is_remote(&entry.path) {
-            self.open_remote_viewer(entry.path.clone(), entry.name.clone());
+            if archive::format_for(Path::new(&entry.name)).is_some() {
+                self.open_remote_archive(side, entry.path.clone(), entry.name.clone());
+            } else {
+                self.open_remote_viewer(entry.path.clone(), entry.name.clone());
+            }
         } else if !archive::is_virtual(&entry.path) {
             if let Some(plugin) = self.plugins.find_for_path(&entry.path).cloned() {
                 self.run_plugin(plugin, entry.path.clone(), entry.name.clone());
@@ -7252,6 +7346,8 @@ impl SpearmintApp {
             self.active = side;
             if entry.is_parent() || entry.is_dir_like() {
                 self.show_toast("リモートのフォルダは反対側のペインで開けません", false);
+            } else if archive::format_for(Path::new(&entry.name)).is_some() {
+                self.open_remote_archive(side.other(), entry.path, entry.name);
             } else {
                 self.open_remote_viewer(entry.path, entry.name);
             }
@@ -10306,7 +10402,11 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 12] = [
             ),
             (
                 "Enter / V",
-                "リモートファイルを一時ダウンロードして内蔵ビューアで閲覧（画像は ↑↓ で送り）",
+                "通常のリモートファイルを一時ダウンロードして内蔵ビューアで閲覧（画像は ↑↓ で送り）",
+            ),
+            (
+                "書庫ファイルを Enter",
+                "リモートの zip / 7z / rar / lzh / tar / tar.gz を一時ダウンロードして仮想フォルダで閲覧（Backspace で元のリモートへ）",
             ),
             (
                 "認証",
@@ -14852,6 +14952,28 @@ mod tests {
         );
         assert!(remote_transfer_direction(std::slice::from_ref(&remote_a), &remote_b).is_err());
         assert!(remote_transfer_direction(&[remote_a, local.clone()], &local).is_err());
+    }
+
+    #[test]
+    fn session_remote_archive_paths_are_not_persisted_in_config() {
+        let local = "/tmp/local".to_owned();
+        let remote = remote::encode(&remote::parse_target("alice@example.com:/srv/a").unwrap());
+        let origin =
+            remote::encode(&remote::parse_target("alice@example.com:/srv/sample.rar").unwrap());
+        let virtual_archive =
+            archive::remote_archive_root(Path::new("/tmp/cache/item.rar"), &origin).unwrap();
+        let paths = vec![PathBuf::from(&local), remote, virtual_archive.clone()];
+        assert_eq!(paths_to_config(&paths), vec![local.clone()]);
+        let serialized = paths
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(paths_from_config(&serialized), vec![PathBuf::from(&local)]);
+        assert_eq!(
+            history_from_config(&serialized),
+            vec![PathBuf::from(&local)]
+        );
+        assert!(archive::is_remote_backed(&virtual_archive));
     }
 
     #[test]

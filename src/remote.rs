@@ -288,6 +288,14 @@ pub fn is_remote(path: &Path) -> bool {
         .is_some_and(|text| text.starts_with(REMOTE_PREFIX))
 }
 
+/// Parent remote directory of a canonical absolute remote path. Remote paths
+/// are wrapped in an encoded virtual URI, so `Path::parent` cannot be used.
+pub fn parent(path: &Path) -> Option<PathBuf> {
+    let mut location = decode(path)?;
+    location.path = absolute_parent(&location.path)?;
+    Some(encode_location(&location))
+}
+
 fn bracketed_host(host: &str) -> String {
     if host.contains(':') {
         format!("[{host}]")
@@ -1207,8 +1215,17 @@ mod tests {
         };
         assert_eq!(path_child(&root, "etc").path, "/etc");
         let file = path_child(&target, "photo.png");
+        let encoded_file = encode(&file);
         assert_eq!(
-            remote_file_name(&encode(&file)).as_deref(),
+            decode(&parent(&encoded_file).unwrap()).unwrap().path,
+            "/home/user"
+        );
+        assert_eq!(
+            absolute_parent(&decode(&parent(&encoded_file).unwrap()).unwrap().path),
+            Some("/home".to_owned())
+        );
+        assert_eq!(
+            remote_file_name(&encoded_file).as_deref(),
             Some("photo.png")
         );
         assert!(download_file_name(&encode(&file)).is_ok());

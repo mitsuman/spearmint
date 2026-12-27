@@ -34,10 +34,26 @@ pub enum ArchiveFormat {
     TarGz,
 }
 
+impl ArchiveFormat {
+    /// Lower-case extension used to choose a matching cached download name.
+    pub fn extension(self) -> &'static str {
+        match self {
+            ArchiveFormat::Zip => "zip",
+            ArchiveFormat::SevenZ => "7z",
+            ArchiveFormat::Rar => "rar",
+            ArchiveFormat::Lzh => "lzh",
+            ArchiveFormat::Tar => "tar",
+            ArchiveFormat::TarGz => "tar.gz",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct VirtualLocation {
     pub archive: PathBuf,
     pub inner: Vec<String>,
+    /// Original remote archive path when `archive` is a local scp cache.
+    pub origin: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -67,6 +83,8 @@ struct ChildInfo {
 struct WireLocation {
     archive: String,
     inner: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin: Option<String>,
 }
 
 pub fn format_for(path: &Path) -> Option<ArchiveFormat> {
@@ -92,13 +110,18 @@ pub fn is_archive(path: &Path) -> bool {
     format_for(path).is_some()
 }
 
-pub fn encode_virtual(archive: &Path, inner: &[String]) -> PathBuf {
+fn encode_virtual_with_origin(archive: &Path, inner: &[String], origin: Option<&Path>) -> PathBuf {
     let wire = WireLocation {
         archive: archive.to_string_lossy().into_owned(),
         inner: inner.to_vec(),
+        origin: origin.map(|path| path.to_string_lossy().into_owned()),
     };
     let json = serde_json::to_vec(&wire).unwrap_or_default();
     PathBuf::from(format!("{VFS_PREFIX}{}", URL_SAFE_NO_PAD.encode(json)))
+}
+
+pub fn encode_virtual(archive: &Path, inner: &[String]) -> PathBuf {
+    encode_virtual_with_origin(archive, inner, None)
 }
 
 pub fn decode_virtual(path: &Path) -> Option<VirtualLocation> {
@@ -120,14 +143,41 @@ pub fn decode_virtual(path: &Path) -> Option<VirtualLocation> {
         }
         inner.push(part);
     }
+    let origin = match wire.origin {
+        Some(origin) => {
+            let origin = PathBuf::from(origin);
+            if !crate::remote::is_remote(&origin) {
+                return None;
+            }
+            Some(origin)
+        }
+        None => None,
+    };
     Some(VirtualLocation {
         archive: PathBuf::from(wire.archive),
         inner,
+        origin,
     })
 }
 
 pub fn is_virtual(path: &Path) -> bool {
     decode_virtual(path).is_some()
+}
+
+/// Whether this is a virtual folder backed by a temporary download of a
+/// remote archive. Session state for these paths must not be written to config.
+pub fn is_remote_backed(path: &Path) -> bool {
+    decode_virtual(path)
+        .and_then(|location| location.origin)
+        .is_some_and(|origin| crate::remote::is_remote(&origin))
+}
+
+fn virtual_archive_display(location: &VirtualLocation) -> String {
+    location
+        .origin
+        .as_deref()
+        .and_then(crate::remote::display_location)
+        .unwrap_or_else(|| location.archive.to_string_lossy().into_owned())
 }
 
 /// A human-readable version of a real or virtual location.
@@ -136,11 +186,11 @@ pub fn display_location(path: &Path) -> String {
         display
     } else if let Some(location) = decode_virtual(path) {
         if location.inner.is_empty() {
-            format!("{} [書庫]", location.archive.display())
+            format!("{} [書庫]", virtual_archive_display(&location))
         } else {
             format!(
                 "{} [書庫] > {}",
-                location.archive.display(),
+                virtual_archive_display(&location),
                 location.inner.join(" > ")
             )
         }
@@ -160,9 +210,15 @@ pub fn location_name(path: &Path) -> String {
             .cloned()
             .or_else(|| {
                 location
-                    .archive
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
+                    .origin
+                    .as_deref()
+                    .and_then(crate::remote::location_name)
+                    .or_else(|| {
+                        location
+                            .archive
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                    })
             })
             .unwrap_or_else(|| path.to_string_lossy().into_owned())
     } else {
@@ -177,6 +233,9 @@ pub fn real_anchor(path: &Path) -> Option<PathBuf> {
     if crate::remote::is_remote(path) {
         None
     } else if let Some(location) = decode_virtual(path) {
+        if location.origin.is_some() {
+            return None;
+        }
         location.archive.parent().map(Path::to_path_buf)
     } else {
         Some(path.to_path_buf())
@@ -186,6 +245,14 @@ pub fn real_anchor(path: &Path) -> Option<PathBuf> {
 /// Entering a real archive file: produce the virtual root locations.
 pub fn archive_root(path: &Path) -> Option<PathBuf> {
     is_archive(path).then(|| encode_virtual(path, &[]))
+}
+
+/// Root of an archive fetched from a remote pane into a local cache. The
+/// cache path is used for decoding, while `remote_source` is kept for display
+/// and for the parent-directory link back to the SSH / SCP pane.
+pub fn remote_archive_root(cache_archive: &Path, remote_source: &Path) -> Option<PathBuf> {
+    (format_for(cache_archive).is_some() && crate::remote::is_remote(remote_source))
+        .then(|| encode_virtual_with_origin(cache_archive, &[], Some(remote_source)))
 }
 
 fn archive_open_error(path: &Path, err: impl std::fmt::Display) -> String {
@@ -461,6 +528,10 @@ fn collect_entries(path: &Path, format: ArchiveFormat) -> Result<Vec<RawEntry>, 
     }
 }
 
+fn encode_virtual_child(location: &VirtualLocation, inner: &[String]) -> PathBuf {
+    encode_virtual_with_origin(&location.archive, inner, location.origin.as_deref())
+}
+
 /// List the immediate children of a virtual directory as a normal `Listing`.
 pub fn list_virtual(path: &Path) -> Result<Listing, String> {
     let location = decode_virtual(path).ok_or_else(|| "仮想フォルダではありません".to_owned())?;
@@ -514,7 +585,7 @@ pub fn list_virtual(path: &Path) -> Result<Listing, String> {
             Entry {
                 sort_key: natural_sort_key(&name),
                 name,
-                path: encode_virtual(&location.archive, &inner),
+                path: encode_virtual_child(&location, &inner),
                 kind: if info.is_dir {
                     EntryKind::Directory
                 } else {
@@ -530,16 +601,20 @@ pub fn list_virtual(path: &Path) -> Result<Listing, String> {
         .collect();
 
     let parent = if prefix.is_empty() {
-        location.archive.parent().map(Path::to_path_buf)
+        if let Some(origin) = &location.origin {
+            crate::remote::parent(origin)
+        } else {
+            location.archive.parent().map(Path::to_path_buf)
+        }
     } else {
-        Some(encode_virtual(
-            &location.archive,
+        Some(encode_virtual_child(
+            &location,
             &prefix[..prefix.len().saturating_sub(1)],
         ))
     };
 
     Ok(Listing {
-        path: encode_virtual(&location.archive, prefix),
+        path: encode_virtual_child(&location, prefix),
         parent,
         entries,
         disk: None,
@@ -1667,6 +1742,66 @@ mod tests {
     }
 
     #[test]
+    fn remote_archive_locations_keep_their_remote_display_and_parent() {
+        let dir = tmpdir("remote-lzh");
+        let cache = dir.join("item.lzh");
+        fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/lzh/subdir.lzh"),
+            &cache,
+        )
+        .unwrap();
+        let origin = crate::remote::encode(
+            &crate::remote::parse_target("alice@host:/srv/sample.lzh").unwrap(),
+        );
+        let root = remote_archive_root(&cache, &origin).unwrap();
+        assert!(is_virtual(&root));
+        assert!(is_remote_backed(&root));
+        assert_eq!(real_anchor(&root), None);
+        assert_eq!(display_location(&root), "alice@host:/srv/sample.lzh [書庫]");
+        assert_eq!(location_name(&root), "sample.lzh");
+        let decoded = decode_virtual(&root).unwrap();
+        assert_eq!(decoded.archive, cache);
+        assert_eq!(decoded.origin.as_deref(), Some(origin.as_path()));
+
+        let listing = list_virtual(&root).unwrap();
+        assert_eq!(listing.entries[0].name, "subdir");
+        assert_eq!(
+            decode_virtual(&listing.path).unwrap().origin.as_deref(),
+            Some(origin.as_path())
+        );
+        assert_eq!(
+            decode_virtual(&listing.entries[0].path)
+                .unwrap()
+                .origin
+                .as_deref(),
+            Some(origin.as_path())
+        );
+        assert_eq!(
+            listing.parent,
+            crate::remote::parent(&origin),
+            "leaving the archive returns to its remote folder"
+        );
+        let remote_parent = crate::remote::decode(listing.parent.as_deref().unwrap()).unwrap();
+        assert_eq!(remote_parent.path, "/srv");
+
+        let nested = listing.entries[0].path.clone();
+        let inner = list_virtual(&nested).unwrap();
+        assert_eq!(inner.parent.as_deref(), Some(root.as_path()));
+        let double_nested = inner.entries[0].path.clone();
+        let leaf = list_virtual(&double_nested).unwrap();
+        let file_path = leaf.entries[0].path.clone();
+        assert_eq!(
+            display_location(&file_path),
+            "alice@host:/srv/sample.lzh [書庫] > subdir > subdir2 > HELLO.TXT"
+        );
+        let location = decode_virtual(&file_path).unwrap();
+        assert_eq!(read_entry(&location, 64).unwrap().data, b"hello world\n");
+
+        assert!(remote_archive_root(&dir.join("not-an-archive.txt"), &origin).is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn member_names_are_sanitized() {
         assert_eq!(
             normalize_member(r"dir\sub\file.txt", false),
@@ -1731,6 +1866,7 @@ mod tests {
             &VirtualLocation {
                 archive: location.archive.clone(),
                 inner: vec!["dir".into(), "hello.txt".into()],
+                origin: None,
             },
             1024,
         )
@@ -1743,6 +1879,7 @@ mod tests {
             &VirtualLocation {
                 archive: location.archive.clone(),
                 inner: vec!["dir".into(), "hello.txt".into()],
+                origin: None,
             },
             5,
         )
@@ -1800,6 +1937,7 @@ mod tests {
         let location = VirtualLocation {
             archive: archive.clone(),
             inner: vec!["sub".into(), "note.txt".into()],
+            origin: None,
         };
         let chunk = read_entry(&location, 1024).unwrap();
         assert_eq!(String::from_utf8(chunk.data).unwrap(), "七十五");
@@ -1872,6 +2010,7 @@ mod tests {
             &VirtualLocation {
                 archive: output.clone(),
                 inner: vec!["notes.txt".into()],
+                origin: None,
             },
             1024,
         )
@@ -1880,6 +2019,7 @@ mod tests {
         let notes_location = VirtualLocation {
             archive: output.clone(),
             inner: vec!["notes.txt".into()],
+            origin: None,
         };
         let partial = read_entry_range(&notes_location, 3, 2).unwrap();
         assert_eq!(partial.data, &"メモ".as_bytes()[3..5]);
@@ -1892,6 +2032,7 @@ mod tests {
             &VirtualLocation {
                 archive: output.clone(),
                 inner: vec!["sub".into(), "a.txt".into()],
+                origin: None,
             },
             1024,
         )
@@ -1901,6 +2042,7 @@ mod tests {
             &VirtualLocation {
                 archive: output.clone(),
                 inner: vec!["sub".into(), "zero.txt".into()],
+                origin: None,
             },
             1024,
         )
@@ -1954,6 +2096,7 @@ mod tests {
         let location = VirtualLocation {
             archive: output,
             inner: vec!["src".into(), "日本語.txt".into()],
+            origin: None,
         };
         let chunk = read_entry(&location, 1024).unwrap();
         assert_eq!(chunk.data, "七十五".as_bytes());
@@ -2130,6 +2273,7 @@ mod tests {
         let location = VirtualLocation {
             archive: archive.clone(),
             inner: vec!["dir".into(), "hello.txt".into()],
+            origin: None,
         };
         let full = read_entry(&location, 1024).unwrap();
         assert_eq!(full.data, b"hello from rar\n");
@@ -2149,6 +2293,7 @@ mod tests {
         let unicode = VirtualLocation {
             archive,
             inner: vec!["日本語.txt".into()],
+            origin: None,
         };
         assert_eq!(
             read_entry(&unicode, 1024).unwrap().data,
@@ -2173,6 +2318,7 @@ mod tests {
         let location = VirtualLocation {
             archive,
             inner: vec!["dir".into(), "hello.txt".into()],
+            origin: None,
         };
         let chunk = read_entry_range(&location, 5, 4).unwrap();
         assert_eq!(chunk.data, b" fro");
@@ -2195,6 +2341,7 @@ mod tests {
         let location = VirtualLocation {
             archive,
             inner: vec!["bigtext_64k.bin".into()],
+            origin: None,
         };
         let full = read_entry(&location, 70_000).unwrap();
         assert_eq!(full.size, 65_536);
@@ -2231,6 +2378,7 @@ mod tests {
         let location = VirtualLocation {
             archive: archive.clone(),
             inner: vec!["GPL-2".into()],
+            origin: None,
         };
         let full = read_entry(&location, 20_000).unwrap();
         assert_eq!(full.size, full.data.len() as u64);
@@ -2284,6 +2432,7 @@ mod tests {
         let location = VirtualLocation {
             archive,
             inner: vec!["subdir".into(), "subdir2".into(), "HELLO.TXT".into()],
+            origin: None,
         };
         assert_eq!(read_entry(&location, 64).unwrap().data, b"hello world\n");
 
@@ -2336,6 +2485,7 @@ mod tests {
         let location = VirtualLocation {
             archive,
             inner: vec!["root".into(), "folder".into(), "a.txt".into()],
+            origin: None,
         };
         let chunk = read_entry(&location, 1024).unwrap();
         assert_eq!(chunk.data, b"tar contents");
