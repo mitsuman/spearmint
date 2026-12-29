@@ -16,8 +16,9 @@ use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use crate::archive;
 use crate::config::{self, Config, FilerFontSize, JumpEntry, ThemeName};
 use crate::fs::{
-    self, build_rows, BinaryPreview, DiskInfo, EditorPreset, Entry, EntryKind, JumpResult, Listing,
-    Preview, SortKey, SortSpec, TextPreview, TransferOp, TransferOutcome, TransferProgress,
+    self, build_rows, BinaryPreview, DiskInfo, EditorPreset, Entry, EntryKind, ImageExif,
+    JumpResult, Listing, Preview, SortKey, SortSpec, TextPreview, TransferOp, TransferOutcome,
+    TransferProgress,
 };
 use crate::plugin::{self, Plugin, PluginAction};
 use crate::remote;
@@ -414,6 +415,7 @@ struct ViewerImage {
     height: usize,
     file_size: u64,
     format: String,
+    exif: ImageExif,
 }
 
 #[derive(Clone)]
@@ -541,6 +543,7 @@ struct ViewerState {
     search: Box<ViewerSearch>,
     /// Text content with colored line numbers, prepared when the preview arrives.
     text_job: Option<Arc<egui::text::LayoutJob>>,
+    exif_open: bool,
     scroll_x: f32,
     scroll_y: f32,
     max_scroll_x: f32,
@@ -3686,6 +3689,7 @@ impl SpearmintApp {
             content: ViewerContent::Loading,
             search: Box::new(ViewerSearch::default()),
             text_job: None,
+            exif_open: false,
             scroll_x: 0.0,
             scroll_y: 0.0,
             max_scroll_x: 0.0,
@@ -3888,6 +3892,7 @@ impl SpearmintApp {
                     height: image.height as usize,
                     file_size: image.size,
                     format: image.format,
+                    exif: image.exif,
                 })
             }
             Ok(Preview::Video(info)) => {
@@ -6660,6 +6665,10 @@ impl SpearmintApp {
                     }
                     return;
                 }
+                if viewer.exif_open {
+                    viewer.exif_open = false;
+                    return;
+                }
             }
             self.request_close_modal(ctx);
             return;
@@ -6885,6 +6894,14 @@ impl SpearmintApp {
             };
             if let Some(delta) = step {
                 self.step_viewer_image(delta);
+                return false;
+            }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::I)) {
+                if let Some(Modal::Viewer(viewer)) = self.modal.as_mut() {
+                    if matches!(viewer.content, ViewerContent::Image(_)) {
+                        viewer.exif_open = !viewer.exif_open;
+                    }
+                }
                 return false;
             }
         }
@@ -10466,6 +10483,10 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 12] = [
             ("G / Shift+G", "先頭 / 末尾へ"),
             ("+ / -", "画像を拡大・縮小"),
             ("[ / ]", "画像をフィット / 100% 表示"),
+            (
+                "I",
+                "画像の EXIF 情報を表示 / 非表示（Esc で閉じる）",
+            ),
         ],
     ),
     (
@@ -12564,6 +12585,75 @@ fn draw_video_transport(
     }
 }
 
+fn draw_exif_panel(ui: &mut Ui, p: &Palette, exif: &ImageExif, max_height: f32) {
+    Frame::new()
+        .fill(p.panel_header)
+        .stroke(Stroke::new(1.0, p.line_dim))
+        .inner_margin(Margin {
+            left: 12,
+            right: 12,
+            top: 7,
+            bottom: 7,
+        })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let title = if exif.fields.is_empty() {
+                    "EXIF 情報".to_owned()
+                } else {
+                    format!("EXIF 情報（{} 項目）", exif.fields.len())
+                };
+                ui.label(RichText::new(title).font(body_font(11.5)).color(p.mark));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new("I / Esc で閉じる")
+                            .font(body_font(10.0))
+                            .color(p.text_dim),
+                    );
+                });
+            });
+            ui.add_space(4.0);
+            ScrollArea::vertical()
+                .id_salt("viewer-exif-scroll")
+                .auto_shrink([false, true])
+                .max_height(max_height)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    if let Some(err) = &exif.error {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(err).font(body_font(11.5)).color(p.danger),
+                            )
+                            .wrap(),
+                        );
+                    } else if exif.fields.is_empty() {
+                        ui.label(
+                            RichText::new("この画像には EXIF 情報がありません。")
+                                .font(body_font(11.5))
+                                .color(p.text_muted),
+                        );
+                    } else {
+                        for field in &exif.fields {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.label(
+                                    RichText::new(format!("{}:", field.label))
+                                        .font(body_font(11.0))
+                                        .color(p.text_muted),
+                                );
+                                ui.label(
+                                    RichText::new(&field.value)
+                                        .font(body_font(12.0))
+                                        .color(p.text),
+                                );
+                            });
+                            ui.add_space(2.0);
+                        }
+                    }
+                });
+        });
+}
+
 fn draw_viewer(
     ui: &mut Ui,
     p: &Palette,
@@ -12690,6 +12780,13 @@ fn draw_viewer(
             }
         }
         ui.add_space(2.0);
+    }
+    if viewer.exif_open {
+        if let ViewerContent::Image(image) = &viewer.content {
+            let max_height = (ui.available_height() * 0.35).clamp(88.0, 200.0);
+            draw_exif_panel(ui, p, &image.exif, max_height);
+            ui.add_space(6.0);
+        }
     }
     if !fullscreen {
         ui.add_space(6.0);
@@ -12957,7 +13054,7 @@ fn draw_viewer(
                 "/: 検索 ・ F: 全画面 ・ ↑↓ / J K: 1 行 ・ PgUp/PgDn ・ Home/End ・ Enter / V / Q / Esc: 閉じる".to_owned()
             }
             ViewerContent::Image(_) => {
-                "↑↓: 前後の画像 ・ HJKL / ←→: 移動 ・ +/-: ズーム ・ [ ]: Fit / 100% ・ F: 全画面 ・ Enter / V / Q / Esc: 閉じる".to_owned()
+                "↑↓: 前後の画像 ・ HJKL / ←→: 移動 ・ +/-: ズーム ・ [ ]: Fit / 100% ・ I: EXIF ・ F: 全画面 ・ Enter / V / Q / Esc: 閉じる".to_owned()
             }
             ViewerContent::Video(video) => {
                 let toggle = if video.finished {
@@ -12993,6 +13090,23 @@ fn draw_viewer(
             }
             if image_mode {
                 let btn_font = body_font(11.5);
+                if button(
+                    ui,
+                    "EXIF",
+                    &btn_font,
+                    BtnKind::Normal,
+                    viewer.exif_open,
+                    true,
+                    28.0,
+                    8.0,
+                    56.0,
+                    p,
+                )
+                .on_hover_text("EXIF 情報を表示 / 非表示 (I)")
+                .clicked()
+                {
+                    viewer.exif_open = !viewer.exif_open;
+                }
                 if button(
                     ui,
                     "100%",
@@ -14751,6 +14865,7 @@ mod tests {
             content: ViewerContent::Loading,
             search: Box::new(ViewerSearch::default()),
             text_job: None,
+            exif_open: false,
             scroll_x: 0.0,
             scroll_y: 0.0,
             max_scroll_x: max_x,
@@ -14806,6 +14921,7 @@ mod tests {
             height: 800,
             file_size: 1234,
             format: "PNG".to_owned(),
+            exif: ImageExif::default(),
         });
         viewer.fit = false;
         viewer.zoom = 2.0;
@@ -14857,6 +14973,63 @@ mod tests {
         assert_eq!(viewer_content_height(900.0, false), 814.0);
         assert_eq!(viewer_content_height(20.0, true), 100.0);
         assert_eq!(viewer_content_height(120.0, false), 100.0);
+    }
+
+    #[test]
+    fn exif_panel_shows_fields_and_empty_state() {
+        use crate::fs::ExifField;
+
+        fn collect_texts(shape: &egui::epaint::Shape, texts: &mut Vec<String>) {
+            match shape {
+                egui::epaint::Shape::Text(text) => texts.push(text.galley.text().to_owned()),
+                egui::epaint::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        collect_texts(shape, texts);
+                    }
+                }
+                _ => {}
+            }
+        }
+        fn rendered(exif: ImageExif) -> Vec<String> {
+            let ctx = egui::Context::default();
+            theme::install_fonts(&ctx);
+            let p = Palette::new(ThemeName::Mint);
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(620.0, 400.0))),
+                ..Default::default()
+            };
+            let output = ctx.run_ui(raw, |ui| draw_exif_panel(ui, &p, &exif, 200.0));
+            let mut texts = Vec::new();
+            for clipped in &output.shapes {
+                collect_texts(&clipped.shape, &mut texts);
+            }
+            output.drop_without_applying_deltas();
+            texts
+        }
+
+        let texts = rendered(ImageExif {
+            fields: vec![
+                ExifField {
+                    label: "メーカー",
+                    value: "Spearmint Camera Co.".to_owned(),
+                },
+                ExifField {
+                    label: "ISO感度",
+                    value: "200".to_owned(),
+                },
+            ],
+            error: None,
+        });
+        assert!(texts.iter().any(|text| text == "EXIF 情報（2 項目）"));
+        assert!(texts.iter().any(|text| text == "メーカー:"));
+        assert!(texts.iter().any(|text| text == "Spearmint Camera Co."));
+        assert!(texts.iter().any(|text| text == "ISO感度:"));
+        assert!(texts.iter().any(|text| text == "200"));
+
+        let empty = rendered(ImageExif::default());
+        assert!(empty
+            .iter()
+            .any(|text| text == "この画像には EXIF 情報がありません。"));
     }
 
     #[test]

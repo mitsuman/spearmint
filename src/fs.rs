@@ -2707,6 +2707,19 @@ pub struct ImagePreview {
     pub pixels: Vec<u8>,
     pub size: u64,
     pub format: String,
+    pub exif: ImageExif,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImageExif {
+    pub fields: Vec<ExifField>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExifField {
+    pub label: &'static str,
+    pub value: String,
 }
 
 #[derive(Clone, Debug)]
@@ -2892,16 +2905,129 @@ fn decode_image_dynamic(bytes: &[u8], size: u64) -> Result<(image::DynamicImage,
     Ok((image, format))
 }
 
+const EXIF_FIELDS: &[(exif::Tag, &str)] = &[
+    (exif::Tag::DateTimeOriginal, "撮影日時"),
+    (exif::Tag::DateTimeDigitized, "デジタル化日時"),
+    (exif::Tag::DateTime, "ファイル日時"),
+    (exif::Tag::ImageDescription, "説明"),
+    (exif::Tag::Make, "メーカー"),
+    (exif::Tag::Model, "モデル"),
+    (exif::Tag::LensMake, "レンズメーカー"),
+    (exif::Tag::LensModel, "レンズ"),
+    (exif::Tag::FocalLength, "焦点距離"),
+    (exif::Tag::FocalLengthIn35mmFilm, "35mm換算"),
+    (exif::Tag::ExposureTime, "露出時間"),
+    (exif::Tag::FNumber, "F値"),
+    (exif::Tag::PhotographicSensitivity, "ISO感度"),
+    (exif::Tag::ExposureBiasValue, "露出補正"),
+    (exif::Tag::ExposureProgram, "露出プログラム"),
+    (exif::Tag::ExposureMode, "露出モード"),
+    (exif::Tag::MeteringMode, "測光方式"),
+    (exif::Tag::Flash, "フラッシュ"),
+    (exif::Tag::WhiteBalance, "ホワイトバランス"),
+    (exif::Tag::LightSource, "光源"),
+    (exif::Tag::SceneCaptureType, "撮影シーン"),
+    (exif::Tag::DigitalZoomRatio, "デジタルズーム"),
+    (exif::Tag::Software, "ソフトウェア"),
+    (exif::Tag::Artist, "作者"),
+    (exif::Tag::Copyright, "著作権"),
+    (exif::Tag::CameraOwnerName, "カメラ所有者"),
+    (exif::Tag::BodySerialNumber, "ボディシリアル"),
+    (exif::Tag::LensSerialNumber, "レンズシリアル"),
+    (exif::Tag::ColorSpace, "色空間"),
+    (exif::Tag::GPSLatitude, "緯度"),
+    (exif::Tag::GPSLongitude, "経度"),
+    (exif::Tag::GPSAltitude, "高度"),
+    (exif::Tag::GPSDateStamp, "GPS日付"),
+    (exif::Tag::GPSTimeStamp, "GPS時刻"),
+];
+
+fn exif_text(raw: &str) -> String {
+    let Some(inner) = raw
+        .strip_prefix('"')
+        .and_then(|text| text.strip_suffix('"'))
+    else {
+        return raw.to_owned();
+    };
+    let hex = |byte: u8| match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    };
+    let mut bytes = Vec::with_capacity(inner.len());
+    let mut iter = inner.bytes();
+    while let Some(byte) = iter.next() {
+        if byte != b'\\' {
+            bytes.push(byte);
+            continue;
+        }
+        match iter.next() {
+            Some(b'\\') => bytes.push(b'\\'),
+            Some(b'"') => bytes.push(b'"'),
+            Some(b'x') => {
+                let high = iter.next().and_then(hex);
+                let low = iter.next().and_then(hex);
+                if let (Some(high), Some(low)) = (high, low) {
+                    bytes.push(high * 16 + low);
+                } else {
+                    bytes.extend_from_slice(b"\\x");
+                }
+            }
+            Some(other) => {
+                bytes.push(b'\\');
+                bytes.push(other);
+            }
+            None => bytes.push(b'\\'),
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+fn read_image_exif(bytes: &[u8]) -> ImageExif {
+    let mut cursor = Cursor::new(bytes);
+    let exif = match exif::Reader::new().read_from_container(&mut cursor) {
+        Ok(exif) => exif,
+        Err(exif::Error::NotFound(_)) | Err(exif::Error::InvalidFormat("Unknown image format")) => {
+            return ImageExif::default();
+        }
+        Err(err) => {
+            return ImageExif {
+                fields: Vec::new(),
+                error: Some(format!("EXIF を読み取れませんでした: {err}")),
+            };
+        }
+    };
+    let fields = EXIF_FIELDS
+        .iter()
+        .filter_map(|&(tag, label)| {
+            let field = exif.get_field(tag, exif::In::PRIMARY)?;
+            let value = field.display_value().with_unit(&exif).to_string();
+            let value = value.trim();
+            (!value.is_empty()).then(|| ExifField {
+                label,
+                value: exif_text(value),
+            })
+        })
+        .collect();
+    ImageExif {
+        fields,
+        error: None,
+    }
+}
+
 fn decode_image_preview(bytes: &[u8], size: u64) -> Result<Preview, String> {
     let (image, format) = decode_image_dynamic(bytes, size)?;
     let (width, height) = (image.width(), image.height());
     let pixels = image.to_rgba8().into_raw();
+    let exif = read_image_exif(bytes);
     Ok(Preview::Image(ImagePreview {
         width,
         height,
         pixels,
         size,
         format,
+        exif,
     }))
 }
 
@@ -3293,10 +3419,60 @@ mod tests {
                 assert_eq!(image.format, "PNG");
                 assert_eq!(image.pixels.len(), 24);
                 assert_eq!(&image.pixels[..4], &[1, 2, 3, 255]);
+                assert!(image.exif.fields.is_empty());
+                assert!(image.exif.error.is_none());
             }
             other => panic!("expected image, got {other:?}"),
         }
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn image_preview_reads_exif_fields() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("exif")
+            .join("sample.jpg");
+        let Preview::Image(image) = preview_file(&path).unwrap() else {
+            panic!("expected image");
+        };
+        assert_eq!((image.width, image.height), (32, 24));
+        assert!(image.exif.error.is_none());
+        let field = |label: &str| {
+            image
+                .exif
+                .fields
+                .iter()
+                .find(|field| field.label == label)
+                .map(|field| field.value.as_str())
+        };
+        assert_eq!(field("メーカー"), Some("Spearmint Camera Co."));
+        assert_eq!(field("モデル"), Some("Model X1"));
+        assert_eq!(field("レンズ"), Some("Test Lens 50mm f/2.8"));
+        assert_eq!(field("ISO感度"), Some("200"));
+        assert!(field("焦点距離").is_some_and(|value| value.contains("50")));
+        assert!(field("F値").is_some_and(|value| value.contains("2.8")));
+        assert!(field("露出時間").is_some_and(|value| value.contains("1/250")));
+        assert!(field("撮影日時").is_some_and(|value| value.contains("2024")));
+        assert!(field("緯度").is_some_and(|value| value.contains("35")));
+        assert!(field("経度").is_some_and(|value| value.contains("139")));
+        assert!(field("高度").is_some_and(|value| value.contains("40")));
+        assert!(field("GPS日付").is_some_and(|value| value.contains("2024")));
+    }
+
+    #[test]
+    fn exif_text_unquotes_ascii_values() {
+        assert_eq!(exif_text("Spearmint Camera Co."), "Spearmint Camera Co.");
+        assert_eq!(
+            exif_text("\"Spearmint Camera Co.\""),
+            "Spearmint Camera Co."
+        );
+        assert_eq!(
+            exif_text("\"A \\\"quoted\\\" path\\\\name\""),
+            "A \"quoted\" path\\name"
+        );
+        assert_eq!(exif_text("\"tab\\x09end\""), "tab\tend");
     }
 
     #[test]
