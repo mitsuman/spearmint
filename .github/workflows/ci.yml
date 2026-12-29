@@ -54,7 +54,8 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item README.md, LICENSE, target/release/spearmint.exe dist
-          Compress-Archive -Path dist/spearmint.exe, dist/README.md, dist/LICENSE -DestinationPath dist/Spearmint-Windows.zip -Force
+          Copy-Item docs dist -Recurse
+          Compress-Archive -Path dist/spearmint.exe, dist/README.md, dist/LICENSE, dist/docs -DestinationPath dist/Spearmint-Windows.zip -Force
 
       - name: Package Linux build
         if: runner.os == 'Linux'
@@ -64,6 +65,7 @@ jobs:
           cp packaging/spearmint.desktop dist/stage/
           cp assets/icons/icon_128.png dist/stage/spearmint.png
           cp README.md LICENSE dist/stage/
+          cp -R docs dist/stage/
           tar -czf dist/Spearmint-Linux-x86_64.tar.gz -C dist/stage .
 
       - name: Upload macOS artifacts
