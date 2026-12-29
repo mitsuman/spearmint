@@ -3870,19 +3870,16 @@ mod tests {
         let resolved = resolve_editor_setting(&format!("\"{}\"", script.display())).unwrap();
         assert_eq!(PathBuf::from(&resolved), script);
         open_external_editor(&resolved, &target).unwrap();
+        let expected = target.to_string_lossy().into_owned();
         let mut launched = false;
         for _ in 0..250 {
-            if opened.exists() {
+            if fs::read_to_string(&opened).is_ok_and(|text| text == expected) {
                 launched = true;
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        assert!(launched, "fake editor did not run");
-        assert_eq!(
-            fs::read_to_string(&opened).unwrap(),
-            target.to_string_lossy()
-        );
+        assert!(launched, "fake editor did not receive the file argument");
         fs::remove_dir_all(root).unwrap();
     }
 
