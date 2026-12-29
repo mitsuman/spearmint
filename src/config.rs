@@ -17,6 +17,38 @@ pub enum ThemeName {
     Sakura,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilerFontSize {
+    Small,
+    #[default]
+    Standard,
+    Large,
+    ExtraLarge,
+}
+
+impl FilerFontSize {
+    pub const ALL: [Self; 4] = [Self::Small, Self::Standard, Self::Large, Self::ExtraLarge];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Small => "小",
+            Self::Standard => "標準",
+            Self::Large => "大",
+            Self::ExtraLarge => "特大",
+        }
+    }
+
+    pub fn scale(self) -> f32 {
+        match self {
+            Self::Small => 0.9,
+            Self::Standard => 1.0,
+            Self::Large => 1.15,
+            Self::ExtraLarge => 1.3,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JumpEntry {
     pub label: String,
@@ -51,6 +83,9 @@ pub struct Config {
     pub scanlines: bool,
     /// Show the keyboard hint line at the bottom of the main window.
     pub show_key_hints: bool,
+    /// Text size used by the file panes (names, columns, path, footer, and
+    /// thumbnail captions).
+    pub filer_font_size: FilerFontSize,
     pub theme: ThemeName,
     pub sort_left: SortSpec,
     pub sort_right: SortSpec,
@@ -98,6 +133,7 @@ impl Default for Config {
             show_hidden: false,
             scanlines: true,
             show_key_hints: true,
+            filer_font_size: FilerFontSize::Standard,
             theme: ThemeName::Mint,
             sort_left: SortSpec::new(SortKey::Name, false),
             sort_right: SortSpec::new(SortKey::Name, false),
@@ -219,5 +255,22 @@ mod tests {
         let loaded: Config = serde_json::from_str(&encoded).unwrap();
         assert_eq!(loaded.saved_network_targets, config.saved_network_targets);
         assert_eq!(loaded.saved_remote_targets, config.saved_remote_targets);
+    }
+
+    #[test]
+    fn filer_font_size_defaults_to_standard_and_round_trips() {
+        let legacy: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.filer_font_size, FilerFontSize::Standard);
+
+        let large: Config = serde_json::from_str(r#"{"filer_font_size": "large"}"#).unwrap();
+        assert_eq!(large.filer_font_size, FilerFontSize::Large);
+        let round_trip: Config =
+            serde_json::from_str(&serde_json::to_string(&large).unwrap()).unwrap();
+        assert_eq!(round_trip.filer_font_size, FilerFontSize::Large);
+
+        let scales: Vec<f32> = FilerFontSize::ALL.iter().map(|size| size.scale()).collect();
+        assert!(scales.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(FilerFontSize::Standard.scale(), 1.0);
+        assert!(serde_json::from_str::<Config>(r#"{"filer_font_size": "huge"}"#).is_err());
     }
 }

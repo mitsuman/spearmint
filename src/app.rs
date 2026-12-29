@@ -14,7 +14,7 @@ use eframe::egui::{
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::archive;
-use crate::config::{self, Config, JumpEntry, ThemeName};
+use crate::config::{self, Config, FilerFontSize, JumpEntry, ThemeName};
 use crate::fs::{
     self, build_rows, BinaryPreview, DiskInfo, EditorPreset, Entry, EntryKind, JumpResult, Listing,
     Preview, SortKey, SortSpec, TextPreview, TransferOp, TransferOutcome, TransferProgress,
@@ -972,6 +972,7 @@ enum ModalAction {
     ToggleHidden,
     ToggleScanlines,
     ToggleKeyHints,
+    SetFilerFontSize(FilerFontSize),
     ApplyExternalEditorPath,
     UseBuiltinEditor,
     UseExternalEditorPreset(EditorPreset),
@@ -1590,6 +1591,7 @@ pub struct SpearmintApp {
     show_hidden: bool,
     scanlines: bool,
     show_key_hints: bool,
+    filer_font_size: FilerFontSize,
     config: Config,
     modal: Option<Modal>,
     toast: Option<Toast>,
@@ -1676,6 +1678,7 @@ impl SpearmintApp {
             show_hidden: config.show_hidden,
             scanlines: config.scanlines,
             show_key_hints: config.show_key_hints,
+            filer_font_size: config.filer_font_size,
             config,
             modal: None,
             toast: None,
@@ -2528,6 +2531,7 @@ impl SpearmintApp {
         self.config.show_hidden = self.show_hidden;
         self.config.scanlines = self.scanlines;
         self.config.show_key_hints = self.show_key_hints;
+        self.config.filer_font_size = self.filer_font_size;
         self.config.theme = self.theme;
         self.config.sort_left = self.left.sort;
         self.config.sort_right = self.right.sort;
@@ -2580,6 +2584,18 @@ impl SpearmintApp {
     fn toggle_key_hints(&mut self) {
         self.show_key_hints = !self.show_key_hints;
         self.save_settings();
+    }
+
+    fn set_filer_font_size(&mut self, size: FilerFontSize) {
+        if self.filer_font_size == size {
+            return;
+        }
+        self.filer_font_size = size;
+        for side in [Side::Left, Side::Right] {
+            self.pane_mut(side).scroll_to_cursor = true;
+        }
+        self.save_settings();
+        self.ctx.request_repaint();
     }
 
     fn commit_external_editor(&mut self, raw: &str) -> Result<(), String> {
@@ -5750,10 +5766,18 @@ fn focus_text_edit(output: &mut egui::text_edit::TextEditOutput, ui: &Ui, select
     }
 }
 
-fn column_geom(left: f32, right: f32) -> ColGeom {
+fn column_geom(left: f32, right: f32, font_scale: f32) -> ColGeom {
     let width = right - left;
-    let date_w = if width >= 430.0 { DATE_W } else { 0.0 };
-    let size_w = if width >= 300.0 { SIZE_W } else { 0.0 };
+    let date_w = if width >= 430.0 * font_scale {
+        DATE_W * font_scale
+    } else {
+        0.0
+    };
+    let size_w = if width >= 300.0 * font_scale {
+        SIZE_W * font_scale
+    } else {
+        0.0
+    };
     let date_right = right - 16.0;
     let date_left = date_right - date_w;
     let size_right = if date_w > 0.0 {
@@ -7613,6 +7637,7 @@ impl SpearmintApp {
     fn draw_body(&mut self, ui: &mut Ui, p: &Palette) -> Vec<PaneAction> {
         let rect = ui.available_rect_before_wrap();
         let mut actions = Vec::new();
+        let filer_scale = self.filer_font_size.scale();
         if self.thumbnail_view {
             let side = self.active;
             self.pane_rects = [Rect::NOTHING, Rect::NOTHING];
@@ -7633,6 +7658,7 @@ impl SpearmintApp {
                         Side::Left,
                         true,
                         p,
+                        filer_scale,
                         drop_hover,
                         Some(&mut state),
                     ),
@@ -7643,6 +7669,7 @@ impl SpearmintApp {
                         Side::Right,
                         true,
                         p,
+                        filer_scale,
                         drop_hover,
                         Some(&mut state),
                     ),
@@ -7691,6 +7718,7 @@ impl SpearmintApp {
                 Side::Left,
                 self.active == Side::Left,
                 p,
+                filer_scale,
                 drop_side == Some(Side::Left),
                 None,
             ));
@@ -7701,6 +7729,7 @@ impl SpearmintApp {
                 Side::Right,
                 self.active == Side::Right,
                 p,
+                filer_scale,
                 drop_side == Some(Side::Right),
                 None,
             ));
@@ -8051,6 +8080,7 @@ fn draw_pane(
     side: Side,
     active: bool,
     p: &Palette,
+    filer_scale: f32,
     drop_hover: bool,
     thumbnail: Option<&mut ThumbnailDrawState<'_>>,
 ) -> Vec<PaneAction> {
@@ -8186,7 +8216,7 @@ fn draw_pane(
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
     let path_text = archive::display_location(&pane.path);
-    let path_font = body_font(if low_dpi_text(ui) { 13.0 } else { 12.0 });
+    let path_font = body_font((if low_dpi_text(ui) { 13.0 } else { 12.0 }) * filer_scale);
     let shown_path = elide_start(
         ui,
         &path_text,
@@ -8207,24 +8237,25 @@ fn draw_pane(
         actions.push(PaneAction::EditPath(side));
     }
 
+    let col_h = COL_H * filer_scale;
     let list_top = if thumbnail.is_some() {
         header.bottom()
     } else {
-        header.bottom() + COL_H
+        header.bottom() + col_h
     };
     if thumbnail.is_none() {
         // Column header.
         let col_rect = Rect::from_min_size(
             Pos2::new(inner.left(), header.bottom()),
-            Vec2::new(inner.width(), COL_H),
+            Vec2::new(inner.width(), col_h),
         );
         painter.rect_filled(col_rect, 0.0, p.panel_column);
         painter.line_segment(
             [col_rect.left_bottom(), col_rect.right_bottom()],
             Stroke::new(1.0, p.line_dim),
         );
-        let col_font = body_font(if low_dpi_text(ui) { 12.0 } else { 11.0 });
-        let cols = column_geom(col_rect.left(), col_rect.right());
+        let col_font = body_font((if low_dpi_text(ui) { 12.0 } else { 11.0 }) * filer_scale);
+        let cols = column_geom(col_rect.left(), col_rect.right(), filer_scale);
         let arrow = if pane.sort.descending { "v" } else { "^" };
         let name_active = pane.sort.key == SortKey::Name;
         let name_label = if name_active {
@@ -8332,16 +8363,17 @@ fn draw_pane(
     }
 
     // Footer with item count, marks, and free space.
+    let footer_h = FOOTER_H * filer_scale;
     let footer = Rect::from_min_size(
-        Pos2::new(inner.left(), inner.bottom() - FOOTER_H),
-        Vec2::new(inner.width(), FOOTER_H),
+        Pos2::new(inner.left(), inner.bottom() - footer_h),
+        Vec2::new(inner.width(), footer_h),
     );
     painter.rect_filled(footer, 0.0, p.panel_footer);
     painter.line_segment(
         [footer.left_top(), footer.right_top()],
         Stroke::new(1.0, p.line_dim),
     );
-    let footer_font = body_font(if low_dpi_text(ui) { 12.0 } else { 11.0 });
+    let footer_font = body_font((if low_dpi_text(ui) { 12.0 } else { 11.0 }) * filer_scale);
     let footer_y = footer.center().y;
     let mut left_text = if pane.loaded {
         let (position, total) = pane.cursor_position();
@@ -8505,6 +8537,7 @@ fn draw_pane(
             side,
             active,
             p,
+            filer_scale,
             thumbnail,
             &mut actions,
         );
@@ -8520,30 +8553,41 @@ fn draw_pane(
         list_ui.set_clip_rect(list_rect);
         list_ui.spacing_mut().item_spacing = Vec2::new(0.0, 0.0);
         let view_h = list_rect.height().max(1.0);
+        let row_h = filer_row_height(filer_scale);
         pane.last_list_height = view_h;
-        pane.last_visible_rows = ((view_h / ROW_H).floor() as usize).max(1);
+        pane.last_visible_rows = ((view_h / row_h).floor() as usize).max(1);
         let row_count = pane.rows.len();
-        let max_offset = (row_count as f32 * ROW_H - view_h).max(0.0);
+        let max_offset = (row_count as f32 * row_h - view_h).max(0.0);
         let mut scroll = ScrollArea::vertical()
             .id_salt(("pane-scroll", side.index()))
             .auto_shrink([false, false])
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded);
         if pane.scroll_to_cursor {
-            let row_top = pane.cursor as f32 * ROW_H;
+            let row_top = pane.cursor as f32 * row_h;
             let current = pane.scroll_offset.clamp(0.0, max_offset);
             let target = if row_top < current {
                 row_top
-            } else if row_top + ROW_H > current + view_h {
-                row_top + ROW_H - view_h
+            } else if row_top + row_h > current + view_h {
+                row_top + row_h - view_h
             } else {
                 current
             };
             scroll = scroll.vertical_scroll_offset(target.clamp(0.0, max_offset));
         }
-        let output = scroll.show_rows(&mut list_ui, ROW_H, row_count, |ui, range| {
+        let output = scroll.show_rows(&mut list_ui, row_h, row_count, |ui, range| {
             for index in range {
                 let entry = pane.rows[index].clone();
-                draw_row(ui, &entry, index, pane, side, active, p, &mut actions);
+                draw_row(
+                    ui,
+                    &entry,
+                    index,
+                    pane,
+                    side,
+                    active,
+                    p,
+                    filer_scale,
+                    &mut actions,
+                );
             }
         });
         pane.scroll_offset = output.state.clamped_offset().y;
@@ -8604,6 +8648,14 @@ fn thumbnail_cell_width(width: f32, columns: usize) -> f32 {
     ((usable - THUMB_GRID_GAP * (columns - 1.0)) / columns).max(1.0)
 }
 
+fn filer_row_height(font_scale: f32) -> f32 {
+    ROW_H * font_scale
+}
+
+fn thumbnail_cell_height(font_scale: f32) -> f32 {
+    THUMB_CELL_H + (font_scale - 1.0) * 45.0
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_thumbnail_grid(
     ui: &mut Ui,
@@ -8612,23 +8664,25 @@ fn draw_thumbnail_grid(
     side: Side,
     active: bool,
     p: &Palette,
+    filer_scale: f32,
     thumbnail: &mut ThumbnailDrawState<'_>,
     actions: &mut Vec<PaneAction>,
 ) {
     let columns = thumbnail_columns_for_width(list_rect.width());
     thumbnail.columns = columns;
     let card_w = thumbnail_cell_width(list_rect.width(), columns);
+    let cell_h = thumbnail_cell_height(filer_scale);
     let view_h = list_rect.height().max(1.0);
     pane.last_list_height = view_h;
     let rows_per_page = (((view_h - THUMB_GRID_PAD * 2.0 + THUMB_GRID_GAP)
-        / (THUMB_CELL_H + THUMB_GRID_GAP))
+        / (cell_h + THUMB_GRID_GAP))
         .floor() as usize)
         .max(1);
     pane.last_visible_rows = rows_per_page.saturating_mul(columns).max(1);
     let row_count = pane.rows.len().div_ceil(columns);
-    let stride = THUMB_CELL_H + THUMB_GRID_GAP;
+    let stride = cell_h + THUMB_GRID_GAP;
     let total_h = THUMB_GRID_PAD * 2.0
-        + row_count as f32 * THUMB_CELL_H
+        + row_count as f32 * cell_h
         + row_count.saturating_sub(1) as f32 * THUMB_GRID_GAP;
     let max_offset = (total_h - view_h).max(0.0);
 
@@ -8649,8 +8703,8 @@ fn draw_thumbnail_grid(
         let current = pane.scroll_offset.clamp(0.0, max_offset);
         let target = if row_top < current {
             row_top
-        } else if row_top + THUMB_CELL_H > current + view_h {
-            row_top + THUMB_CELL_H - view_h
+        } else if row_top + cell_h > current + view_h {
+            row_top + cell_h - view_h
         } else {
             current
         };
@@ -8679,10 +8733,19 @@ fn draw_thumbnail_grid(
                     break;
                 };
                 let x = origin.x + THUMB_GRID_PAD + column as f32 * (card_w + THUMB_GRID_GAP);
-                let card_rect =
-                    Rect::from_min_size(Pos2::new(x, y), Vec2::new(card_w, THUMB_CELL_H));
+                let card_rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(card_w, cell_h));
                 draw_thumbnail_card(
-                    ui, card_rect, &entry, index, pane, side, active, p, thumbnail, actions,
+                    ui,
+                    card_rect,
+                    &entry,
+                    index,
+                    pane,
+                    side,
+                    active,
+                    p,
+                    filer_scale,
+                    thumbnail,
+                    actions,
                 );
             }
         }
@@ -8701,6 +8764,7 @@ fn draw_thumbnail_card(
     side: Side,
     active: bool,
     p: &Palette,
+    filer_scale: f32,
     thumbnail: &mut ThumbnailDrawState<'_>,
     actions: &mut Vec<PaneAction>,
 ) {
@@ -8783,7 +8847,7 @@ fn draw_thumbnail_card(
                     preview_rect.center(),
                     Align2::CENTER_CENTER,
                     "読込失敗",
-                    body_font(11.0),
+                    body_font(11.0 * filer_scale),
                     p.danger,
                 );
             }
@@ -8792,7 +8856,7 @@ fn draw_thumbnail_card(
                     preview_rect.center(),
                     Align2::CENTER_CENTER,
                     "読込中…",
-                    body_font(11.0),
+                    body_font(11.0 * filer_scale),
                     p.text_muted,
                 );
             }
@@ -8824,7 +8888,7 @@ fn draw_thumbnail_card(
         );
     }
 
-    let name_font = body_font(if low_dpi_text(ui) { 14.0 } else { 12.5 });
+    let name_font = body_font((if low_dpi_text(ui) { 14.0 } else { 12.5 }) * filer_scale);
     let raw_name = if entry.is_parent() { ".." } else { &entry.name };
     let shown_name = elide_middle(
         ui,
@@ -8833,7 +8897,7 @@ fn draw_thumbnail_card(
         (card_rect.width() - 16.0).max(8.0),
     )
     .0;
-    let name_y = preview_rect.bottom() + 14.0;
+    let name_y = preview_rect.bottom() + 14.0 * filer_scale;
     painter.text(
         Pos2::new(card_rect.center().x, name_y),
         Align2::CENTER_CENTER,
@@ -8866,10 +8930,10 @@ fn draw_thumbnail_card(
         kind_label.to_owned()
     };
     painter.text(
-        Pos2::new(card_rect.center().x, name_y + 19.0),
+        Pos2::new(card_rect.center().x, name_y + 19.0 * filer_scale),
         Align2::CENTER_CENTER,
         meta,
-        body_font(if low_dpi_text(ui) { 11.0 } else { 10.5 }),
+        body_font((if low_dpi_text(ui) { 11.0 } else { 10.5 }) * filer_scale),
         if selected { p.text } else { p.text_muted },
     );
 
@@ -8928,10 +8992,13 @@ fn draw_row(
     side: Side,
     active: bool,
     p: &Palette,
+    filer_scale: f32,
     actions: &mut Vec<PaneAction>,
 ) {
-    let (row_rect, response) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_H), Sense::click());
+    let (row_rect, response) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width(), filer_row_height(filer_scale)),
+        Sense::click(),
+    );
     let is_cursor = pane.cursor == index;
     let is_marked = !entry.is_parent() && pane.marked.contains(&entry.path);
     let hovered = response.hovered();
@@ -8980,8 +9047,8 @@ fn draw_row(
         p,
     );
 
-    let cols = column_geom(row_rect.left(), row_rect.right());
-    let name_font = body_font(if low_dpi_text(ui) { 16.0 } else { 13.5 });
+    let cols = column_geom(row_rect.left(), row_rect.right(), filer_scale);
+    let name_font = body_font((if low_dpi_text(ui) { 16.0 } else { 13.5 }) * filer_scale);
     let shown_name = if entry.is_parent() {
         "..".to_owned()
     } else {
@@ -9008,7 +9075,7 @@ fn draw_row(
         name_color,
     );
 
-    let meta_font = body_font(if low_dpi_text(ui) { 12.0 } else { 11.0 });
+    let meta_font = body_font((if low_dpi_text(ui) { 12.0 } else { 11.0 }) * filer_scale);
     if cols.show_size && !entry.is_parent() {
         let size_text = match entry.kind {
             EntryKind::Directory => "<DIR>".to_owned(),
@@ -9252,6 +9319,7 @@ impl SpearmintApp {
             ModalAction::ToggleHidden => self.toggle_hidden(),
             ModalAction::ToggleScanlines => self.toggle_scanlines(),
             ModalAction::ToggleKeyHints => self.toggle_key_hints(),
+            ModalAction::SetFilerFontSize(size) => self.set_filer_font_size(size),
             ModalAction::ApplyExternalEditorPath => self.apply_external_editor_path(),
             ModalAction::UseBuiltinEditor => self.use_builtin_editor(),
             ModalAction::UseExternalEditorPreset(preset) => self.use_external_editor_preset(preset),
@@ -9929,6 +9997,7 @@ impl SpearmintApp {
         let scanlines = self.scanlines;
         let show_key_hints = self.show_key_hints;
         let current_theme = self.theme;
+        let filer_font_size = self.filer_font_size;
         let progress = self.transfer_progress.clone();
         let cancel_requested = self.active_job.as_ref().is_some_and(|j| j.cancel_requested);
         let archive_progress = self.archive_progress.clone();
@@ -10030,6 +10099,7 @@ impl SpearmintApp {
                             scanlines,
                             show_key_hints,
                             current_theme,
+                            filer_font_size,
                             &self.config.external_editor,
                             &mut self.settings_editor_input,
                             self.settings_editor_error.as_deref(),
@@ -10734,6 +10804,7 @@ fn draw_settings(
     scanlines: bool,
     show_key_hints: bool,
     current_theme: ThemeName,
+    current_filer_font_size: FilerFontSize,
     external_editor: &str,
     editor_input: &mut String,
     editor_error: Option<&str>,
@@ -10756,6 +10827,42 @@ fn draw_settings(
     });
     ui.add_space(14.0);
     ui.label(RichText::new("表示").font(body_font(12.0)).color(p.mark));
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("ファイル一覧の文字サイズ")
+                .font(body_font(12.0))
+                .color(p.text),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            for size in FilerFontSize::ALL.into_iter().rev() {
+                let selected = current_filer_font_size == size;
+                if button(
+                    ui,
+                    size.label(),
+                    &body_font(11.0),
+                    BtnKind::Normal,
+                    selected,
+                    true,
+                    24.0,
+                    8.0,
+                    42.0,
+                    p,
+                )
+                .on_hover_text(format!(
+                    "{}（{}%）",
+                    size.label(),
+                    (size.scale() * 100.0).round() as u32
+                ))
+                .clicked()
+                    && !selected
+                {
+                    *action = Some(ModalAction::SetFilerFontSize(size));
+                }
+            }
+        });
+    });
     ui.add_space(4.0);
     if toggle_row(ui, "隠しファイルを表示", show_hidden, p) {
         *action = Some(ModalAction::ToggleHidden);
@@ -14269,6 +14376,101 @@ mod tests {
         assert!((used - width).abs() < 0.01);
         assert_eq!(thumbnail_columns_for_width(900.0), 5);
         assert_eq!(thumbnail_columns_for_width(300.0), 1);
+    }
+
+    #[test]
+    fn filer_font_size_scales_rows_and_thumbnail_cells() {
+        assert_eq!(filer_row_height(1.0), ROW_H);
+        assert_eq!(thumbnail_cell_height(1.0), THUMB_CELL_H);
+        assert!(filer_row_height(1.15) > ROW_H);
+        assert!(thumbnail_cell_height(1.3) > THUMB_CELL_H);
+
+        let normal = column_geom(0.0, 600.0, 1.0);
+        let large = column_geom(0.0, 600.0, 1.3);
+        assert!(large.name_right < normal.name_right);
+        assert!(large.date_left < normal.date_left);
+        assert!(column_geom(0.0, 500.0, 1.0).show_date);
+        assert!(!column_geom(0.0, 500.0, 1.3).show_date);
+    }
+
+    #[test]
+    fn settings_font_size_chip_emits_its_action() {
+        fn text_rect(shape: &egui::epaint::Shape, label: &str) -> Option<Rect> {
+            match shape {
+                egui::epaint::Shape::Text(text) if text.galley.text().trim() == label => {
+                    Some(Rect::from_min_size(text.pos, text.galley.size()))
+                }
+                egui::epaint::Shape::Vec(shapes) => {
+                    shapes.iter().find_map(|shape| text_rect(shape, label))
+                }
+                _ => None,
+            }
+        }
+
+        fn pointer(pos: Pos2, pressed: bool) -> egui::Event {
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }
+        }
+
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let p = Palette::new(ThemeName::Mint);
+        let mut editor_input = String::new();
+        let mut action = None;
+        let mut run = |time: f64, events: Vec<egui::Event>, action: &mut Option<ModalAction>| {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 900.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let output = ctx.run_ui(raw, |ui| {
+                draw_settings(
+                    ui,
+                    &p,
+                    false,
+                    true,
+                    true,
+                    ThemeName::Mint,
+                    FilerFontSize::Standard,
+                    "",
+                    &mut editor_input,
+                    None,
+                    action,
+                );
+            });
+            let rect = output
+                .shapes
+                .iter()
+                .find_map(|clipped| text_rect(&clipped.shape, "特大"));
+            output.drop_without_applying_deltas();
+            rect
+        };
+
+        let pos = run(0.0, Vec::new(), &mut action)
+            .expect("font-size control is visible")
+            .center();
+        run(0.1, vec![egui::Event::PointerMoved(pos)], &mut action);
+        assert!(action.is_none());
+        run(
+            0.2,
+            vec![egui::Event::PointerMoved(pos), pointer(pos, true)],
+            &mut action,
+        );
+        assert!(action.is_none());
+        run(
+            0.3,
+            vec![egui::Event::PointerMoved(pos), pointer(pos, false)],
+            &mut action,
+        );
+        assert!(matches!(
+            action,
+            Some(ModalAction::SetFilerFontSize(FilerFontSize::ExtraLarge))
+        ));
     }
 
     #[test]
