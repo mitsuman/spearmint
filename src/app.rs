@@ -1106,7 +1106,7 @@ pub(crate) enum AppEvent {
     },
     NetworkDone {
         request_id: u64,
-        result: Result<JumpResult, String>,
+        result: Result<fs::NetworkConnection, String>,
     },
     #[cfg(target_os = "macos")]
     Menu(String),
@@ -1611,6 +1611,7 @@ pub struct SpearmintApp {
     network_seq: u64,
     connecting_remote: Option<(Side, u64, String)>,
     pending_network_input: Option<String>,
+    webdav_mounts: Vec<fs::WebdavMount>,
     remote_cache_dir: Option<PathBuf>,
     remote_cache_counter: u64,
     remote_archive_seq: u64,
@@ -1696,6 +1697,7 @@ impl SpearmintApp {
             network_seq: 0,
             connecting_remote: None,
             pending_network_input: None,
+            webdav_mounts: Vec::new(),
             remote_cache_dir: None,
             remote_cache_counter: 0,
             remote_archive_seq: 0,
@@ -2462,28 +2464,32 @@ impl SpearmintApp {
     fn save_config_if_changed(&mut self) {
         // A remote location is intentionally session-only: keep the last
         // local folder in config so the next launch never dials a host.
-        let left =
-            if remote::is_remote(&self.left.path) || archive::is_remote_backed(&self.left.path) {
-                None
-            } else {
-                Some(
-                    archive::real_anchor(&self.left.path)
-                        .unwrap_or_else(|| self.left.path.clone())
-                        .to_string_lossy()
-                        .into_owned(),
-                )
-            };
-        let right =
-            if remote::is_remote(&self.right.path) || archive::is_remote_backed(&self.right.path) {
-                None
-            } else {
-                Some(
-                    archive::real_anchor(&self.right.path)
-                        .unwrap_or_else(|| self.right.path.clone())
-                        .to_string_lossy()
-                        .into_owned(),
-                )
-            };
+        let left = if remote::is_remote(&self.left.path)
+            || archive::is_remote_backed(&self.left.path)
+            || fs::is_webdav_mount_path(&self.left.path)
+        {
+            None
+        } else {
+            Some(
+                archive::real_anchor(&self.left.path)
+                    .unwrap_or_else(|| self.left.path.clone())
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+        };
+        let right = if remote::is_remote(&self.right.path)
+            || archive::is_remote_backed(&self.right.path)
+            || fs::is_webdav_mount_path(&self.right.path)
+        {
+            None
+        } else {
+            Some(
+                archive::real_anchor(&self.right.path)
+                    .unwrap_or_else(|| self.right.path.clone())
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+        };
         let history_left = paths_to_config(&self.left.history);
         let history_right = paths_to_config(&self.right.history);
         let back_left = paths_to_config(&self.left.back_stack);
@@ -5142,6 +5148,9 @@ impl SpearmintApp {
 fn initial_path(saved: Option<&str>, home: &Path) -> PathBuf {
     if let Some(saved) = saved {
         let saved = PathBuf::from(saved);
+        if fs::is_webdav_mount_path(&saved) {
+            return home.to_path_buf();
+        }
         if saved.is_dir() {
             return fs::absolute_path(&saved).unwrap_or(saved);
         }
@@ -5267,7 +5276,11 @@ fn saved_network_menu_entries(
 fn paths_to_config(paths: &[PathBuf]) -> Vec<String> {
     paths
         .iter()
-        .filter(|path| !remote::is_remote(path) && !archive::is_remote_backed(path))
+        .filter(|path| {
+            !remote::is_remote(path)
+                && !archive::is_remote_backed(path)
+                && !fs::is_webdav_mount_path(path)
+        })
         .map(|path| path.to_string_lossy().into_owned())
         .collect()
 }
@@ -5277,7 +5290,11 @@ fn paths_from_config(values: &[String]) -> Vec<PathBuf> {
         .iter()
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
-        .filter(|path| !remote::is_remote(path) && !archive::is_remote_backed(path))
+        .filter(|path| {
+            !remote::is_remote(path)
+                && !archive::is_remote_backed(path)
+                && !fs::is_webdav_mount_path(path)
+        })
         .collect()
 }
 
@@ -5288,7 +5305,10 @@ fn history_from_config(values: &[String]) -> Vec<PathBuf> {
             continue;
         }
         let path = PathBuf::from(value);
-        if remote::is_remote(&path) || archive::is_remote_backed(&path) {
+        if remote::is_remote(&path)
+            || archive::is_remote_backed(&path)
+            || fs::is_webdav_mount_path(&path)
+        {
             continue;
         }
         if !history.contains(&path) {
@@ -6038,6 +6058,13 @@ impl eframe::App for SpearmintApp {
         }
 
         self.process_events();
+        if self.pending_network_input.is_some() {
+            // Poll from the UI thread while a network connection worker is
+            // running. A cross-thread repaint request can be discarded by
+            // eframe when the pass number advances, which would otherwise
+            // leave the completed result waiting for unrelated input.
+            ctx.request_repaint_after(Duration::from_millis(80));
+        }
         self.process_due_refreshes(&ctx);
         self.handle_modal_keys(&ctx);
         self.handle_global_keys(&ctx);
@@ -6197,6 +6224,7 @@ impl eframe::App for SpearmintApp {
 
 impl Drop for SpearmintApp {
     fn drop(&mut self) {
+        self.webdav_mounts.clear();
         if let Some(dir) = self.remote_cache_dir.take() {
             let _ = std::fs::remove_dir_all(dir);
         }
@@ -9301,13 +9329,11 @@ impl SpearmintApp {
         let request_id = self.network_seq;
         self.pending_network_input = Some(input.clone());
         let tx = self.tx.clone();
-        let ctx = self.ctx.clone();
         let home = self.home.clone();
         self.show_toast("ネットワークに接続しています…", false);
         thread::spawn(move || {
             let result = fs::connect_network(&input, &base, &home);
             let _ = tx.send(AppEvent::NetworkDone { request_id, result });
-            ctx.request_repaint();
         });
     }
 
@@ -9372,10 +9398,16 @@ impl SpearmintApp {
         }
     }
 
-    fn handle_network_done(&mut self, result: Result<JumpResult, String>) {
+    fn handle_network_done(&mut self, result: Result<fs::NetworkConnection, String>) {
         let pending_input = self.pending_network_input.take();
         match result {
-            Ok(JumpResult { directory, select }) => {
+            Ok(fs::NetworkConnection {
+                jump: JumpResult { directory, select },
+                webdav_mount,
+            }) => {
+                if let Some(mount) = webdav_mount {
+                    self.webdav_mounts.push(mount);
+                }
                 if let Some(input) = pending_input {
                     self.remember_network_target(&input);
                 }
@@ -11296,31 +11328,31 @@ fn draw_sort(ui: &mut Ui, p: &Palette, sort: &mut SortModal, action: &mut Option
 
 fn network_connect_hint() -> &'static str {
     if cfg!(target_os = "macos") {
-        "smb://server/share など（OS の認証画面で接続）"
+        "smb://server/share ・ webdav://server/share など"
     } else if cfg!(windows) {
         r"\\server\share ・ smb://server/share"
     } else {
-        "smb://server/share など（GVFS / マウント済みパス）"
+        "smb://server/share ・ webdav://server/share など（GVFS）"
     }
 }
 
 fn network_input_example() -> &'static str {
     if cfg!(target_os = "macos") {
-        "例: smb://server/share ・ afp://server/share"
+        "例: smb://server/share ・ webdav://server/share"
     } else if cfg!(windows) {
         r"例: \\server\share ・ smb://server/share"
     } else {
-        "例: smb://server/share ・ /run/user/.../gvfs/..."
+        "例: smb://server/share ・ webdav://server/share ・ /run/user/.../gvfs/..."
     }
 }
 
 fn network_platform_hint() -> &'static str {
     if cfg!(target_os = "macos") {
-        "smb:// / afp:// / nfs:// / webdav:// の URL。OS の認証画面が開くことがあります。"
+        "SMB / AFP / NFS は OS の認証画面で接続します。webdav:// / webdavs:// は URL に user:password@ を含めると認証できます（省略時は匿名）。"
     } else if cfg!(windows) {
-        r"UNC パス（\\server\share）または smb://。既存の資格情報で接続できる共有に使えます。"
+        r"UNC パス（\\server\share）または smb://。既存の資格情報で接続できる共有に使えます。WebDAV は未対応です。"
     } else {
-        "smb:// などは gio (GVFS) で接続します。マウント済みのパスも入力できます。"
+        "smb:// や webdav:// は gio (GVFS) で接続します。マウント済みのパスも入力できます。"
     }
 }
 
@@ -14962,7 +14994,13 @@ mod tests {
             remote::encode(&remote::parse_target("alice@example.com:/srv/sample.rar").unwrap());
         let virtual_archive =
             archive::remote_archive_root(Path::new("/tmp/cache/item.rar"), &origin).unwrap();
-        let paths = vec![PathBuf::from(&local), remote, virtual_archive.clone()];
+        let webdav = fs::webdav_mount_root().join("session").join("shared");
+        let paths = vec![
+            PathBuf::from(&local),
+            remote,
+            virtual_archive.clone(),
+            webdav.clone(),
+        ];
         assert_eq!(paths_to_config(&paths), vec![local.clone()]);
         let serialized = paths
             .iter()
@@ -14974,6 +15012,10 @@ mod tests {
             vec![PathBuf::from(&local)]
         );
         assert!(archive::is_remote_backed(&virtual_archive));
+        assert_eq!(
+            initial_path(webdav.to_str(), Path::new("/tmp/home")),
+            PathBuf::from("/tmp/home")
+        );
     }
 
     #[test]

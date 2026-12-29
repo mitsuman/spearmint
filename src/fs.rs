@@ -870,7 +870,6 @@ fn smb_url_to_unc(input: &str) -> Result<String, String> {
     Ok(unc)
 }
 
-#[cfg(any(target_os = "linux", windows, test))]
 fn percent_decode(input: &str) -> String {
     fn hex(byte: u8) -> Option<u8> {
         match byte {
@@ -911,15 +910,351 @@ fn uri_scheme(input: &str) -> Option<String> {
 
 /// Resolve or mount a network destination. Blocking; call from a worker thread.
 /// `base` and `home` are used for direct filesystem paths and UNC paths.
-pub fn connect_network(input: &str, base: &Path, home: &Path) -> Result<JumpResult, String> {
+pub fn connect_network(input: &str, base: &Path, home: &Path) -> Result<NetworkConnection, String> {
     let input = input.trim();
     if input.is_empty() {
         return Err("ネットワークの接続先を入力してください".to_owned());
     }
     if let Some(scheme) = uri_scheme(input) {
-        connect_network_uri(input, &scheme, base, home)
+        #[cfg(target_os = "macos")]
+        if let Some(url) = webdav_http_url(input, &scheme) {
+            let (jump, mount) = mount_macos_webdav(&url)?;
+            return Ok(NetworkConnection {
+                jump,
+                webdav_mount: Some(mount),
+            });
+        }
+        let jump = connect_network_uri(input, &scheme, base, home)?;
+        Ok(NetworkConnection {
+            jump,
+            webdav_mount: None,
+        })
     } else {
-        resolve_jump(input, base, home)
+        Ok(NetworkConnection {
+            jump: resolve_jump(input, base, home)?,
+            webdav_mount: None,
+        })
+    }
+}
+
+/// A network connection may own an OS mount process that has to be released
+/// when the application exits.
+pub struct NetworkConnection {
+    pub jump: JumpResult,
+    pub webdav_mount: Option<WebdavMount>,
+}
+
+pub struct WebdavMount {
+    pub path: PathBuf,
+}
+
+impl Drop for WebdavMount {
+    fn drop(&mut self) {
+        let _ = &self.path;
+        #[cfg(target_os = "macos")]
+        {
+            cleanup_webdav_mount(&self.path);
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn webdav_http_url(input: &str, scheme: &str) -> Option<String> {
+    let (_, rest) = input.split_once("://")?;
+    match scheme {
+        "webdav" | "dav" | "http" => Some(format!("http://{rest}")),
+        "webdavs" | "davs" | "https" => Some(format!("https://{rest}")),
+        _ => None,
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+struct WebdavCredentials {
+    username: String,
+    password: String,
+}
+
+/// Split a WebDAV URL's userinfo from the URL passed to the mount helper.
+/// The helper does not accept userinfo in its URL argument and instead reads
+/// credentials from a file descriptor selected with its undocumented -a flag.
+#[cfg(any(target_os = "macos", test))]
+fn split_webdav_url_credentials(url: &str) -> (String, Option<WebdavCredentials>) {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return (url.to_owned(), None);
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let Some(at) = authority.rfind('@') else {
+        return (url.to_owned(), None);
+    };
+    let userinfo = &authority[..at];
+    let host = &authority[at + 1..];
+    let clean = format!("{scheme}://{host}{}", &rest[authority_end..]);
+    let (username, password) = userinfo.split_once(':').unwrap_or((userinfo, ""));
+    let credentials = WebdavCredentials {
+        username: percent_decode(username),
+        password: percent_decode(password),
+    };
+    (clean, Some(credentials))
+}
+
+/// Payload accepted by webdavfs_agent's private `-a <fd>` option: four
+/// big-endian length-prefixed strings (username, password, domain, proxy
+/// username), followed by a length-prefixed certificate blob (unused).
+#[cfg(any(target_os = "macos", test))]
+fn encode_webdav_credentials(credentials: &WebdavCredentials) -> Result<Vec<u8>, String> {
+    let mut payload = Vec::new();
+    for field in [
+        credentials.username.as_str(),
+        credentials.password.as_str(),
+        "",
+        "",
+    ] {
+        let bytes = field.as_bytes();
+        if bytes.len() > 255 {
+            return Err(
+                "WebDAV のユーザー名またはパスワードが長すぎます（255 バイト以内）".to_owned(),
+            );
+        }
+        payload.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+        payload.extend_from_slice(bytes);
+    }
+    payload.extend_from_slice(&0u32.to_be_bytes());
+    Ok(payload)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn webdav_gio_url(input: &str, scheme: &str) -> Option<String> {
+    let (_, rest) = input.split_once("://")?;
+    match scheme {
+        "webdav" | "dav" | "http" => Some(format!("dav://{rest}")),
+        "webdavs" | "davs" | "https" => Some(format!("davs://{rest}")),
+        _ => None,
+    }
+}
+
+pub(crate) fn webdav_mount_root() -> PathBuf {
+    let base = std::env::temp_dir();
+    let base = fs::canonicalize(&base).unwrap_or(base);
+    base.join(format!("spearmint-webdav-{}", std::process::id()))
+}
+
+/// True for mount points (and paths below them) created for a WebDAV session.
+/// These locations are temporary and must not be persisted in config.
+pub fn is_webdav_mount_path(path: &Path) -> bool {
+    path.starts_with(webdav_mount_root())
+}
+
+#[cfg(target_os = "macos")]
+fn force_unmount(mount_point: &Path) {
+    use std::process::Stdio;
+    let output = Command::new("/sbin/umount")
+        .arg(mount_point)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    if output.is_ok_and(|status| status.success()) {
+        return;
+    }
+    let _ = Command::new("/usr/sbin/diskutil")
+        .args(["unmount", "force"])
+        .arg(mount_point)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+#[cfg(target_os = "macos")]
+fn webdav_status_file(mount_point: &Path) -> PathBuf {
+    mount_point.with_extension("status")
+}
+
+#[cfg(target_os = "macos")]
+fn webdav_pid_file(mount_point: &Path) -> PathBuf {
+    mount_point.with_extension("pid")
+}
+
+#[cfg(target_os = "macos")]
+fn webdav_ready_file(mount_point: &Path) -> PathBuf {
+    mount_point.with_extension("ready")
+}
+
+#[cfg(target_os = "macos")]
+fn webdav_auth_file(mount_point: &Path) -> PathBuf {
+    mount_point.with_extension("auth")
+}
+
+#[cfg(target_os = "macos")]
+fn write_webdav_credentials(
+    mount_point: &Path,
+    credentials: &WebdavCredentials,
+) -> Result<PathBuf, String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let payload = encode_webdav_credentials(credentials)?;
+    let path = webdav_auth_file(mount_point);
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|err| format!("WebDAV の認証情報ファイルを作成できません: {err}"))?;
+    file.write_all(&payload)
+        .and_then(|()| file.sync_all())
+        .map_err(|err| format!("WebDAV の認証情報ファイルを書き込めません: {err}"))?;
+    Ok(path)
+}
+
+#[cfg(target_os = "macos")]
+fn cleanup_webdav_mount(mount_point: &Path) {
+    force_unmount(mount_point);
+    let status_file = webdav_status_file(mount_point);
+    let pid_file = webdav_pid_file(mount_point);
+    let ready_file = webdav_ready_file(mount_point);
+    let auth_file = webdav_auth_file(mount_point);
+    if !status_file.exists() {
+        if let Ok(pid) = fs::read_to_string(&pid_file)
+            .unwrap_or_default()
+            .trim()
+            .parse::<u32>()
+        {
+            let _ = Command::new("/bin/kill")
+                .arg("-TERM")
+                .arg(pid.to_string())
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+    // The detached wrapper writes its status after mount_webdav exits.
+    for _ in 0..20 {
+        if status_file.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let _ = fs::remove_dir(mount_point);
+    let _ = fs::remove_file(status_file);
+    let _ = fs::remove_file(pid_file);
+    let _ = fs::remove_file(ready_file);
+    let _ = fs::remove_file(auth_file);
+}
+
+#[cfg(target_os = "macos")]
+fn mount_macos_webdav(url: &str) -> Result<(JumpResult, WebdavMount), String> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+
+    let (url, credentials) = split_webdav_url_credentials(url);
+    let root = webdav_mount_root();
+    fs::create_dir_all(&root)
+        .map_err(|err| format!("WebDAV のマウント先を作成できません: {err}"))?;
+    let _ = fs::set_permissions(&root, fs::Permissions::from_mode(0o700));
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let mount_point = root.join(format!("{}", nanos));
+    // Keep the app process away from the mount point until WebDAVFS is
+    // registered. In particular, a vnode cached before mounting can keep
+    // resolving to the underlying empty directory.
+    let mkdir = Command::new("/bin/mkdir")
+        .arg("-m")
+        .arg("700")
+        .arg(&mount_point)
+        .status()
+        .map_err(|err| format!("WebDAV のマウント先を作成できません: {err}"))?;
+    if !mkdir.success() {
+        return Err("WebDAV のマウント先を作成できません".to_owned());
+    }
+    let status_file = webdav_status_file(&mount_point);
+    let pid_file = webdav_pid_file(&mount_point);
+    let ready_file = webdav_ready_file(&mount_point);
+    let auth_file = match credentials.as_ref() {
+        Some(credentials) => match write_webdav_credentials(&mount_point, credentials) {
+            Ok(path) => Some(path),
+            Err(err) => {
+                cleanup_webdav_mount(&mount_point);
+                return Err(err);
+            }
+        },
+        None => None,
+    };
+    // Start a detached wrapper so this app is not the mount helper's parent.
+    // The wrapper watches the mount table, lets WebDAVFS settle, writes a
+    // ready marker, and finally records the helper PID and exit status. The
+    // app itself does not touch the mount point before the ready marker.
+    //
+    // When credentials came from the URL, open them on fd 3 and unlink the
+    // file before starting mount_webdav. The helper reads the payload via its
+    // private -a flag, avoiding both URL userinfo and a Keychain ACL prompt.
+    let script = r#"( if [ -n "$6" ]; then exec 3<"$6"; rm -f -- "$6"; /sbin/mount_webdav -S -a 3 "$1" "$2" >/dev/null 2>&1 & child=$!; else /sbin/mount_webdav -S "$1" "$2" >/dev/null 2>&1 & child=$!; fi; printf '%s' "$child" > "$4"; i=0; ready=0; while [ "$i" -lt 180 ]; do if /sbin/mount | grep -F " on $2 (webdav" >/dev/null 2>&1; then ready=1; break; fi; if ! kill -0 "$child" 2>/dev/null; then sleep 0.5; if /sbin/mount | grep -F " on $2 (webdav" >/dev/null 2>&1; then ready=1; fi; break; fi; i=$((i+1)); sleep 0.5; done; if [ "$ready" = 1 ]; then sleep 3; printf ready > "$5"; fi; wait "$child" 2>/dev/null; printf '%s' "$?" > "$3" ) >/dev/null 2>&1 &"#;
+    let started_helper = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(script)
+        .arg("spearmint-webdav")
+        .arg(&url)
+        .arg(&mount_point)
+        .arg(&status_file)
+        .arg(&pid_file)
+        .arg(&ready_file)
+        .arg(auth_file.as_deref().unwrap_or_else(|| Path::new("")))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|err| {
+            cleanup_webdav_mount(&mount_point);
+            format!("WebDAV のマウント処理を起動できません: {err}")
+        })?;
+    if !started_helper.success() {
+        cleanup_webdav_mount(&mount_point);
+        return Err("WebDAV のマウント処理を起動できませんでした".to_owned());
+    }
+
+    let started = Instant::now();
+    let mut failure_status = None;
+    let mounted = loop {
+        if ready_file.exists() {
+            break true;
+        }
+        if let Ok(status) = fs::read_to_string(&status_file) {
+            let status = status.trim();
+            if !status.is_empty() {
+                failure_status = Some(status.to_owned());
+                break false;
+            }
+        }
+        if started.elapsed() >= std::time::Duration::from_secs(100) {
+            break false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+
+    if mounted {
+        Ok((
+            JumpResult {
+                directory: mount_point.clone(),
+                select: None,
+            },
+            WebdavMount { path: mount_point },
+        ))
+    } else {
+        cleanup_webdav_mount(&mount_point);
+        if let Some(status) = failure_status {
+            Err(format!(
+                "WebDAV に接続できませんでした。URL・認証・サーバーを確認してください（mount_webdav: exit status {status}）"
+            ))
+        } else {
+            Err(
+                "WebDAV への接続がタイムアウトしました。サーバーと認証ダイアログを確認してください"
+                    .to_owned(),
+            )
+        }
     }
 }
 
@@ -930,10 +1265,7 @@ fn connect_network_uri(
     _base: &Path,
     _home: &Path,
 ) -> Result<JumpResult, String> {
-    if !matches!(
-        scheme,
-        "smb" | "cifs" | "afp" | "nfs" | "webdav" | "webdavs"
-    ) {
+    if !matches!(scheme, "smb" | "cifs" | "afp" | "nfs") {
         return Err(format!(
             "対応していないネットワーク URL です（{scheme}://）。smb:// / afp:// / nfs:// / webdav:// を使えます"
         ));
@@ -1014,17 +1346,19 @@ fn connect_network_uri(
 #[cfg(target_os = "linux")]
 fn connect_network_uri(
     input: &str,
-    _scheme: &str,
+    scheme: &str,
     _base: &Path,
     _home: &Path,
 ) -> Result<JumpResult, String> {
+    let gio_url = webdav_gio_url(input, scheme);
+    let target = gio_url.as_deref().unwrap_or(input);
     let gvfs_before = gvfs_root();
     let before = gvfs_before
         .as_deref()
         .map(list_gvfs_dirs)
         .unwrap_or_default();
     let output = Command::new("gio")
-        .args(["mount", input])
+        .args(["mount", target])
         .output()
         .map_err(|err| format!("gio を実行できません: {err}"))?;
     if !output.status.success() {
@@ -3433,6 +3767,80 @@ mod tests {
         assert_eq!(uri_scheme("smb://nas/Public"), Some("smb".to_owned()));
         assert_eq!(uri_scheme("/Volumes/Public"), None);
         assert_eq!(uri_scheme("bad scheme://x"), None);
+    }
+
+    #[test]
+    fn webdav_schemes_map_to_native_mount_urls() {
+        assert_eq!(
+            webdav_http_url("webdav://nas.example/dav", "webdav").as_deref(),
+            Some("http://nas.example/dav")
+        );
+        assert_eq!(
+            webdav_http_url("WEBDAVS://nas.example/dav", "webdavs").as_deref(),
+            Some("https://nas.example/dav")
+        );
+        assert_eq!(
+            webdav_http_url("http://nas.example/dav", "http").as_deref(),
+            Some("http://nas.example/dav")
+        );
+        assert_eq!(
+            webdav_http_url("https://nas.example/dav", "https").as_deref(),
+            Some("https://nas.example/dav")
+        );
+        assert_eq!(webdav_http_url("smb://nas/share", "smb"), None);
+        assert_eq!(
+            webdav_gio_url("webdav://nas.example/dav", "webdav").as_deref(),
+            Some("dav://nas.example/dav")
+        );
+        assert_eq!(
+            webdav_gio_url("webdavs://nas.example/dav", "webdavs").as_deref(),
+            Some("davs://nas.example/dav")
+        );
+        assert_eq!(webdav_gio_url("smb://nas/share", "smb"), None);
+        assert!(is_webdav_mount_path(&webdav_mount_root().join("1")));
+        assert!(!is_webdav_mount_path(Path::new("/Volumes/Shared")));
+    }
+
+    #[test]
+    fn webdav_url_credentials_are_removed_and_percent_decoded() {
+        let (url, credentials) =
+            split_webdav_url_credentials("https://alice:p%40ss@nas.example:8443/dav?x=1");
+        assert_eq!(url, "https://nas.example:8443/dav?x=1");
+        let credentials = credentials.expect("credentials");
+        assert_eq!(credentials.username, "alice");
+        assert_eq!(credentials.password, "p@ss");
+
+        // A raw @ in the password is allowed because the last @ ends userinfo.
+        let (url, credentials) = split_webdav_url_credentials("http://bob:p@ss@host/dav");
+        assert_eq!(url, "http://host/dav");
+        let credentials = credentials.expect("credentials");
+        assert_eq!(credentials.username, "bob");
+        assert_eq!(credentials.password, "p@ss");
+
+        let (url, credentials) = split_webdav_url_credentials("http://nas.example:8080/dav");
+        assert_eq!(url, "http://nas.example:8080/dav");
+        assert!(credentials.is_none());
+    }
+
+    #[test]
+    fn webdav_credentials_payload_is_big_endian_length_prefixed() {
+        let credentials = WebdavCredentials {
+            username: "davuser".to_owned(),
+            password: "p@ss".to_owned(),
+        };
+        let payload = encode_webdav_credentials(&credentials).unwrap();
+        assert_eq!(&payload[..4], [0, 0, 0, 7]);
+        assert_eq!(&payload[4..11], b"davuser");
+        assert_eq!(&payload[11..15], [0, 0, 0, 4]);
+        assert_eq!(&payload[15..19], b"p@ss");
+        assert_eq!(&payload[19..], [0; 12]);
+        assert_eq!(payload.len(), 31);
+
+        let credentials = WebdavCredentials {
+            username: "x".repeat(256),
+            password: String::new(),
+        };
+        assert!(encode_webdav_credentials(&credentials).is_err());
     }
 
     #[test]
