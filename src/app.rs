@@ -1,5 +1,7 @@
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
@@ -549,6 +551,9 @@ struct ViewerState {
     text_job_width: Option<f32>,
     /// Top y-offset of each source line in the current text layout.
     text_line_starts: Vec<f32>,
+    /// Render supported Markdown files with CommonMark instead of source text.
+    markdown_preview: bool,
+    markdown_cache: Rc<RefCell<egui_commonmark::CommonMarkCache>>,
     exif_open: bool,
     scroll_x: f32,
     scroll_y: f32,
@@ -585,6 +590,27 @@ impl ViewerState {
         } else {
             1.0
         }
+    }
+
+    fn markdown_preview_available(&self) -> bool {
+        is_markdown_name(&self.name) && matches!(self.content, ViewerContent::Text(_))
+    }
+
+    fn markdown_preview_active(&self) -> bool {
+        self.markdown_preview && self.markdown_preview_available()
+    }
+
+    fn toggle_markdown_preview(&mut self) {
+        if !self.markdown_preview_available() {
+            return;
+        }
+        self.markdown_preview = !self.markdown_preview;
+        self.search.open = false;
+        self.search.focus = false;
+        self.scroll_x = 0.0;
+        self.scroll_y = 0.0;
+        self.scroll_to_bottom = false;
+        self.scroll_dirty = true;
     }
 
     fn zoom_in(&mut self) {
@@ -3699,6 +3725,8 @@ impl SpearmintApp {
             wrap_text: false,
             text_job_width: None,
             text_line_starts: Vec::new(),
+            markdown_preview: false,
+            markdown_cache: Rc::new(RefCell::new(egui_commonmark::CommonMarkCache::default())),
             exif_open: false,
             scroll_x: 0.0,
             scroll_y: 0.0,
@@ -3926,6 +3954,8 @@ impl SpearmintApp {
             .as_ref()
             .map(|galley| text_line_starts(galley))
             .unwrap_or_default();
+        viewer.markdown_preview = false;
+        viewer.markdown_cache = Rc::new(RefCell::new(egui_commonmark::CommonMarkCache::default()));
         viewer.scroll_x = 0.0;
         viewer.scroll_y = 0.0;
         viewer.max_scroll_x = 0.0;
@@ -6883,16 +6913,22 @@ impl SpearmintApp {
         }
         let searchable = matches!(
             self.modal.as_ref(),
-            Some(Modal::Viewer(viewer))
-                if matches!(
-                    viewer.content,
-                    ViewerContent::Text(_) | ViewerContent::Binary(_)
-                )
+            Some(Modal::Viewer(viewer)) if viewer_is_searchable(viewer)
         );
         if searchable && consume_search_shortcut(ctx) {
             if let Some(Modal::Viewer(viewer)) = self.modal.as_mut() {
                 viewer.search.open = true;
                 viewer.search.focus = true;
+            }
+            return false;
+        }
+        let markdown_view = matches!(
+            self.modal.as_ref(),
+            Some(Modal::Viewer(viewer)) if viewer.markdown_preview_available()
+        );
+        if markdown_view && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::P)) {
+            if let Some(Modal::Viewer(viewer)) = self.modal.as_mut() {
+                viewer.toggle_markdown_preview();
             }
             return false;
         }
@@ -7003,6 +7039,7 @@ impl SpearmintApp {
         }
 
         if matches!(viewer.content, ViewerContent::Text(_))
+            && !viewer.markdown_preview_active()
             && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::W))
         {
             viewer.wrap_text = !viewer.wrap_text;
@@ -10467,6 +10504,7 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 12] = [
             ),
             ("/", "検索バーを開く（テキスト / バイナリ）"),
             ("W", "テキストの折り返し表示を切り替える"),
+            ("P", "Markdown をプレビュー表示 / ソース表示に切り替える"),
             ("F", "全画面表示の切替（ファイル名などを隠す）"),
             ("Enter / Shift+Enter", "検索バー内: 次へ / 前へ"),
             (
@@ -12264,6 +12302,42 @@ fn find_text_matches(text: &str, query: &str) -> Vec<TextSearchMatch> {
     matches
 }
 
+fn viewer_is_searchable(viewer: &ViewerState) -> bool {
+    match viewer.content {
+        ViewerContent::Text(_) => !viewer.markdown_preview_active(),
+        ViewerContent::Binary(_) => true,
+        _ => false,
+    }
+}
+
+fn is_markdown_name(name: &str) -> bool {
+    matches!(
+        name.rsplit_once('.')
+            .map(|(_, extension)| extension.to_ascii_lowercase())
+            .as_deref(),
+        Some("md" | "markdown" | "mdown" | "mkd" | "mkdn")
+    )
+}
+
+fn markdown_image_base_uri(path: &Path) -> Option<String> {
+    let parent = path.parent()?;
+    if parent.as_os_str().is_empty() {
+        return None;
+    }
+    let parent = parent.to_string_lossy().replace('\\', "/");
+    let parent = parent.trim_end_matches('/');
+    let base = if parent.starts_with('/') {
+        format!("file://{parent}")
+    } else {
+        format!("file:///{parent}")
+    };
+    Some(if base.ends_with('/') {
+        base
+    } else {
+        format!("{base}/")
+    })
+}
+
 fn text_line_at_offset(line_starts: &[f32], offset: f32) -> usize {
     if line_starts.is_empty() {
         return 0;
@@ -12717,6 +12791,7 @@ fn draw_viewer(
     action: &mut Option<ModalAction>,
     fullscreen: bool,
 ) {
+    let markdown_preview = viewer.markdown_preview_active();
     let meta = match &viewer.content {
         ViewerContent::Loading | ViewerContent::Failed(_) => String::new(),
         ViewerContent::Text(text) => {
@@ -12727,7 +12802,9 @@ fn draw_viewer(
             if text.replaced {
                 meta.push_str(" ・ 置換文字あり");
             }
-            if viewer.wrap_text {
+            if viewer.markdown_preview_active() {
+                meta.push_str(" ・ Markdown プレビュー");
+            } else if viewer.wrap_text {
                 meta.push_str(" ・ 折り返し");
             }
             meta
@@ -12914,6 +12991,44 @@ fn draw_viewer(
                 }
                 ViewerContent::Text(text) => {
                     let empty = text.text.is_empty();
+                    if markdown_preview {
+                        let cache = viewer.markdown_cache.clone();
+                        let image_base = markdown_image_base_uri(&viewer.path);
+                        let mut scroll = ScrollArea::vertical()
+                            .id_salt("viewer-text-scroll")
+                            .auto_shrink([false, false])
+                            .max_height(view_h);
+                        if viewer.scroll_dirty {
+                            scroll = scroll.vertical_scroll_offset(viewer.scroll_y);
+                        }
+                        let output = scroll.show(&mut child, |ui| {
+                            Frame::new()
+                                .inner_margin(Margin::symmetric(16, 12))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    if empty {
+                                        ui.label(
+                                            RichText::new("（空のファイル）")
+                                                .font(body_font(12.0))
+                                                .color(p.text_muted),
+                                        );
+                                    } else {
+                                        let mut cache = cache.borrow_mut();
+                                        let mut markdown_viewer =
+                                            egui_commonmark::CommonMarkViewer::new()
+                                                .indentation_spaces(2)
+                                                .table_column_spacing(10.0);
+                                        if let Some(base) = &image_base {
+                                            markdown_viewer = markdown_viewer
+                                                .default_implicit_uri_scheme(base.as_str());
+                                        }
+                                        markdown_viewer.show(ui, &mut cache, &text.text);
+                                    }
+                                });
+                        });
+                        sync_viewer_scroll(viewer, &output, ui.ctx());
+                        return;
+                    }
                     let wrap_width = viewer
                         .wrap_text
                         .then(|| (content_rect.width() - 16.0).max(40.0));
@@ -13130,6 +13245,13 @@ fn draw_viewer(
             ViewerContent::Loading | ViewerContent::Failed(_) => {
                 "F: 全画面 ・ Enter / V / Q / Esc: 閉じる".to_owned()
             }
+            ViewerContent::Text(_) if viewer.markdown_preview_active() => {
+                "P: ソース表示 ・ F: 全画面 ・ HJKL / 矢印: スクロール ・ PgUp/PgDn ・ Home/End ・ Enter / V / Q / Esc: 閉じる".to_owned()
+            }
+            ViewerContent::Text(_) if is_markdown_name(&viewer.name) => format!(
+                "P: Markdown プレビュー ・ W: 折り返し {} ・ /: 検索 ・ F: 全画面 ・ HJKL / 矢印: スクロール ・ PgUp/PgDn ・ Home/End ・ Enter / V / Q / Esc: 閉じる",
+                if viewer.wrap_text { "ON" } else { "OFF" }
+            ),
             ViewerContent::Text(_) => format!(
                 "W: 折り返し {} ・ /: 検索 ・ F: 全画面 ・ HJKL / 矢印: スクロール ・ PgUp/PgDn ・ Home/End ・ Enter / V / Q / Esc: 閉じる",
                 if viewer.wrap_text { "ON" } else { "OFF" }
@@ -13171,6 +13293,26 @@ fn draw_viewer(
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if dialog_button(ui, "閉じる", BtnKind::Normal, p) {
                 *action = Some(ModalAction::Close);
+            }
+            if viewer.markdown_preview_available() {
+                let btn_font = body_font(11.5);
+                if button(
+                    ui,
+                    "プレビュー",
+                    &btn_font,
+                    BtnKind::Normal,
+                    viewer.markdown_preview,
+                    true,
+                    28.0,
+                    8.0,
+                    76.0,
+                    p,
+                )
+                .on_hover_text("Markdown プレビューを切り替える (P)")
+                .clicked()
+                {
+                    viewer.toggle_markdown_preview();
+                }
             }
             if image_mode {
                 let btn_font = body_font(11.5);
@@ -14880,6 +15022,184 @@ mod tests {
     }
 
     #[test]
+    fn markdown_names_and_preview_toggle_are_limited_to_markdown_text() {
+        assert!(is_markdown_name("README.md"));
+        assert!(is_markdown_name("NOTES.MD"));
+        assert!(is_markdown_name("guide.markdown"));
+        assert!(is_markdown_name("manual.mkdn"));
+        assert!(!is_markdown_name("notes.txt"));
+        assert!(!is_markdown_name("README.md.bak"));
+        #[cfg(not(windows))]
+        assert_eq!(
+            markdown_image_base_uri(Path::new("/tmp/docs/README.md")).as_deref(),
+            Some("file:///tmp/docs/")
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            markdown_image_base_uri(Path::new(r"C:\docs\README.md")).as_deref(),
+            Some("file:///C:/docs/")
+        );
+        assert!(markdown_image_base_uri(Path::new("README.md")).is_none());
+
+        let mut viewer = viewer_for_scroll_test(0.0, 0.0);
+        viewer.content = ViewerContent::Text(TextPreview {
+            text: "# title".to_owned(),
+            encoding: "UTF-8",
+            truncated: false,
+            size: 7,
+            replaced: false,
+        });
+        viewer.name = "notes.txt".to_owned();
+        viewer.toggle_markdown_preview();
+        assert!(!viewer.markdown_preview);
+        assert!(viewer_is_searchable(&viewer));
+
+        viewer.name = "notes.markdown".to_owned();
+        viewer.wrap_text = true;
+        viewer.search.open = true;
+        viewer.scroll_x = 24.0;
+        viewer.scroll_y = 60.0;
+        viewer.scroll_dirty = false;
+        viewer.toggle_markdown_preview();
+        assert!(viewer.markdown_preview);
+        assert!(viewer.markdown_preview_active());
+        assert!(!viewer.search.open);
+        assert_eq!((viewer.scroll_x, viewer.scroll_y), (0.0, 0.0));
+        assert!(viewer.scroll_dirty);
+        assert!(viewer.wrap_text);
+        assert!(!viewer_is_searchable(&viewer));
+
+        viewer.toggle_markdown_preview();
+        assert!(!viewer.markdown_preview);
+        assert!(viewer_is_searchable(&viewer));
+    }
+
+    #[test]
+    fn markdown_preview_loads_a_relative_local_image() {
+        let dir = std::env::temp_dir().join(format!(
+            "spearmint-markdown-preview-images-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let image_path = dir.join("pixel.png");
+        image::RgbaImage::from_pixel(8, 8, image::Rgba([220, 40, 80, 255]))
+            .save(&image_path)
+            .unwrap();
+        let markdown = "![pixel](pixel.png)\n";
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let p = Palette::new(ThemeName::Mint);
+        let mut viewer = viewer_for_scroll_test(0.0, 0.0);
+        viewer.path = dir.join("notes.md");
+        viewer.name = "notes.md".to_owned();
+        viewer.content = ViewerContent::Text(TextPreview {
+            text: markdown.to_owned(),
+            encoding: "UTF-8",
+            truncated: false,
+            size: markdown.len() as u64,
+            replaced: false,
+        });
+        viewer.markdown_preview = true;
+        let uri = format!(
+            "{}pixel.png",
+            markdown_image_base_uri(&viewer.path).unwrap()
+        );
+        let mut loaded = false;
+        for _ in 0..80 {
+            let mut action = None;
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0))),
+                ..Default::default()
+            };
+            let output = ctx.run_ui(raw, |ui| {
+                draw_viewer(ui, &p, &mut viewer, &mut action, false);
+            });
+            output.drop_without_applying_deltas();
+            if matches!(
+                ctx.try_load_texture(
+                    &uri,
+                    egui::TextureOptions::default(),
+                    egui::load::SizeHint::default()
+                ),
+                Ok(egui::load::TexturePoll::Ready { .. })
+            ) {
+                loaded = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(loaded, "the relative image should be loaded from {uri}");
+    }
+
+    #[test]
+    fn markdown_preview_draws_formatted_content_instead_of_source() {
+        fn collect_text(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::epaint::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+                egui::epaint::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        collect_text(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let p = Palette::new(ThemeName::Mint);
+        let markdown = format!(
+            "# Preview Heading\n\nA **bold** paragraph with `inline_code`.\n\n{}\n\n- first item\n- second item\n\n| Left | Right |\n| --- | ---: |\n| cell | 42 |\n\n```rust\nfn main() {{}}\n```\n",
+            "wrapping-check ".repeat(30)
+        );
+        let mut viewer = viewer_for_scroll_test(0.0, 0.0);
+        viewer.name = "README.md".to_owned();
+        viewer.content = ViewerContent::Text(TextPreview {
+            text: markdown.clone(),
+            encoding: "UTF-8",
+            truncated: false,
+            size: markdown.len() as u64,
+            replaced: false,
+        });
+        viewer.markdown_preview = true;
+        let mut action = None;
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0))),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(raw, |ui| {
+            draw_viewer(ui, &p, &mut viewer, &mut action, false);
+        });
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            collect_text(&clipped.shape, &mut texts);
+        }
+        let drawn = texts.join("\n");
+        assert!(drawn.contains("Preview Heading"), "drawn text: {drawn:?}");
+        assert!(drawn.contains("bold"), "drawn text: {drawn:?}");
+        assert!(drawn.contains("inline_code"), "drawn text: {drawn:?}");
+        assert!(drawn.contains("first item"), "drawn text: {drawn:?}");
+        assert!(drawn.contains("second item"), "drawn text: {drawn:?}");
+        assert!(drawn.contains("cell"), "drawn text: {drawn:?}");
+        assert!(drawn.contains("42"), "drawn text: {drawn:?}");
+        assert!(drawn.contains("fn main() {}"), "drawn text: {drawn:?}");
+        assert!(!drawn.contains("# Preview Heading"));
+        assert!(!drawn.contains("**bold**"));
+        assert!(!drawn.contains("`inline_code`"));
+        assert!(
+            drawn.contains("wrapping-check"),
+            "the long paragraph should be drawn"
+        );
+        assert_eq!(
+            viewer.max_scroll_x, 0.0,
+            "Markdown text should wrap without horizontal scrolling"
+        );
+        output.drop_without_applying_deltas();
+    }
+
+    #[test]
     fn sort_modal_selection_direction_and_spec() {
         let mut sort = SortModal {
             side: Side::Left,
@@ -15023,6 +15343,8 @@ mod tests {
             wrap_text: false,
             text_job_width: None,
             text_line_starts: Vec::new(),
+            markdown_preview: false,
+            markdown_cache: Rc::new(RefCell::new(egui_commonmark::CommonMarkCache::default())),
             exif_open: false,
             scroll_x: 0.0,
             scroll_y: 0.0,
