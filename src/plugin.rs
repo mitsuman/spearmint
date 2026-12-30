@@ -24,7 +24,7 @@ const AUDIO_FADE_SECS: f64 = 0.3;
 
 pub const AUDIO_EXTENSIONS: &[&str] = &[
     "mp3", "mp2", "wma", "wav", "flac", "m4a", "aac", "ogg", "oga", "opus", "aiff", "aif", "caf",
-    "ape", "wv", "mka", "mod", "s3m", "xm", "it",
+    "ape", "wv", "mka", "dsf", "dff", "mod", "s3m", "xm", "it",
 ];
 
 const TRACKER_EXTENSIONS: &[&str] = &["mod", "s3m", "xm", "it"];
@@ -1594,6 +1594,8 @@ mod tests {
         assert!(audio.extensions.contains(&"s3m".to_owned()));
         assert!(audio.extensions.contains(&"xm".to_owned()));
         assert!(audio.extensions.contains(&"it".to_owned()));
+        assert!(audio.extensions.contains(&"dsf".to_owned()));
+        assert!(audio.extensions.contains(&"dff".to_owned()));
         assert!(store.find_for_path(Path::new("song.it")).is_some());
         assert!(store.find_for_path(Path::new("SONG.IT")).is_some());
     }

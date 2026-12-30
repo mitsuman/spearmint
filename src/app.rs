@@ -1066,6 +1066,16 @@ struct RemoteArchivePending {
 }
 
 #[derive(Clone, Debug)]
+struct RemoteAudioPending {
+    request_id: u64,
+    cache_path: PathBuf,
+    name: String,
+    queue: Vec<PathBuf>,
+    queue_index: usize,
+    announce: bool,
+}
+
+#[derive(Clone, Debug)]
 struct ArchiveJob {
     id: u64,
     origin: Side,
@@ -1123,6 +1133,10 @@ pub(crate) enum AppEvent {
         result: Result<Preview, String>,
     },
     RemoteArchiveReady {
+        request_id: u64,
+        result: Result<(), String>,
+    },
+    RemoteAudioReady {
         request_id: u64,
         result: Result<(), String>,
     },
@@ -1683,6 +1697,8 @@ pub struct SpearmintApp {
     remote_cache_counter: u64,
     remote_archive_seq: u64,
     remote_archive_pending: Option<RemoteArchivePending>,
+    remote_audio_seq: u64,
+    remote_audio_pending: Option<RemoteAudioPending>,
     pending_delete: bool,
     fs_refresh_due: [Option<Instant>; 2],
     watchers: [Option<RecommendedWatcher>; 2],
@@ -1770,6 +1786,8 @@ impl SpearmintApp {
             remote_cache_counter: 0,
             remote_archive_seq: 0,
             remote_archive_pending: None,
+            remote_audio_seq: 0,
+            remote_audio_pending: None,
             pending_delete: false,
             fs_refresh_due: [None, None],
             watchers: [None, None],
@@ -2357,6 +2375,9 @@ impl SpearmintApp {
                 }
                 AppEvent::RemoteArchiveReady { request_id, result } => {
                     self.handle_remote_archive_ready(request_id, result)
+                }
+                AppEvent::RemoteAudioReady { request_id, result } => {
+                    self.handle_remote_audio_ready(request_id, result)
                 }
                 AppEvent::ViewerBinaryChunk {
                     request_id,
@@ -3304,7 +3325,11 @@ impl SpearmintApp {
             return;
         }
         if remote::is_remote(&entry.path) {
-            self.open_remote_viewer(entry.path, entry.name);
+            if has_audio_plugin(&self.plugins, &entry.path, &entry.name) {
+                self.start_audio_file(entry.path, entry.name);
+            } else {
+                self.open_remote_viewer(entry.path, entry.name);
+            }
             return;
         }
         if !archive::is_virtual(&entry.path) {
@@ -3331,26 +3356,74 @@ impl SpearmintApp {
 
     fn start_audio_file(&mut self, path: PathBuf, name: String) {
         let (queue, queue_index) = self.audio_queue_for_path(&path);
-        self.start_audio_at(path, name, queue, queue_index, true);
+        if remote::is_remote(&path) {
+            self.start_remote_audio(path, name, queue, queue_index, true);
+        } else {
+            self.remote_audio_pending = None;
+            self.start_audio_at(path, name, queue, queue_index, true);
+        }
+    }
+
+    fn start_remote_audio(
+        &mut self,
+        remote_path: PathBuf,
+        name: String,
+        queue: Vec<PathBuf>,
+        queue_index: usize,
+        announce: bool,
+    ) {
+        let cache_path = match self.remote_cache_target(&name) {
+            Ok(path) => path,
+            Err(err) => {
+                self.show_alert("リモート音声をダウンロードできません", err);
+                return;
+            }
+        };
+        self.remote_audio_seq = self.remote_audio_seq.wrapping_add(1).max(1);
+        let request_id = self.remote_audio_seq;
+        self.remote_audio_pending = Some(RemoteAudioPending {
+            request_id,
+            cache_path: cache_path.clone(),
+            name: name.clone(),
+            queue,
+            queue_index,
+            announce,
+        });
+        if announce {
+            self.show_toast(format!("リモート音声を取得しています… {name}"), false);
+        }
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        thread::spawn(move || {
+            let result = remote::download_file_to(&remote_path, &cache_path);
+            let _ = tx.send(AppEvent::RemoteAudioReady { request_id, result });
+            ctx.request_repaint();
+        });
+    }
+
+    fn handle_remote_audio_ready(&mut self, request_id: u64, result: Result<(), String>) {
+        let Some(pending) = self.remote_audio_pending.as_ref() else {
+            return;
+        };
+        if pending.request_id != request_id {
+            return;
+        }
+        let pending = self.remote_audio_pending.take().expect("checked above");
+        if let Err(err) = result {
+            self.show_alert("リモート音声を再生できません", err);
+            return;
+        }
+        self.start_audio_at(
+            pending.cache_path,
+            pending.name,
+            pending.queue,
+            pending.queue_index,
+            pending.announce,
+        );
     }
 
     fn audio_queue_for_path(&self, path: &Path) -> (Vec<PathBuf>, usize) {
-        let pane = self.active_pane();
-        let queue: Vec<PathBuf> = pane
-            .rows
-            .iter()
-            .filter(|entry| !entry.is_parent() && !entry.is_dir_like())
-            .filter(|entry| {
-                self.plugins
-                    .find_for_path(&entry.path)
-                    .is_some_and(|plugin| matches!(&plugin.action, PluginAction::Audio))
-            })
-            .map(|entry| entry.path.clone())
-            .collect();
-        match queue.iter().position(|candidate| candidate == path) {
-            Some(index) => (queue, index),
-            None => (vec![path.to_path_buf()], 0),
-        }
+        build_audio_queue(&self.plugins, &self.active_pane().rows, path)
     }
 
     fn spawn_audio_backend(
@@ -3430,7 +3503,7 @@ impl SpearmintApp {
             || queue
                 .iter()
                 .skip(queue_index.saturating_add(1))
-                .any(|candidate| candidate.is_file());
+                .any(|candidate| audio_queue_entry_exists(candidate));
         match self.spawn_audio_backend(&path, duration, fade_in, fade_out, Duration::ZERO) {
             Ok(AudioBackendStart::Managed(process)) => {
                 let _ = self.stop_audio_playback();
@@ -3525,7 +3598,7 @@ impl SpearmintApp {
                     .queue
                     .iter()
                     .skip(playback.queue_index.saturating_add(1))
-                    .any(|candidate| candidate.is_file());
+                    .any(|candidate| audio_queue_entry_exists(candidate));
             (playback.path.clone(), playback.duration, position, fade_out)
         };
         match self.spawn_audio_backend(&path, duration, true, fade_out, position) {
@@ -3623,11 +3696,14 @@ impl SpearmintApp {
                 let mut next = playback.queue_index.saturating_add(1);
                 while next < playback.queue.len() {
                     let path = playback.queue[next].clone();
+                    if remote::is_remote(&path) {
+                        let fallback = audio_source_name(&path);
+                        self.start_remote_audio(path, fallback, playback.queue, next, false);
+                        self.ctx.request_repaint();
+                        return;
+                    }
                     if path.is_file() {
-                        let fallback = path
-                            .file_name()
-                            .map(|name| name.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+                        let fallback = audio_source_name(&path);
                         self.start_audio_at(path, fallback, playback.queue, next, false);
                         self.ctx.request_repaint();
                         return;
@@ -3642,25 +3718,30 @@ impl SpearmintApp {
     }
 
     fn goto_playing_track(&mut self) {
-        let Some(path) = self
-            .audio_playback
-            .as_ref()
-            .map(|playback| playback.path.clone())
-        else {
+        let Some(path) = self.audio_playback.as_ref().map(|playback| {
+            playback
+                .queue
+                .get(playback.queue_index)
+                .cloned()
+                .unwrap_or_else(|| playback.path.clone())
+        }) else {
             return;
         };
-        let Some(parent) = path.parent().map(Path::to_path_buf) else {
+        let is_remote = remote::is_remote(&path);
+        let parent = if is_remote {
+            remote::parent(&path)
+        } else {
+            path.parent().map(Path::to_path_buf)
+        };
+        let Some(parent) = parent else {
             return;
         };
-        if !parent.is_dir() {
+        if !is_remote && !parent.is_dir() {
             self.show_toast("再生中の曲のフォルダが見つかりません", true);
             return;
         }
         let side = self.active;
-        let name = path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let name = audio_source_name(&path);
         let mask_hides = {
             let pane = self.pane(side);
             !pane.mask.is_all() && !name.is_empty() && !pane.mask.matches(&name)
@@ -7473,6 +7554,8 @@ impl SpearmintApp {
         } else if remote::is_remote(&entry.path) {
             if archive::format_for(Path::new(&entry.name)).is_some() {
                 self.open_remote_archive(side, entry.path.clone(), entry.name.clone());
+            } else if has_audio_plugin(&self.plugins, &entry.path, &entry.name) {
+                self.start_audio_file(entry.path.clone(), entry.name.clone());
             } else {
                 self.open_remote_viewer(entry.path.clone(), entry.name.clone());
             }
@@ -7935,6 +8018,51 @@ fn format_playback_elapsed(duration: Duration) -> String {
     } else {
         format!("{:02}:{:02}", seconds / 60, seconds % 60)
     }
+}
+
+fn build_audio_queue(
+    plugins: &plugin::PluginStore,
+    rows: &[Entry],
+    path: &Path,
+) -> (Vec<PathBuf>, usize) {
+    let queue: Vec<PathBuf> = rows
+        .iter()
+        .filter(|entry| !entry.is_parent() && !entry.is_dir_like())
+        .filter(|entry| has_audio_plugin(plugins, &entry.path, &entry.name))
+        .map(|entry| entry.path.clone())
+        .collect();
+    match queue.iter().position(|candidate| candidate == path) {
+        Some(index) => (queue, index),
+        None => (vec![path.to_path_buf()], 0),
+    }
+}
+
+fn has_audio_plugin(plugins: &plugin::PluginStore, path: &Path, name: &str) -> bool {
+    // Remote locations are base64-encoded virtual paths, so their extension
+    // must be read from the file name rather than from `path`.
+    let probe = if remote::is_remote(path) {
+        Path::new(name)
+    } else {
+        path
+    };
+    matches!(
+        plugins.find_for_path(probe),
+        Some(plugin) if matches!(&plugin.action, PluginAction::Audio)
+    )
+}
+
+fn audio_queue_entry_exists(path: &Path) -> bool {
+    remote::is_remote(path) || path.is_file()
+}
+
+fn audio_source_name(path: &Path) -> String {
+    if remote::is_remote(path) {
+        remote::remote_file_name(path)
+    } else {
+        path.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+    }
+    .unwrap_or_else(|| path.to_string_lossy().into_owned())
 }
 
 fn audio_display_title(title: &str, artist: &str) -> String {
@@ -10473,11 +10601,15 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 12] = [
             ),
             (
                 "Enter / V",
-                "拡張子に対応するプラグインを起動（実ファイルのみ）",
+                "拡張子に対応するプラグインを起動（リモート音声は一時取得して再生）",
             ),
             (
                 "内蔵オーディオ",
-                "mp3 / wma / wav / flac / m4a / aac / ogg / opus など",
+                "mp3 / flac / wav / m4a / ogg / opus / DSF / DFF など",
+            ),
+            (
+                "SSH / SCP の音声",
+                "一時ダウンロードして再生（自動次曲も順に取得）",
             ),
             ("MOD / S3M / XM / IT", "openmpt123（libopenmpt）が必要"),
             (
@@ -14443,6 +14575,43 @@ mod tests {
         assert!(
             matches!(action, Some(ModalAction::SeekViewerVideo(target)) if target.abs_diff(Duration::from_secs(25)) < Duration::from_millis(1))
         );
+    }
+
+    #[test]
+    fn remote_audio_plugin_matches_the_decoded_file_name_extension() {
+        let store = plugin::PluginStore::load_from(None);
+        let remote =
+            remote::encode(&remote::parse_target("alice@example.com:/srv/song.mp3").unwrap());
+        // The encoded remote path has no useful extension of its own.
+        assert!(store.find_for_path(&remote).is_none());
+        assert!(has_audio_plugin(&store, &remote, "song.mp3"));
+        assert!(!has_audio_plugin(&store, &remote, "song.txt"));
+        assert!(has_audio_plugin(
+            &store,
+            Path::new("/tmp/song.dsf"),
+            "song.dsf"
+        ));
+        assert_eq!(audio_source_name(&remote), "song.mp3");
+        assert!(audio_queue_entry_exists(&remote));
+    }
+
+    #[test]
+    fn remote_audio_queue_is_built_from_decoded_names() {
+        let store = plugin::PluginStore::load_from(None);
+        let first =
+            remote::encode(&remote::parse_target("alice@example.com:/srv/first.mp3").unwrap());
+        let second =
+            remote::encode(&remote::parse_target("alice@example.com:/srv/second.dsf").unwrap());
+        let notes =
+            remote::encode(&remote::parse_target("alice@example.com:/srv/notes.txt").unwrap());
+        let rows = vec![
+            test_entry("first.mp3", EntryKind::File, first.to_str().unwrap()),
+            test_entry("notes.txt", EntryKind::File, notes.to_str().unwrap()),
+            test_entry("second.dsf", EntryKind::File, second.to_str().unwrap()),
+        ];
+        let (queue, queue_index) = build_audio_queue(&store, &rows, &second);
+        assert_eq!(queue, [first, second.clone()]);
+        assert_eq!(queue_index, 1);
     }
 
     #[test]
