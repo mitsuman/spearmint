@@ -125,7 +125,7 @@ fn mirror_pane_target(active: Side, active_path: &Path) -> (Side, PathBuf) {
 pub(crate) enum LoadPurpose {
     Initial,
     Navigate { select: Option<PathBuf> },
-    Parent { cursor: usize, scroll_offset: f32 },
+    Parent { select: Option<PathBuf> },
     Back { select: Option<PathBuf> },
     Forward { select: Option<PathBuf> },
     Refresh,
@@ -1171,6 +1171,12 @@ impl FileMask {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ListPosition {
+    cursor: usize,
+    scroll_offset: f32,
+}
+
 struct Pane {
     path: PathBuf,
     parent: Option<PathBuf>,
@@ -1194,6 +1200,8 @@ struct Pane {
     last_visible_rows: usize,
     /// Most-recent-first locations visited in this pane (`H`).
     history: Vec<PathBuf>,
+    /// Last list position for each directory left from this pane.
+    positions: HashMap<PathBuf, ListPosition>,
     /// ALT+Left / ALT+Right navigation stacks.
     back_stack: Vec<PathBuf>,
     forward_stack: Vec<PathBuf>,
@@ -1221,6 +1229,7 @@ impl Pane {
             last_list_height: 0.0,
             last_visible_rows: 12,
             history: Vec::new(),
+            positions: HashMap::new(),
             back_stack: Vec::new(),
             forward_stack: Vec::new(),
         }
@@ -1232,6 +1241,20 @@ impl Pane {
 
     fn current_real(&self) -> Option<&Entry> {
         self.current().filter(|e| !e.is_parent())
+    }
+
+    fn remember_position(&mut self) {
+        self.positions.insert(
+            self.path.clone(),
+            ListPosition {
+                cursor: self.cursor,
+                scroll_offset: self.scroll_offset,
+            },
+        );
+        if self.positions.len() > HISTORY_LIMIT {
+            let history = &self.history;
+            self.positions.retain(|path, _| history.contains(path));
+        }
     }
 
     fn first_real_index(&self) -> Option<usize> {
@@ -1508,13 +1531,19 @@ impl Pane {
                 self.scroll_to_cursor = true;
                 self.clamp_cursor();
             }
-            LoadPurpose::Parent {
-                cursor,
-                scroll_offset,
-            } => {
+            LoadPurpose::Parent { select } => {
                 self.marked.clear();
-                self.cursor = (*cursor).min(self.rows.len().saturating_sub(1));
-                self.scroll_offset = *scroll_offset;
+                if let Some(position) = self.positions.get(&self.path).copied() {
+                    self.cursor = position.cursor.min(self.rows.len().saturating_sub(1));
+                    self.scroll_offset = position.scroll_offset;
+                } else {
+                    self.cursor = select
+                        .as_ref()
+                        .and_then(|path| self.rows.iter().position(|entry| &entry.path == path))
+                        .or_else(|| self.first_real_index())
+                        .unwrap_or(0);
+                    self.scroll_offset = 0.0;
+                }
                 self.scroll_to_cursor = true;
                 self.clamp_cursor();
             }
@@ -1816,6 +1845,9 @@ impl SpearmintApp {
         }
         {
             let pane = self.pane_mut(side);
+            if !matches!(purpose, LoadPurpose::Refresh | LoadPurpose::Initial) {
+                pane.remember_position();
+            }
             pane.seq += 1;
             pane.loading = true;
             if matches!(purpose, LoadPurpose::Initial) {
@@ -1881,13 +1913,13 @@ impl SpearmintApp {
     }
 
     fn go_up(&mut self, side: Side) {
-        let (parent, cursor, scroll_offset) = {
+        let (parent, current) = {
             let pane = self.pane(side);
             let Some(parent) = pane.parent.clone() else {
                 self.show_toast("これ以上上のフォルダはありません", false);
                 return;
             };
-            (parent, pane.cursor, pane.scroll_offset)
+            (parent, pane.path.clone())
         };
         if self
             .filename_search
@@ -1896,14 +1928,15 @@ impl SpearmintApp {
         {
             self.filename_search = None;
         }
-        self.request_listing(
-            side,
-            parent,
-            LoadPurpose::Parent {
-                cursor,
-                scroll_offset,
-            },
-        );
+        let select = if archive::is_virtual(&current) {
+            match archive::decode_virtual(&current) {
+                Some(location) if location.inner.is_empty() => Some(location.archive),
+                _ => Some(current),
+            }
+        } else {
+            Some(current)
+        };
+        self.request_listing(side, parent, LoadPurpose::Parent { select });
     }
 
     /// AFX style `Shift+BS`: leave an archive entirely and select the archive
@@ -10359,7 +10392,7 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 12] = [
             ),
             (
                 "Backspace / 親へ",
-                "親フォルダへ（カーソル行とスクロール位置を保持。書庫内は上の階層へ）",
+                "親フォルダへ（前回のカーソル位置とスクロール位置を復元。書庫内は上の階層へ）",
             ),
             ("Enter", "フォルダ・書庫を開く / ファイルを閲覧"),
             ("Cmd/Ctrl+Enter", "既定のアプリで開く"),
@@ -15397,37 +15430,53 @@ mod tests {
     }
 
     #[test]
-    fn returning_to_parent_restores_cursor_row_and_scroll_offset() {
-        let mut pane = Pane::new(PathBuf::from("/tmp/parent/child"), SortSpec::default());
+    fn returning_to_parent_restores_the_saved_parent_position() {
+        let parent = PathBuf::from("/tmp/parent");
+        let child = parent.join("child");
+        let parent_listing = Listing {
+            path: parent.clone(),
+            parent: Some(PathBuf::from("/tmp")),
+            entries: (1..=7)
+                .map(|index| {
+                    test_entry(
+                        &format!("file{index}.txt"),
+                        EntryKind::File,
+                        &format!("/tmp/parent/file{index}.txt"),
+                    )
+                })
+                .collect(),
+            disk: None,
+        };
+        let child_listing = Listing {
+            path: child.clone(),
+            parent: Some(parent.clone()),
+            entries: vec![test_entry(
+                "inside.txt",
+                EntryKind::File,
+                "/tmp/parent/child/inside.txt",
+            )],
+            disk: None,
+        };
+        let mut pane = Pane::new(parent.clone(), SortSpec::default());
+        pane.apply_listing(parent_listing.clone(), true, &LoadPurpose::Initial);
         pane.cursor = 5;
         pane.scroll_offset = 42.5;
         pane.scroll_to_cursor = false;
         pane.marked.insert(PathBuf::from("/tmp/parent/file1.txt"));
+        pane.remember_position();
 
-        let entries = (1..=7)
-            .map(|index| {
-                test_entry(
-                    &format!("file{index}.txt"),
-                    EntryKind::File,
-                    &format!("/tmp/parent/file{index}.txt"),
-                )
-            })
-            .collect::<Vec<_>>();
-        let listing = Listing {
-            path: PathBuf::from("/tmp/parent"),
-            parent: Some(PathBuf::from("/tmp")),
-            entries,
-            disk: None,
-        };
+        pane.apply_listing(child_listing, true, &LoadPurpose::Navigate { select: None });
+        pane.cursor = 0;
+        pane.scroll_offset = 0.0;
+        pane.remember_position();
+
         pane.apply_listing(
-            listing,
+            parent_listing,
             true,
             &LoadPurpose::Parent {
-                cursor: 5,
-                scroll_offset: 42.5,
+                select: Some(child),
             },
         );
-
         assert_eq!(pane.cursor, 5);
         assert_eq!(pane.rows[pane.cursor].name, "file5.txt");
         assert_eq!(pane.scroll_offset, 42.5);
@@ -15438,32 +15487,76 @@ mod tests {
     }
 
     #[test]
-    fn returning_to_a_shorter_parent_clamps_only_the_cursor_row() {
-        let mut pane = Pane::new(PathBuf::from("/tmp/parent/child"), SortSpec::default());
-        let entries = ["file1.txt", "file2.txt"]
-            .into_iter()
-            .map(|name| test_entry(name, EntryKind::File, &format!("/tmp/parent/{name}")))
-            .collect();
-        let listing = Listing {
-            path: PathBuf::from("/tmp/parent"),
+    fn returning_to_a_shorter_parent_clamps_only_the_saved_cursor_row() {
+        let parent = PathBuf::from("/tmp/parent");
+        let mut pane = Pane::new(parent.clone(), SortSpec::default());
+        let long_listing = Listing {
+            path: parent.clone(),
             parent: Some(PathBuf::from("/tmp")),
-            entries,
+            entries: (1..=10)
+                .map(|index| {
+                    test_entry(
+                        &format!("file{index}.txt"),
+                        EntryKind::File,
+                        &format!("/tmp/parent/file{index}.txt"),
+                    )
+                })
+                .collect(),
             disk: None,
         };
-        pane.apply_listing(
-            listing,
-            true,
-            &LoadPurpose::Parent {
-                cursor: 99,
-                scroll_offset: 802.5,
-            },
-        );
+        pane.apply_listing(long_listing, true, &LoadPurpose::Initial);
+        pane.cursor = 9;
+        pane.scroll_offset = 802.5;
+        pane.remember_position();
+        let listing = Listing {
+            path: parent,
+            parent: Some(PathBuf::from("/tmp")),
+            entries: ["file1.txt", "file2.txt"]
+                .into_iter()
+                .map(|name| test_entry(name, EntryKind::File, &format!("/tmp/parent/{name}")))
+                .collect(),
+            disk: None,
+        };
+        pane.apply_listing(listing, true, &LoadPurpose::Parent { select: None });
         assert_eq!(pane.rows.len(), 3);
         assert_eq!(pane.cursor, 2);
         assert_eq!(pane.rows[pane.cursor].name, "file2.txt");
         // The draw step clamps this to the smaller list's scroll range; the
-        // return request itself intentionally does not invent a new row.
+        // remembered position itself intentionally does not invent a new row.
         assert_eq!(pane.scroll_offset, 802.5);
+    }
+
+    #[test]
+    fn returning_without_a_saved_parent_position_selects_the_child_we_left() {
+        let parent = PathBuf::from("/tmp/parent");
+        let child = parent.join("child");
+        let listing = Listing {
+            path: parent.clone(),
+            parent: Some(PathBuf::from("/tmp")),
+            entries: vec![
+                test_entry("child", EntryKind::Directory, "/tmp/parent/child"),
+                test_entry("file1.txt", EntryKind::File, "/tmp/parent/file1.txt"),
+            ],
+            disk: None,
+        };
+        let mut pane = Pane::new(child.clone(), SortSpec::default());
+        assert!(!pane.positions.contains_key(&parent));
+        pane.apply_listing(
+            listing,
+            true,
+            &LoadPurpose::Parent {
+                select: Some(child.clone()),
+            },
+        );
+        let child_index = pane
+            .rows
+            .iter()
+            .position(|entry| entry.path == child)
+            .unwrap();
+        assert_eq!(pane.cursor, child_index);
+        assert_eq!(pane.rows[pane.cursor].name, "child");
+        assert_eq!(pane.scroll_offset, 0.0);
+        assert!(pane.scroll_to_cursor);
     }
 
     #[test]
