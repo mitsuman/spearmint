@@ -45,6 +45,7 @@ const DATE_W: f32 = 122.0;
 const SIZE_W: f32 = 78.0;
 const BINARY_LOAD_CHUNK: usize = 512 * 1024;
 const VIEWER_BINARY_LINE_H: f32 = 19.0;
+const TEXT_LINE_NUMBER_GAP: f32 = 10.0;
 const VIDEO_TRANSPORT_H: f32 = 58.0;
 const VIDEO_SEEK_SMALL_SECS: i64 = 5;
 const VIDEO_SEEK_LARGE_SECS: i64 = 30;
@@ -3910,7 +3911,7 @@ impl SpearmintApp {
         let mut start_video = false;
         let content = match result {
             Ok(Preview::Text(text)) => {
-                text_job = numbered_text_layout(&text.text, palette.accent, palette.text, None);
+                text_job = text_layout(&text.text, palette.text, None);
                 ViewerContent::Text(text)
             }
             Ok(Preview::Binary(binary)) => ViewerContent::Binary(ViewerBinary::new(binary)),
@@ -12413,9 +12414,8 @@ fn apply_text_search(viewer: &mut ViewerState, forward: bool, line_height: f32) 
     viewer.search.error = false;
 }
 
-fn numbered_text_layout(
+fn text_layout(
     text: &str,
-    number_color: Color32,
     text_color: Color32,
     wrap_width: Option<f32>,
 ) -> Option<egui::text::LayoutJob> {
@@ -12423,15 +12423,8 @@ fn numbered_text_layout(
     if lines.is_empty() {
         return None;
     }
-    let width = lines.len().to_string().len();
-    let font = mono_font(12.5);
-    let number_format = egui::text::TextFormat {
-        font_id: font.clone(),
-        color: number_color,
-        ..Default::default()
-    };
     let text_format = egui::text::TextFormat {
-        font_id: font,
+        font_id: mono_font(12.5),
         color: text_color,
         ..Default::default()
     };
@@ -12442,14 +12435,20 @@ fn numbered_text_layout(
         if index > 0 {
             job.append("\n", 0.0, text_format.clone());
         }
-        job.append(
-            &format!("{:>width$}  ", index + 1, width = width),
-            0.0,
-            number_format.clone(),
-        );
         job.append(line, 0.0, text_format.clone());
     }
     Some(job)
+}
+
+fn text_line_number_gutter_width(ctx: &egui::Context, line_count: usize) -> f32 {
+    let digits = line_count.max(1).to_string().len();
+    let sample = "0".repeat(digits);
+    ctx.fonts_mut(|fonts| {
+        fonts
+            .layout_no_wrap(sample, mono_font(12.5), Color32::WHITE)
+            .size()
+            .x
+    }) + TEXT_LINE_NUMBER_GAP
 }
 
 fn text_line_starts(galley: &egui::text::Galley) -> Vec<f32> {
@@ -13029,18 +13028,19 @@ fn draw_viewer(
                         sync_viewer_scroll(viewer, &output, ui.ctx());
                         return;
                     }
+                    let line_count = text.text.lines().count();
+                    let gutter_width = text_line_number_gutter_width(child.ctx(), line_count);
                     let wrap_width = viewer
                         .wrap_text
-                        .then(|| (content_rect.width() - 16.0).max(40.0));
+                        .then(|| (content_rect.width() - gutter_width - 16.0).max(40.0));
                     let width_matches = match (viewer.text_job_width, wrap_width) {
                         (None, None) => true,
                         (Some(previous), Some(current)) => (previous - current).abs() < 0.5,
                         _ => false,
                     };
                     if !empty && (viewer.text_galley.is_none() || !width_matches) {
-                        viewer.text_galley =
-                            numbered_text_layout(&text.text, p.accent, p.text, wrap_width)
-                                .map(|job| child.ctx().fonts_mut(|fonts| fonts.layout_job(job)));
+                        viewer.text_galley = text_layout(&text.text, p.text, wrap_width)
+                            .map(|job| child.ctx().fonts_mut(|fonts| fonts.layout_job(job)));
                         viewer.text_job_width = wrap_width;
                         viewer.text_line_starts = viewer
                             .text_galley
@@ -13050,6 +13050,7 @@ fn draw_viewer(
                         viewer.scroll_dirty = true;
                     }
                     let galley = viewer.text_galley.clone();
+                    let line_starts = &viewer.text_line_starts;
                     let mut scroll = if viewer.wrap_text {
                         ScrollArea::vertical()
                     } else {
@@ -13072,7 +13073,37 @@ fn draw_viewer(
                                     .color(p.text_muted),
                             );
                         } else if let Some(galley) = galley {
-                            ui.add(egui::Label::new(galley).extend());
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = 0.0;
+                                let (numbers_rect, _) = ui.allocate_exact_size(
+                                    Vec2::new(gutter_width, galley.size().y),
+                                    Sense::hover(),
+                                );
+                                let clip = ui.clip_rect();
+                                let first = line_starts.partition_point(|top| {
+                                    numbers_rect.top() + *top < clip.top() - 24.0
+                                });
+                                let end = line_starts.partition_point(|top| {
+                                    numbers_rect.top() + *top <= clip.bottom()
+                                });
+                                let number_font = mono_font(12.5);
+                                let painter = ui.painter();
+                                for (index, top) in
+                                    line_starts.iter().enumerate().take(end).skip(first)
+                                {
+                                    painter.text(
+                                        Pos2::new(
+                                            numbers_rect.right() - TEXT_LINE_NUMBER_GAP,
+                                            numbers_rect.top() + *top,
+                                        ),
+                                        Align2::RIGHT_TOP,
+                                        (index + 1).to_string(),
+                                        number_font.clone(),
+                                        p.accent,
+                                    );
+                                }
+                                ui.add(egui::Label::new(galley).extend());
+                            });
                         }
                     });
                     sync_viewer_scroll(viewer, &output, ui.ctx());
@@ -14935,23 +14966,24 @@ mod tests {
     }
 
     #[test]
-    fn viewer_line_numbers_use_a_distinct_color() {
-        let number_color = Color32::from_rgb(1, 255, 2);
+    fn text_layout_keeps_line_numbers_out_of_selectable_text() {
         let text_color = Color32::from_rgb(240, 240, 240);
-        assert!(numbered_text_layout("", number_color, text_color, None).is_none());
-        let job = numbered_text_layout("one\ntwo\n", number_color, text_color, None).unwrap();
-        assert_eq!(job.text, "1  one\n2  two");
+        assert!(text_layout("", text_color, None).is_none());
+        let job = text_layout("one\ntwo\n", text_color, None).unwrap();
+        assert_eq!(job.text, "one\ntwo");
         assert_eq!(job.wrap.max_width, f32::INFINITY);
         assert!(!job.wrap.break_anywhere);
-        let colors: Vec<_> = job.sections.iter().map(|s| s.format.color).collect();
-        assert_eq!(colors, [number_color, text_color, number_color, text_color]);
+        assert!(job
+            .sections
+            .iter()
+            .all(|section| section.format.color == text_color));
         let many = (1..=10)
             .map(|number| format!("line {number}"))
             .collect::<Vec<_>>()
             .join("\n");
-        let numbered = numbered_text_layout(&many, number_color, text_color, None).unwrap();
-        assert!(numbered.text.contains(" 1  line 1\n"));
-        assert!(numbered.text.contains("\n10  line 10"));
+        let plain = text_layout(&many, text_color, None).unwrap();
+        assert_eq!(plain.text, many);
+        assert!(!plain.text.contains(" 1  line 1\n"));
     }
 
     #[test]
@@ -14960,7 +14992,7 @@ mod tests {
         theme::install_fonts(&ctx);
         let color = Color32::WHITE;
         let text = format!("short\n{}\nlast", "longword ".repeat(30));
-        let job = numbered_text_layout(&text, color, color, Some(120.0)).unwrap();
+        let job = text_layout(&text, color, Some(120.0)).unwrap();
         assert_eq!(job.wrap.max_width, 120.0);
         assert!(job.wrap.break_anywhere);
         let galley = ctx.fonts_mut(|fonts| fonts.layout_job(job));
@@ -15014,11 +15046,135 @@ mod tests {
                 .any(|clipped| contains_wrapped_long_line(&clipped.shape)),
             "the long source line should be drawn as multiple wrapped rows"
         );
-        assert!(viewer
-            .text_galley
-            .as_ref()
-            .is_some_and(|galley| galley.rows.len() > 3));
+        let selectable = viewer.text_galley.as_ref().unwrap();
+        assert!(selectable.rows.len() > 3);
+        assert_eq!(
+            selectable.text(),
+            text,
+            "line numbers must not belong to the selectable body"
+        );
+        fn collect_text(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::epaint::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+                egui::epaint::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        collect_text(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut drawn = Vec::new();
+        for clipped in &output.shapes {
+            collect_text(&clipped.shape, &mut drawn);
+        }
+        for number in ["1", "2", "3"] {
+            assert!(
+                drawn.iter().any(|text| text == number),
+                "line number {number} should be drawn separately"
+            );
+        }
         output.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn text_viewer_selection_copy_excludes_line_numbers() {
+        fn find_body_shape(
+            shape: &egui::epaint::Shape,
+            text: &str,
+            found: &mut Option<(Pos2, Vec2)>,
+        ) {
+            match shape {
+                egui::epaint::Shape::Text(shape) if shape.galley.text() == text => {
+                    *found = Some((shape.pos, shape.galley.size()));
+                }
+                egui::epaint::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        find_body_shape(shape, text, found);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        fn run(
+            ctx: &egui::Context,
+            p: &Palette,
+            viewer: &mut ViewerState,
+            events: Vec<egui::Event>,
+        ) -> egui::FullOutput {
+            let mut action = None;
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0))),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(raw, |ui| {
+                draw_viewer(ui, p, viewer, &mut action, false);
+            })
+        }
+
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let p = Palette::new(ThemeName::Mint);
+        let text = "alpha beta\ngamma delta\nlast line";
+        let mut viewer = viewer_for_scroll_test(0.0, 0.0);
+        viewer.name = "select.txt".to_owned();
+        viewer.content = ViewerContent::Text(TextPreview {
+            text: text.to_owned(),
+            encoding: "UTF-8",
+            truncated: false,
+            size: text.len() as u64,
+            replaced: false,
+        });
+        let output = run(&ctx, &p, &mut viewer, Vec::new());
+        let mut body = None;
+        for clipped in &output.shapes {
+            find_body_shape(&clipped.shape, text, &mut body);
+        }
+        output.drop_without_applying_deltas();
+        let (body_pos, body_size) = body.expect("the selectable body text should be drawn");
+        let start = body_pos + Vec2::new(0.5, 4.0);
+        let end = body_pos + body_size - Vec2::new(0.5, 0.5);
+        run(
+            &ctx,
+            &p,
+            &mut viewer,
+            vec![
+                egui::Event::PointerMoved(start),
+                egui::Event::PointerButton {
+                    pos: start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        )
+        .drop_without_applying_deltas();
+        run(&ctx, &p, &mut viewer, vec![egui::Event::PointerMoved(end)])
+            .drop_without_applying_deltas();
+        run(
+            &ctx,
+            &p,
+            &mut viewer,
+            vec![egui::Event::PointerButton {
+                pos: end,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        )
+        .drop_without_applying_deltas();
+        let output = run(&ctx, &p, &mut viewer, vec![egui::Event::Copy]);
+        let copied = output.platform_output.commands.iter().find_map(|command| {
+            if let egui::OutputCommand::CopyText(text) = command {
+                Some(text.clone())
+            } else {
+                None
+            }
+        });
+        output.drop_without_applying_deltas();
+        assert_eq!(copied.as_deref(), Some(text));
     }
 
     #[test]
