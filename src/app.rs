@@ -541,10 +541,10 @@ struct ViewerState {
     request_id: u64,
     content: ViewerContent,
     search: Box<ViewerSearch>,
-    /// Text content with colored line numbers, prepared when the preview arrives.
-    text_job: Option<Arc<egui::text::LayoutJob>>,
+    /// Text content with colored line numbers, laid out for the current width.
+    text_galley: Option<Arc<egui::text::Galley>>,
     wrap_text: bool,
-    /// `None` when `text_job` is the unwrapped layout; otherwise the width
+    /// `None` when `text_galley` is the unwrapped layout; otherwise the width
     /// used to build a wrapped layout.
     text_job_width: Option<f32>,
     /// Top y-offset of each source line in the current text layout.
@@ -3695,7 +3695,7 @@ impl SpearmintApp {
             request_id,
             content: ViewerContent::Loading,
             search: Box::new(ViewerSearch::default()),
-            text_job: None,
+            text_galley: None,
             wrap_text: false,
             text_job_width: None,
             text_line_starts: Vec::new(),
@@ -3919,9 +3919,13 @@ impl SpearmintApp {
             Err(err) => ViewerContent::Failed(err),
         };
         viewer.content = content;
-        viewer.text_job = text_job.map(Arc::new);
+        viewer.text_galley = text_job.map(|job| ctx.fonts_mut(|fonts| fonts.layout_job(job)));
         viewer.text_job_width = None;
-        viewer.text_line_starts.clear();
+        viewer.text_line_starts = viewer
+            .text_galley
+            .as_ref()
+            .map(|galley| text_line_starts(galley))
+            .unwrap_or_default();
         viewer.scroll_x = 0.0;
         viewer.scroll_y = 0.0;
         viewer.max_scroll_x = 0.0;
@@ -7002,7 +7006,7 @@ impl SpearmintApp {
             && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::W))
         {
             viewer.wrap_text = !viewer.wrap_text;
-            viewer.text_job = None;
+            viewer.text_galley = None;
             viewer.text_job_width = None;
             viewer.text_line_starts.clear();
             viewer.scroll_x = 0.0;
@@ -12918,24 +12922,19 @@ fn draw_viewer(
                         (Some(previous), Some(current)) => (previous - current).abs() < 0.5,
                         _ => false,
                     };
-                    if !empty && (viewer.text_job.is_none() || !width_matches) {
-                        viewer.text_job =
+                    if !empty && (viewer.text_galley.is_none() || !width_matches) {
+                        viewer.text_galley =
                             numbered_text_layout(&text.text, p.accent, p.text, wrap_width)
-                                .map(Arc::new);
+                                .map(|job| child.ctx().fonts_mut(|fonts| fonts.layout_job(job)));
                         viewer.text_job_width = wrap_width;
                         viewer.text_line_starts = viewer
-                            .text_job
+                            .text_galley
                             .as_ref()
-                            .map(|job| {
-                                let galley = child
-                                    .ctx()
-                                    .fonts_mut(|fonts| fonts.layout_job((**job).clone()));
-                                text_line_starts(&galley)
-                            })
+                            .map(|galley| text_line_starts(galley))
                             .unwrap_or_default();
                         viewer.scroll_dirty = true;
                     }
-                    let job = viewer.text_job.clone();
+                    let galley = viewer.text_galley.clone();
                     let mut scroll = if viewer.wrap_text {
                         ScrollArea::vertical()
                     } else {
@@ -12957,8 +12956,8 @@ fn draw_viewer(
                                     .font(body_font(12.0))
                                     .color(p.text_muted),
                             );
-                        } else if let Some(job) = job {
-                            ui.add(egui::Label::new(job).extend());
+                        } else if let Some(galley) = galley {
+                            ui.add(egui::Label::new(galley).extend());
                         }
                     });
                     sync_viewer_scroll(viewer, &output, ui.ctx());
@@ -14833,6 +14832,54 @@ mod tests {
     }
 
     #[test]
+    fn text_viewer_draws_the_wrapped_galley() {
+        fn contains_wrapped_long_line(shape: &egui::epaint::Shape) -> bool {
+            match shape {
+                egui::epaint::Shape::Text(text) => {
+                    text.galley.text().contains("longword") && text.galley.rows.len() > 3
+                }
+                egui::epaint::Shape::Vec(shapes) => shapes.iter().any(contains_wrapped_long_line),
+                _ => false,
+            }
+        }
+
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let p = Palette::new(ThemeName::Mint);
+        let text = format!("short\n{}\nlast", "longword ".repeat(60));
+        let mut viewer = viewer_for_scroll_test(0.0, 0.0);
+        viewer.name = "wrapped.txt".to_owned();
+        viewer.content = ViewerContent::Text(TextPreview {
+            text: text.clone(),
+            encoding: "UTF-8",
+            truncated: false,
+            size: text.len() as u64,
+            replaced: false,
+        });
+        viewer.wrap_text = true;
+        let mut action = None;
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0))),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(raw, |ui| {
+            draw_viewer(ui, &p, &mut viewer, &mut action, false);
+        });
+        assert!(
+            output
+                .shapes
+                .iter()
+                .any(|clipped| contains_wrapped_long_line(&clipped.shape)),
+            "the long source line should be drawn as multiple wrapped rows"
+        );
+        assert!(viewer
+            .text_galley
+            .as_ref()
+            .is_some_and(|galley| galley.rows.len() > 3));
+        output.drop_without_applying_deltas();
+    }
+
+    #[test]
     fn sort_modal_selection_direction_and_spec() {
         let mut sort = SortModal {
             side: Side::Left,
@@ -14972,7 +15019,7 @@ mod tests {
             request_id: 0,
             content: ViewerContent::Loading,
             search: Box::new(ViewerSearch::default()),
-            text_job: None,
+            text_galley: None,
             wrap_text: false,
             text_job_width: None,
             text_line_starts: Vec::new(),
