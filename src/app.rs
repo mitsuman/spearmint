@@ -543,6 +543,12 @@ struct ViewerState {
     search: Box<ViewerSearch>,
     /// Text content with colored line numbers, prepared when the preview arrives.
     text_job: Option<Arc<egui::text::LayoutJob>>,
+    wrap_text: bool,
+    /// `None` when `text_job` is the unwrapped layout; otherwise the width
+    /// used to build a wrapped layout.
+    text_job_width: Option<f32>,
+    /// Top y-offset of each source line in the current text layout.
+    text_line_starts: Vec<f32>,
     exif_open: bool,
     scroll_x: f32,
     scroll_y: f32,
@@ -3689,6 +3695,9 @@ impl SpearmintApp {
             content: ViewerContent::Loading,
             search: Box::new(ViewerSearch::default()),
             text_job: None,
+            wrap_text: false,
+            text_job_width: None,
+            text_line_starts: Vec::new(),
             exif_open: false,
             scroll_x: 0.0,
             scroll_y: 0.0,
@@ -3872,7 +3881,7 @@ impl SpearmintApp {
         let mut start_video = false;
         let content = match result {
             Ok(Preview::Text(text)) => {
-                text_job = numbered_text_layout(&text.text, palette.accent, palette.text);
+                text_job = numbered_text_layout(&text.text, palette.accent, palette.text, None);
                 ViewerContent::Text(text)
             }
             Ok(Preview::Binary(binary)) => ViewerContent::Binary(ViewerBinary::new(binary)),
@@ -3910,6 +3919,8 @@ impl SpearmintApp {
         };
         viewer.content = content;
         viewer.text_job = text_job.map(Arc::new);
+        viewer.text_job_width = None;
+        viewer.text_line_starts.clear();
         viewer.scroll_x = 0.0;
         viewer.scroll_y = 0.0;
         viewer.max_scroll_x = 0.0;
@@ -6981,6 +6992,18 @@ impl SpearmintApp {
         }
 
         if matches!(viewer.content, ViewerContent::Video(_)) {
+            return false;
+        }
+
+        if matches!(viewer.content, ViewerContent::Text(_))
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::W))
+        {
+            viewer.wrap_text = !viewer.wrap_text;
+            viewer.text_job = None;
+            viewer.text_job_width = None;
+            viewer.text_line_starts.clear();
+            viewer.scroll_x = 0.0;
+            viewer.scroll_dirty = true;
             return false;
         }
 
@@ -10438,6 +10461,7 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 12] = [
                 "閉じる（検索バー表示中は Esc で検索を閉じる）",
             ),
             ("/", "検索バーを開く（テキスト / バイナリ）"),
+            ("W", "テキストの折り返し表示を切り替える"),
             ("F", "全画面表示の切替（ファイル名などを隠す）"),
             ("Enter / Shift+Enter", "検索バー内: 次へ / 前へ"),
             (
@@ -12235,6 +12259,15 @@ fn find_text_matches(text: &str, query: &str) -> Vec<TextSearchMatch> {
     matches
 }
 
+fn text_line_at_offset(line_starts: &[f32], offset: f32) -> usize {
+    if line_starts.is_empty() {
+        return 0;
+    }
+    line_starts
+        .partition_point(|start| *start <= offset + 0.5)
+        .saturating_sub(1)
+}
+
 fn apply_text_search(viewer: &mut ViewerState, forward: bool, line_height: f32) {
     let query = viewer.search.query.clone();
     if query.is_empty() {
@@ -12245,7 +12278,11 @@ fn apply_text_search(viewer: &mut ViewerState, forward: bool, line_height: f32) 
         viewer.search.error = true;
         return;
     }
-    let current_line = (viewer.scroll_y / line_height).floor().max(0.0) as usize;
+    let current_line = if viewer.wrap_text && !viewer.text_line_starts.is_empty() {
+        text_line_at_offset(&viewer.text_line_starts, viewer.scroll_y)
+    } else {
+        (viewer.scroll_y / line_height).floor().max(0.0) as usize
+    };
     if viewer.search.text_query != query {
         let matches = match &viewer.content {
             ViewerContent::Text(text) => find_text_matches(&text.text, &query),
@@ -12286,7 +12323,11 @@ fn apply_text_search(viewer: &mut ViewerState, forward: bool, line_height: f32) 
     viewer.search.text_current = Some(index);
     let line = viewer.search.text_matches[index].line;
     viewer.scroll_x = 0.0;
-    viewer.scroll_y = line.saturating_sub(1) as f32 * line_height;
+    viewer.scroll_y = if viewer.wrap_text && !viewer.text_line_starts.is_empty() {
+        (viewer.text_line_starts.get(line).copied().unwrap_or(0.0) - line_height).max(0.0)
+    } else {
+        line.saturating_sub(1) as f32 * line_height
+    };
     viewer.scroll_to_bottom = false;
     viewer.scroll_dirty = true;
     viewer.search.status = Some(format!("{} / {} 件", index + 1, len));
@@ -12297,6 +12338,7 @@ fn numbered_text_layout(
     text: &str,
     number_color: Color32,
     text_color: Color32,
+    wrap_width: Option<f32>,
 ) -> Option<egui::text::LayoutJob> {
     let lines: Vec<&str> = text.lines().collect();
     if lines.is_empty() {
@@ -12315,7 +12357,8 @@ fn numbered_text_layout(
         ..Default::default()
     };
     let mut job = egui::text::LayoutJob::default();
-    job.wrap.max_width = f32::INFINITY;
+    job.wrap.max_width = wrap_width.unwrap_or(f32::INFINITY);
+    job.wrap.break_anywhere = wrap_width.is_some();
     for (index, line) in lines.iter().enumerate() {
         if index > 0 {
             job.append("\n", 0.0, text_format.clone());
@@ -12328,6 +12371,18 @@ fn numbered_text_layout(
         job.append(line, 0.0, text_format.clone());
     }
     Some(job)
+}
+
+fn text_line_starts(galley: &egui::text::Galley) -> Vec<f32> {
+    let mut starts = Vec::new();
+    let mut starts_line = true;
+    for row in &galley.rows {
+        if starts_line {
+            starts.push(row.pos.y);
+        }
+        starts_line = row.ends_with_newline;
+    }
+    starts
 }
 
 fn hex_dump_at(out: &mut String, bytes: &[u8], base: u64) {
@@ -12667,6 +12722,9 @@ fn draw_viewer(
             if text.replaced {
                 meta.push_str(" ・ 置換文字あり");
             }
+            if viewer.wrap_text {
+                meta.push_str(" ・ 折り返し");
+            }
             meta
         }
         ViewerContent::Binary(binary) => {
@@ -12851,11 +12909,40 @@ fn draw_viewer(
                 }
                 ViewerContent::Text(text) => {
                     let empty = text.text.is_empty();
+                    let wrap_width = viewer
+                        .wrap_text
+                        .then(|| (content_rect.width() - 16.0).max(40.0));
+                    let width_matches = match (viewer.text_job_width, wrap_width) {
+                        (None, None) => true,
+                        (Some(previous), Some(current)) => (previous - current).abs() < 0.5,
+                        _ => false,
+                    };
+                    if !empty && (viewer.text_job.is_none() || !width_matches) {
+                        viewer.text_job =
+                            numbered_text_layout(&text.text, p.accent, p.text, wrap_width)
+                                .map(Arc::new);
+                        viewer.text_job_width = wrap_width;
+                        viewer.text_line_starts = viewer
+                            .text_job
+                            .as_ref()
+                            .map(|job| {
+                                let galley = child
+                                    .ctx()
+                                    .fonts_mut(|fonts| fonts.layout_job((**job).clone()));
+                                text_line_starts(&galley)
+                            })
+                            .unwrap_or_default();
+                        viewer.scroll_dirty = true;
+                    }
                     let job = viewer.text_job.clone();
-                    let mut scroll = ScrollArea::both()
-                        .id_salt("viewer-text-scroll")
-                        .auto_shrink([false, false])
-                        .max_height(view_h);
+                    let mut scroll = if viewer.wrap_text {
+                        ScrollArea::vertical()
+                    } else {
+                        ScrollArea::both()
+                    }
+                    .id_salt("viewer-text-scroll")
+                    .auto_shrink([false, false])
+                    .max_height(view_h);
                     let dirty = viewer.scroll_dirty;
                     if dirty {
                         scroll = scroll
@@ -13043,9 +13130,10 @@ fn draw_viewer(
             ViewerContent::Loading | ViewerContent::Failed(_) => {
                 "F: 全画面 ・ Enter / V / Q / Esc: 閉じる".to_owned()
             }
-            ViewerContent::Text(_) => {
-                "/: 検索 ・ F: 全画面 ・ HJKL / 矢印: スクロール ・ PgUp/PgDn ・ Home/End ・ Enter / V / Q / Esc: 閉じる".to_owned()
-            }
+            ViewerContent::Text(_) => format!(
+                "W: 折り返し {} ・ /: 検索 ・ F: 全画面 ・ HJKL / 矢印: スクロール ・ PgUp/PgDn ・ Home/End ・ Enter / V / Q / Esc: 閉じる",
+                if viewer.wrap_text { "ON" } else { "OFF" }
+            ),
             ViewerContent::Binary(_) => {
                 "/: 検索 ・ F: 全画面 ・ ↑↓ / J K: 1 行 ・ PgUp/PgDn ・ Home/End ・ Enter / V / Q / Esc: 閉じる".to_owned()
             }
@@ -14706,18 +14794,39 @@ mod tests {
     fn viewer_line_numbers_use_a_distinct_color() {
         let number_color = Color32::from_rgb(1, 255, 2);
         let text_color = Color32::from_rgb(240, 240, 240);
-        assert!(numbered_text_layout("", number_color, text_color).is_none());
-        let job = numbered_text_layout("one\ntwo\n", number_color, text_color).unwrap();
+        assert!(numbered_text_layout("", number_color, text_color, None).is_none());
+        let job = numbered_text_layout("one\ntwo\n", number_color, text_color, None).unwrap();
         assert_eq!(job.text, "1  one\n2  two");
+        assert_eq!(job.wrap.max_width, f32::INFINITY);
+        assert!(!job.wrap.break_anywhere);
         let colors: Vec<_> = job.sections.iter().map(|s| s.format.color).collect();
         assert_eq!(colors, [number_color, text_color, number_color, text_color]);
         let many = (1..=10)
             .map(|number| format!("line {number}"))
             .collect::<Vec<_>>()
             .join("\n");
-        let numbered = numbered_text_layout(&many, number_color, text_color).unwrap();
+        let numbered = numbered_text_layout(&many, number_color, text_color, None).unwrap();
         assert!(numbered.text.contains(" 1  line 1\n"));
         assert!(numbered.text.contains("\n10  line 10"));
+    }
+
+    #[test]
+    fn wrapped_text_layout_maps_source_lines_after_soft_wrap() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let color = Color32::WHITE;
+        let text = format!("short\n{}\nlast", "longword ".repeat(30));
+        let job = numbered_text_layout(&text, color, color, Some(120.0)).unwrap();
+        assert_eq!(job.wrap.max_width, 120.0);
+        assert!(job.wrap.break_anywhere);
+        let galley = ctx.fonts_mut(|fonts| fonts.layout_job(job));
+        assert!(galley.rows.len() > 3, "the long line should soft-wrap");
+        let starts = text_line_starts(&galley);
+        assert_eq!(starts.len(), 3);
+        assert!(starts.windows(2).all(|pair| pair[1] > pair[0]));
+        assert_eq!(text_line_at_offset(&starts, 0.0), 0);
+        assert_eq!(text_line_at_offset(&starts, starts[1]), 1);
+        assert_eq!(text_line_at_offset(&starts, starts[2]), 2);
     }
 
     #[test]
@@ -14861,6 +14970,9 @@ mod tests {
             content: ViewerContent::Loading,
             search: Box::new(ViewerSearch::default()),
             text_job: None,
+            wrap_text: false,
+            text_job_width: None,
+            text_line_starts: Vec::new(),
             exif_open: false,
             scroll_x: 0.0,
             scroll_y: 0.0,
