@@ -2735,7 +2735,7 @@ dependencies = [
 
 [[package]]
 name = "spearmint"
-version = "0.3.47"
+version = "0.3.48"
 dependencies = [
  "base64",
  "chrono",

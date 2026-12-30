@@ -2593,6 +2593,7 @@ impl SpearmintApp {
     fn toggle_key_hints(&mut self) {
         self.show_key_hints = !self.show_key_hints;
         self.save_settings();
+        self.ctx.request_repaint();
     }
 
     fn set_filer_font_size(&mut self, size: FilerFontSize) {
@@ -5692,19 +5693,21 @@ fn fkey_width(ui: &Ui, key: &str, label: &str, compact: bool) -> f32 {
         + style.pad * 2.0
 }
 
-fn fnbar_width(ui: &Ui, compact: bool, show_hints: bool) -> f32 {
-    let mut count = FunctionKey::ALL.len();
-    let mut width: f32 = FunctionKey::ALL
+fn fnbar_visible(fullscreen: bool, show_key_hints: bool) -> bool {
+    !fullscreen && show_key_hints
+}
+
+fn fnbar_width(ui: &Ui, compact: bool) -> f32 {
+    let count = FunctionKey::ALL.len() + FNBAR_HINTS.len();
+    let width: f32 = FunctionKey::ALL
         .iter()
         .map(|(_, key, label)| fkey_width(ui, key, label, compact))
+        .chain(
+            FNBAR_HINTS
+                .iter()
+                .map(|(key, label, _)| fkey_width(ui, key, label, compact)),
+        )
         .sum();
-    if show_hints {
-        count += FNBAR_HINTS.len();
-        width += FNBAR_HINTS
-            .iter()
-            .map(|(key, label, _)| fkey_width(ui, key, label, compact))
-            .sum::<f32>();
-    }
     width + count.saturating_sub(1) as f32 * fkey_spacing(compact)
 }
 
@@ -6182,7 +6185,7 @@ impl eframe::App for SpearmintApp {
                 });
         }
 
-        let fn_action = if filer_fullscreen {
+        let fn_action = if !fnbar_visible(filer_fullscreen, self.show_key_hints) {
             None
         } else {
             egui::Panel::bottom("spearmint-fnbar")
@@ -7608,7 +7611,7 @@ impl SpearmintApp {
 
     fn draw_fnbar(&self, ui: &mut Ui, p: &Palette) -> Option<FnbarAction> {
         let mut clicked = None;
-        let compact = fnbar_width(ui, false, self.show_key_hints) > ui.available_width();
+        let compact = fnbar_width(ui, false) > ui.available_width();
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = fkey_spacing(compact);
             for (function, key, label) in FunctionKey::ALL {
@@ -7621,11 +7624,9 @@ impl SpearmintApp {
                     clicked = Some(FnbarAction::Function(function));
                 }
             }
-            if self.show_key_hints {
-                for (key, label, action) in FNBAR_HINTS {
-                    if fkey_button(ui, key, label, p, compact).clicked() {
-                        clicked = Some(action);
-                    }
+            for (key, label, action) in FNBAR_HINTS {
+                if fkey_button(ui, key, label, p, compact).clicked() {
+                    clicked = Some(action);
                 }
             }
         });
@@ -13908,21 +13909,23 @@ mod tests {
         theme::install_fonts(&ctx);
         let mut widths = None;
         let output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            widths = Some((
-                fnbar_width(ui, false, true),
-                fnbar_width(ui, true, true),
-                fnbar_width(ui, false, false),
-            ));
+            widths = Some((fnbar_width(ui, false), fnbar_width(ui, true)));
         });
         output.drop_without_applying_deltas();
-        let (normal, compact, without_hints) = widths.unwrap();
+        let (normal, compact) = widths.unwrap();
         assert!(normal <= 1200.0, "default-width row overflowed: {normal}");
         assert!(
             normal > 940.0,
             "test must exercise the compact layout: {normal}"
         );
         assert!(compact <= 940.0, "minimum-width row overflowed: {compact}");
-        assert!(without_hints <= 940.0);
+    }
+
+    #[test]
+    fn key_hint_setting_hides_the_entire_bottom_strip() {
+        assert!(fnbar_visible(false, true));
+        assert!(!fnbar_visible(false, false));
+        assert!(!fnbar_visible(true, true));
     }
 
     #[test]
