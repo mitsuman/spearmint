@@ -565,6 +565,8 @@ struct ViewerState {
     fit: bool,
     zoom: f32,
     fit_scale: f32,
+    /// Clockwise quarter turns applied to the current image in the viewer.
+    image_rotation: u8,
     view_height: f32,
 }
 
@@ -634,6 +636,33 @@ impl ViewerState {
             self.scroll_y = 0.0;
         } else {
             self.zoom = (self.zoom / 1.25).clamp(0.05, 16.0);
+        }
+        self.scroll_dirty = true;
+    }
+
+    fn rotate_image(&mut self, clockwise: bool) {
+        let (width, height) = match &self.content {
+            ViewerContent::Image(image) => (image.width as f32, image.height as f32),
+            _ => return,
+        };
+        let old_size = oriented_image_size(width, height, self.image_rotation);
+        let view_width = (old_size.x * self.zoom - self.max_scroll_x).max(0.0);
+        let view_height = (old_size.y * self.zoom - self.max_scroll_y).max(0.0);
+        self.image_rotation = if clockwise {
+            (self.image_rotation + 1) % 4
+        } else {
+            (self.image_rotation + 3) % 4
+        };
+        self.fit_scale = 0.0;
+        if self.fit {
+            self.scroll_x = 0.0;
+            self.scroll_y = 0.0;
+        } else {
+            let new_size = oriented_image_size(width, height, self.image_rotation);
+            self.max_scroll_x = (new_size.x * self.zoom - view_width).max(0.0);
+            self.max_scroll_y = (new_size.y * self.zoom - view_height).max(0.0);
+            self.scroll_x = self.max_scroll_x * 0.5;
+            self.scroll_y = self.max_scroll_y * 0.5;
         }
         self.scroll_dirty = true;
     }
@@ -3852,6 +3881,7 @@ impl SpearmintApp {
             fit: true,
             zoom: 1.0,
             fit_scale: 0.0,
+            image_rotation: 0,
             view_height: 0.0,
         };
         self.open_modal(Modal::Viewer(viewer));
@@ -4080,6 +4110,7 @@ impl SpearmintApp {
         viewer.fit = true;
         viewer.zoom = 1.0;
         viewer.fit_scale = 0.0;
+        viewer.image_rotation = 0;
         self.ctx.request_repaint();
         if start_video {
             self.start_viewer_video(request_id);
@@ -7121,6 +7152,16 @@ impl SpearmintApp {
         let mut moved = false;
 
         if image {
+            let rotate_ccw = ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::R));
+            let rotate_cw = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::R));
+            if rotate_ccw {
+                viewer.rotate_image(false);
+                return false;
+            }
+            if rotate_cw {
+                viewer.rotate_image(true);
+                return false;
+            }
             let zoom_in = ctx.input_mut(|i| {
                 i.consume_key(Modifiers::NONE, Key::Plus)
                     || i.consume_key(Modifiers::NONE, Key::Equals)
@@ -10697,6 +10738,7 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 12] = [
             ("G / Shift+G", "先頭 / 末尾へ"),
             ("+ / -", "画像を拡大・縮小"),
             ("[ / ]", "画像をフィット / 100% 表示"),
+            ("R / Shift+R", "画像を右 / 左に 90° 回転（表示のみ）"),
             (
                 "I",
                 "画像の EXIF 情報を表示 / 非表示（Esc で閉じる）",
@@ -12948,6 +12990,60 @@ fn draw_exif_panel(ui: &mut Ui, p: &Palette, exif: &ImageExif, max_height: f32) 
         });
 }
 
+fn oriented_image_size(width: f32, height: f32, rotation: u8) -> Vec2 {
+    if rotation.is_multiple_of(2) {
+        Vec2::new(width, height)
+    } else {
+        Vec2::new(height, width)
+    }
+}
+
+/// Source-image UV coordinates for the visual top-left, top-right,
+/// bottom-right and bottom-left corners after clockwise quarter turns.
+fn image_rotation_uvs(rotation: u8) -> [Pos2; 4] {
+    let uv = |x: f32, y: f32| Pos2::new(x, y);
+    match rotation % 4 {
+        0 => [uv(0.0, 0.0), uv(1.0, 0.0), uv(1.0, 1.0), uv(0.0, 1.0)],
+        1 => [uv(0.0, 1.0), uv(0.0, 0.0), uv(1.0, 0.0), uv(1.0, 1.0)],
+        2 => [uv(1.0, 1.0), uv(1.0, 0.0), uv(0.0, 0.0), uv(0.0, 1.0)],
+        _ => [uv(1.0, 0.0), uv(1.0, 1.0), uv(0.0, 1.0), uv(0.0, 0.0)],
+    }
+}
+
+fn draw_rotated_texture(
+    painter: &egui::Painter,
+    texture_id: egui::TextureId,
+    rect: Rect,
+    rotation: u8,
+) {
+    let rotation = rotation % 4;
+    if rotation == 0 {
+        painter.image(
+            texture_id,
+            rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+        return;
+    }
+    let corners = [
+        rect.left_top(),
+        rect.right_top(),
+        rect.right_bottom(),
+        rect.left_bottom(),
+    ];
+    let mut mesh = egui::Mesh::with_texture(texture_id);
+    for (pos, uv) in corners.into_iter().zip(image_rotation_uvs(rotation)) {
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos,
+            uv,
+            color: Color32::WHITE,
+        });
+    }
+    mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+    painter.add(egui::Shape::mesh(mesh));
+}
+
 fn draw_viewer(
     ui: &mut Ui,
     p: &Palette,
@@ -12987,13 +13083,22 @@ fn draw_viewer(
             }
             meta
         }
-        ViewerContent::Image(image) => format!(
-            "{} ・ {} × {} ・ {}",
-            image.format,
-            image.width,
-            image.height,
-            format_size(image.file_size)
-        ),
+        ViewerContent::Image(image) => {
+            let mut meta = format!(
+                "{} ・ {} × {} ・ {}",
+                image.format,
+                image.width,
+                image.height,
+                format_size(image.file_size)
+            );
+            if !viewer.image_rotation.is_multiple_of(4) {
+                meta.push_str(&format!(
+                    " ・ 回転 {}°",
+                    (viewer.image_rotation % 4) as u16 * 90
+                ));
+            }
+            meta
+        }
         ViewerContent::Video(video) => format!(
             "{} ・ {} × {} ・ {}",
             video.info.format,
@@ -13313,29 +13418,20 @@ fn draw_viewer(
                     }
                 }
                 ViewerContent::Image(image) => {
+                    let rotation = viewer.image_rotation % 4;
+                    let oriented =
+                        oriented_image_size(image.width as f32, image.height as f32, rotation);
                     if viewer.fit {
-                        let image_w = image.width as f32;
-                        let image_h = image.height as f32;
-                        let scale = (content_rect.width() / image_w)
-                            .min(content_rect.height() / image_h)
+                        let scale = (content_rect.width() / oriented.x)
+                            .min(content_rect.height() / oriented.y)
                             .max(0.01);
                         viewer.fit_scale = scale;
-                        let target = Rect::from_center_size(
-                            content_rect.center(),
-                            Vec2::new(image_w * scale, image_h * scale),
-                        );
-                        child.painter().image(
-                            image.texture.id(),
-                            target,
-                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                            Color32::WHITE,
-                        );
+                        let target =
+                            Rect::from_center_size(content_rect.center(), oriented * scale);
+                        draw_rotated_texture(child.painter(), image.texture.id(), target, rotation);
                         viewer.scroll_dirty = false;
                     } else {
-                        let size = Vec2::new(
-                            image.width as f32 * viewer.zoom,
-                            image.height as f32 * viewer.zoom,
-                        );
+                        let size = oriented * viewer.zoom;
                         let texture_id = image.texture.id();
                         let mut scroll = ScrollArea::both()
                             .id_salt("viewer-image-pan")
@@ -13347,9 +13443,8 @@ fn draw_viewer(
                                 .vertical_scroll_offset(viewer.scroll_y);
                         }
                         let output = scroll.show(&mut child, |ui| {
-                            ui.add(egui::Image::new(egui::load::SizedTexture::new(
-                                texture_id, size,
-                            )));
+                            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+                            draw_rotated_texture(ui.painter(), texture_id, rect, rotation);
                         });
                         sync_viewer_scroll(viewer, &output, ui.ctx());
                     }
@@ -13456,7 +13551,7 @@ fn draw_viewer(
                 "/: 検索 ・ F: 全画面 ・ ↑↓ / J K: 1 行 ・ PgUp/PgDn ・ Home/End ・ Enter / V / Q / Esc: 閉じる".to_owned()
             }
             ViewerContent::Image(_) => {
-                "↑↓: 前後の画像 ・ HJKL / ←→: 移動 ・ +/-: ズーム ・ [ ]: Fit / 100% ・ I: EXIF ・ F: 全画面 ・ Enter / V / Q / Esc: 閉じる".to_owned()
+                "↑↓: 前後の画像 ・ HJKL / ←→: 移動 ・ +/-: ズーム ・ R / Shift+R: 回転 ・ [ ]: Fit / 100% ・ I: EXIF ・ F: 全画面 ・ Enter / V / Q / Esc: 閉じる".to_owned()
             }
             ViewerContent::Video(video) => {
                 let toggle = if video.finished {
@@ -13528,6 +13623,23 @@ fn draw_viewer(
                 .clicked()
                 {
                     viewer.exif_open = !viewer.exif_open;
+                }
+                if button(
+                    ui,
+                    "回転",
+                    &btn_font,
+                    BtnKind::Normal,
+                    !viewer.image_rotation.is_multiple_of(4),
+                    true,
+                    28.0,
+                    8.0,
+                    56.0,
+                    p,
+                )
+                .on_hover_text("右に 90° 回転 (R) ・ Shift+R で左に 90°")
+                .clicked()
+                {
+                    viewer.rotate_image(true);
                 }
                 if button(
                     ui,
@@ -15773,6 +15885,7 @@ mod tests {
             fit: false,
             zoom: 1.0,
             fit_scale: 0.0,
+            image_rotation: 0,
             view_height: 400.0,
         }
     }
@@ -15843,6 +15956,181 @@ mod tests {
         assert!(!viewer.fit);
         assert_eq!(viewer.zoom, 2.0);
         assert_eq!((viewer.scroll_x, viewer.scroll_y), (12.0, 34.0));
+    }
+
+    #[test]
+    fn image_rotation_uvs_map_clockwise_turns() {
+        assert_eq!(
+            image_rotation_uvs(0),
+            [
+                Pos2::new(0.0, 0.0),
+                Pos2::new(1.0, 0.0),
+                Pos2::new(1.0, 1.0),
+                Pos2::new(0.0, 1.0),
+            ]
+        );
+        assert_eq!(
+            image_rotation_uvs(1),
+            [
+                Pos2::new(0.0, 1.0),
+                Pos2::new(0.0, 0.0),
+                Pos2::new(1.0, 0.0),
+                Pos2::new(1.0, 1.0),
+            ]
+        );
+        assert_eq!(image_rotation_uvs(4), image_rotation_uvs(0));
+        assert_eq!(image_rotation_uvs(5), image_rotation_uvs(1));
+        assert_eq!(
+            oriented_image_size(200.0, 100.0, 0),
+            Vec2::new(200.0, 100.0)
+        );
+        assert_eq!(
+            oriented_image_size(200.0, 100.0, 1),
+            Vec2::new(100.0, 200.0)
+        );
+        assert_eq!(
+            oriented_image_size(200.0, 100.0, 2),
+            Vec2::new(200.0, 100.0)
+        );
+        assert_eq!(
+            oriented_image_size(200.0, 100.0, 3),
+            Vec2::new(100.0, 200.0)
+        );
+    }
+
+    #[test]
+    fn image_rotation_cycles_and_centers_the_zoomed_view() {
+        let ctx = egui::Context::default();
+        let texture = ctx.load_texture(
+            "viewer-rotation-texture",
+            egui::ColorImage::from_rgba_unmultiplied([1, 1], &[255, 0, 0, 255]),
+            egui::TextureOptions::LINEAR,
+        );
+        let mut viewer = viewer_for_scroll_test(0.0, 0.0);
+        viewer.content = ViewerContent::Image(ViewerImage {
+            texture,
+            width: 200,
+            height: 100,
+            file_size: 1234,
+            format: "PNG".to_owned(),
+            exif: ImageExif::default(),
+        });
+        viewer.fit = true;
+        viewer.rotate_image(true);
+        assert_eq!(viewer.image_rotation, 1);
+        assert!(viewer.fit);
+        assert_eq!(viewer.fit_scale, 0.0);
+        for _ in 0..3 {
+            viewer.rotate_image(true);
+        }
+        assert_eq!(viewer.image_rotation, 0);
+        viewer.rotate_image(false);
+        assert_eq!(viewer.image_rotation, 3);
+        viewer.image_rotation = 0;
+        viewer.fit = false;
+        viewer.zoom = 1.0;
+        viewer.max_scroll_x = 100.0;
+        viewer.max_scroll_y = 0.0;
+        viewer.scroll_x = 0.0;
+        viewer.scroll_y = 0.0;
+        viewer.rotate_image(true);
+        assert_eq!(viewer.zoom, 1.0);
+        assert_eq!(viewer.image_rotation, 1);
+        assert_eq!(viewer.max_scroll_x, 0.0);
+        assert_eq!(viewer.max_scroll_y, 100.0);
+        assert_eq!(viewer.scroll_x, 0.0);
+        assert_eq!(viewer.scroll_y, 50.0);
+    }
+
+    #[test]
+    fn image_viewer_draws_the_rotated_texture_with_swapped_bounds() {
+        fn find_texture_mesh(
+            shape: &egui::epaint::Shape,
+            id: egui::TextureId,
+        ) -> Option<&egui::Mesh> {
+            match shape {
+                egui::epaint::Shape::Mesh(mesh) if mesh.texture_id == id => Some(mesh),
+                egui::epaint::Shape::Vec(shapes) => {
+                    shapes.iter().find_map(|shape| find_texture_mesh(shape, id))
+                }
+                _ => None,
+            }
+        }
+
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let p = Palette::new(ThemeName::Mint);
+        let texture = ctx.load_texture(
+            "viewer-rotated-image",
+            egui::ColorImage::from_rgba_unmultiplied([2, 1], &[255, 0, 0, 255, 0, 255, 0, 255]),
+            egui::TextureOptions::LINEAR,
+        );
+        let texture_id = texture.id();
+        let mut viewer = viewer_for_scroll_test(0.0, 0.0);
+        viewer.name = "rotated.png".to_owned();
+        viewer.content = ViewerContent::Image(ViewerImage {
+            texture,
+            width: 200,
+            height: 100,
+            file_size: 1234,
+            format: "PNG".to_owned(),
+            exif: ImageExif::default(),
+        });
+        viewer.fit = true;
+        viewer.image_rotation = 1;
+        let mut action = None;
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0))),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(raw, |ui| {
+            draw_viewer(ui, &p, &mut viewer, &mut action, false);
+        });
+        let mesh = output
+            .shapes
+            .iter()
+            .find_map(|clipped| find_texture_mesh(&clipped.shape, texture_id))
+            .expect("the rotated image texture should be drawn");
+        let min_x = mesh
+            .vertices
+            .iter()
+            .map(|vertex| vertex.pos.x)
+            .fold(f32::INFINITY, f32::min);
+        let max_x = mesh
+            .vertices
+            .iter()
+            .map(|vertex| vertex.pos.x)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let min_y = mesh
+            .vertices
+            .iter()
+            .map(|vertex| vertex.pos.y)
+            .fold(f32::INFINITY, f32::min);
+        let max_y = mesh
+            .vertices
+            .iter()
+            .map(|vertex| vertex.pos.y)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let width = max_x - min_x;
+        let height = max_y - min_y;
+        assert!(
+            (height / width - 2.0).abs() < 0.01,
+            "a 200x100 image rotated 90 degrees should be twice as tall as wide"
+        );
+        let uv_at = |x: f32, y: f32| -> Pos2 {
+            mesh.vertices
+                .iter()
+                .find(|vertex| (vertex.pos.x - x).abs() < 0.01 && (vertex.pos.y - y).abs() < 0.01)
+                .expect("mesh should have a vertex at each corner")
+                .uv
+        };
+        assert_eq!(uv_at(min_x, min_y), Pos2::new(0.0, 1.0));
+        assert_eq!(uv_at(max_x, min_y), Pos2::new(0.0, 0.0));
+        assert_eq!(uv_at(max_x, max_y), Pos2::new(1.0, 0.0));
+        assert_eq!(uv_at(min_x, max_y), Pos2::new(1.0, 1.0));
+        assert!(viewer.fit_scale > 0.0);
+        assert_eq!(viewer.image_rotation, 1);
+        output.drop_without_applying_deltas();
     }
 
     #[test]
