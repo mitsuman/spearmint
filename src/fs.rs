@@ -2728,6 +2728,7 @@ pub enum Preview {
     Binary(BinaryPreview),
     Image(ImagePreview),
     Video(crate::video::VideoInfo),
+    Pdf(PdfPreview),
 }
 
 fn read_prefix(path: &Path, limit: usize) -> Result<(Vec<u8>, bool), String> {
@@ -2840,6 +2841,12 @@ pub fn is_video_name(name: &str) -> bool {
             | "rmvb"
             | "vob"
     )
+}
+
+/// True for file names the built-in viewer renders as a PDF document.
+pub fn is_pdf_name(name: &str) -> bool {
+    name.rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("pdf"))
 }
 
 fn preview_text_or_binary(bytes: Vec<u8>, truncated: bool, size: u64) -> Preview {
@@ -3031,6 +3038,123 @@ fn decode_image_preview(bytes: &[u8], size: u64) -> Result<Preview, String> {
     }))
 }
 
+#[derive(Clone, Debug)]
+pub struct PdfPagePreview {
+    pub page_index: usize,
+    pub page_count: usize,
+    pub width: usize,
+    pub height: usize,
+    /// RGBA pixels, row-major, straight (not premultiplied) alpha.
+    pub pixels: Vec<u8>,
+}
+
+#[derive(Clone)]
+pub struct PdfPreview {
+    pub page: PdfPagePreview,
+    pub file_size: u64,
+    /// Raw PDF bytes retained so later pages can be rendered without rereading.
+    pub data: Arc<Vec<u8>>,
+}
+
+impl std::fmt::Debug for PdfPreview {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PdfPreview")
+            .field("pages", &self.page.page_count)
+            .field("page_index", &self.page.page_index)
+            .field("width", &self.page.width)
+            .field("height", &self.page.height)
+            .field("file_size", &self.file_size)
+            .finish_non_exhaustive()
+    }
+}
+
+const PDF_MAX_BYTES: u64 = 64 * 1024 * 1024;
+const PDF_RENDER_SCALE: f32 = 2.0;
+const PDF_MAX_RENDER_SIDE: f32 = 4096.0;
+const PDF_MAX_RENDER_PIXELS: f32 = 16_000_000.0;
+
+fn pdf_page_render_scale(width: f32, height: f32) -> f32 {
+    let max_side = width.max(height).max(1.0);
+    let pixels = (width.max(1.0) * height.max(1.0)).max(1.0);
+    PDF_RENDER_SCALE
+        .min(PDF_MAX_RENDER_SIDE / max_side)
+        .min((PDF_MAX_RENDER_PIXELS / pixels).sqrt())
+}
+
+/// Render one page of an in-memory PDF document to RGBA pixels.
+pub fn render_pdf_page(data: Arc<Vec<u8>>, page_index: usize) -> Result<PdfPagePreview, String> {
+    let rendered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let pdf = hayro::hayro_syntax::Pdf::new(data)
+            .map_err(|err| format!("PDF を読み込めません: {err}"))?;
+        let pages = pdf.pages();
+        let page_count = pages.len();
+        if page_count == 0 {
+            return Err("PDF にページがありません".to_owned());
+        }
+        let page = pages.get(page_index).ok_or_else(|| {
+            format!(
+                "ページ {} はありません（全 {} ページ）",
+                page_index + 1,
+                page_count
+            )
+        })?;
+        let (page_width, page_height) = page.render_dimensions();
+        if !page_width.is_finite()
+            || !page_height.is_finite()
+            || page_width <= 0.0
+            || page_height <= 0.0
+        {
+            return Err("PDF のページサイズが不正です".to_owned());
+        }
+        let scale = pdf_page_render_scale(page_width, page_height);
+        if !scale.is_finite() || scale <= 0.0 {
+            return Err("PDF のページサイズが大きすぎます".to_owned());
+        }
+        let cache = hayro::RenderCache::new();
+        let interpreter_settings = hayro::hayro_interpret::InterpreterSettings::default();
+        let render_settings = hayro::RenderSettings::default();
+        let pixmap_settings = hayro::PixmapSettings {
+            x_scale: scale,
+            y_scale: scale,
+            bg_color: hayro::vello_cpu::color::palette::css::WHITE,
+        };
+        let pixmap = hayro::render(
+            page,
+            &cache,
+            &interpreter_settings,
+            &render_settings,
+            &pixmap_settings,
+        );
+        let width = usize::from(pixmap.width());
+        let height = usize::from(pixmap.height());
+        if width == 0 || height == 0 {
+            return Err("PDF のページが空です".to_owned());
+        }
+        let pixels = pixmap.take_rgba8(hayro::vello_cpu::peniko::ImageAlphaType::Alpha);
+        if pixels.len() != width.saturating_mul(height).saturating_mul(4) {
+            return Err("PDF の描画結果が不正です".to_owned());
+        }
+        Ok(PdfPagePreview {
+            page_index,
+            page_count,
+            width,
+            height,
+            pixels,
+        })
+    }));
+    rendered.unwrap_or_else(|_| Err("PDF の描画中にエラーが発生しました".to_owned()))
+}
+
+fn preview_pdf(bytes: Vec<u8>, size: u64) -> Result<Preview, String> {
+    let data = Arc::new(bytes);
+    let page = render_pdf_page(data.clone(), 0)?;
+    Ok(Preview::Pdf(PdfPreview {
+        page,
+        file_size: size,
+        data,
+    }))
+}
+
 pub const THUMBNAIL_MAX_SIDE: u32 = 320;
 
 #[derive(Clone, Debug)]
@@ -3098,6 +3222,16 @@ fn preview_virtual(location: &archive::VirtualLocation) -> Result<Preview, Strin
     if is_video_name(name) {
         return Err("書庫内の動画は再生できません。書庫を展開してから開いてください".to_owned());
     }
+    if is_pdf_name(name) {
+        let chunk = archive::read_entry(location, PDF_MAX_BYTES as usize)?;
+        if chunk.truncated || chunk.size > PDF_MAX_BYTES {
+            return Err(format!(
+                "PDF が大きすぎます（上限 {} MiB）",
+                PDF_MAX_BYTES / 1024 / 1024
+            ));
+        }
+        return preview_pdf(chunk.data, chunk.size);
+    }
     if is_image_name(name) {
         let chunk = archive::read_entry(location, IMAGE_MAX_BYTES as usize)?;
         if chunk.truncated || chunk.size > IMAGE_MAX_BYTES {
@@ -3145,6 +3279,16 @@ pub fn preview_file(path: &Path) -> Result<Preview, String> {
     }
     if is_video_name(&name) {
         return crate::video::probe(path).map(Preview::Video);
+    }
+    if is_pdf_name(&name) {
+        if md.len() > PDF_MAX_BYTES {
+            return Err(format!(
+                "PDF が大きすぎます（上限 {} MiB）",
+                PDF_MAX_BYTES / 1024 / 1024
+            ));
+        }
+        let bytes = fs::read(path).map_err(|e| fs_error(path, &e))?;
+        return preview_pdf(bytes, md.len());
     }
 
     let (bytes, truncated) = read_prefix(path, TEXT_PREVIEW_LIMIT)?;
@@ -4070,5 +4214,44 @@ mod tests {
         sort = sort.click(SortKey::Name);
         assert_eq!(sort.key, SortKey::Name);
         assert!(!sort.descending);
+    }
+
+    #[test]
+    fn pdf_pages_render_with_expected_count_dimensions_and_colors() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pdf/two_pages.pdf");
+        let bytes = fs::read(&path).unwrap();
+        let data = Arc::new(bytes.clone());
+        let first = render_pdf_page(data.clone(), 0).unwrap();
+        assert_eq!((first.page_index, first.page_count), (0, 2));
+        assert_eq!((first.width, first.height), (400, 200));
+        let center = (first.height / 2 * first.width + first.width / 2) * 4;
+        assert!(
+            first.pixels[center] > 240 && first.pixels[center + 1] < 10,
+            "first fixture page should be red"
+        );
+
+        let second = render_pdf_page(data.clone(), 1).unwrap();
+        assert_eq!((second.page_index, second.page_count), (1, 2));
+        assert_eq!((second.width, second.height), (200, 400));
+        let center = (second.height / 2 * second.width + second.width / 2) * 4;
+        assert!(
+            second.pixels[center + 2] > 240 && second.pixels[center] < 10,
+            "second fixture page should be blue"
+        );
+        assert!(render_pdf_page(data, 2).is_err());
+
+        match preview_file(&path).unwrap() {
+            Preview::Pdf(preview) => {
+                assert_eq!(preview.page.page_count, 2);
+                assert_eq!(preview.page.page_index, 0);
+                assert_eq!(preview.file_size, bytes.len() as u64);
+                assert_eq!(preview.data.len(), bytes.len());
+            }
+            _ => panic!("preview_file should return Preview::Pdf"),
+        }
+        assert!(is_pdf_name("manual.PDF"));
+        assert!(!is_pdf_name("manual.txt"));
+        assert_eq!(pdf_page_render_scale(612.0, 792.0), 2.0);
+        assert!(pdf_page_render_scale(5000.0, 5000.0) < 1.0);
     }
 }

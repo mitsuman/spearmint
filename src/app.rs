@@ -422,6 +422,25 @@ struct ViewerImage {
 }
 
 #[derive(Clone)]
+struct PdfViewer {
+    texture: eframe::egui::TextureHandle,
+    width: usize,
+    height: usize,
+    page_index: usize,
+    page_count: usize,
+    file_size: u64,
+    data: Arc<Vec<u8>>,
+    pending: Option<PdfPageRequest>,
+    error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PdfPageRequest {
+    request_id: u64,
+    page_index: usize,
+}
+
+#[derive(Clone)]
 struct ViewerVideo {
     info: crate::video::VideoInfo,
     texture: Option<egui::TextureHandle>,
@@ -511,6 +530,7 @@ enum ViewerContent {
     Text(TextPreview),
     Binary(ViewerBinary),
     Image(ViewerImage),
+    Pdf(PdfViewer),
     Video(ViewerVideo),
 }
 
@@ -643,6 +663,7 @@ impl ViewerState {
     fn rotate_image(&mut self, clockwise: bool) {
         let (width, height) = match &self.content {
             ViewerContent::Image(image) => (image.width as f32, image.height as f32),
+            ViewerContent::Pdf(pdf) => (pdf.width as f32, pdf.height as f32),
             _ => return,
         };
         let old_size = oriented_image_size(width, height, self.image_rotation);
@@ -1160,6 +1181,11 @@ pub(crate) enum AppEvent {
     ViewerReady {
         request_id: u64,
         result: Result<Preview, String>,
+    },
+    PdfPageReady {
+        request_id: u64,
+        page_index: usize,
+        result: Result<fs::PdfPagePreview, String>,
     },
     RemoteArchiveReady {
         request_id: u64,
@@ -2402,6 +2428,11 @@ impl SpearmintApp {
                 AppEvent::ViewerReady { request_id, result } => {
                     self.handle_viewer_ready(request_id, result)
                 }
+                AppEvent::PdfPageReady {
+                    request_id,
+                    page_index,
+                    result,
+                } => self.handle_pdf_page_ready(request_id, page_index, result),
                 AppEvent::RemoteArchiveReady { request_id, result } => {
                     self.handle_remote_archive_ready(request_id, result)
                 }
@@ -4078,6 +4109,28 @@ impl SpearmintApp {
                     exif: image.exif,
                 })
             }
+            Ok(Preview::Pdf(pdf)) => {
+                let color = egui::ColorImage::from_rgba_unmultiplied(
+                    [pdf.page.width, pdf.page.height],
+                    &pdf.page.pixels,
+                );
+                let texture = ctx.load_texture(
+                    format!("spearmint-pdf-{request_id}"),
+                    color,
+                    egui::TextureOptions::LINEAR,
+                );
+                ViewerContent::Pdf(PdfViewer {
+                    texture,
+                    width: pdf.page.width,
+                    height: pdf.page.height,
+                    page_index: pdf.page.page_index,
+                    page_count: pdf.page.page_count,
+                    file_size: pdf.file_size,
+                    data: pdf.data,
+                    pending: None,
+                    error: None,
+                })
+            }
             Ok(Preview::Video(info)) => {
                 start_video = true;
                 ViewerContent::Video(ViewerVideo {
@@ -4115,6 +4168,97 @@ impl SpearmintApp {
         if start_video {
             self.start_viewer_video(request_id);
         }
+    }
+
+    fn request_viewer_pdf_page(&mut self, page_index: usize) {
+        let request_id = self.next_job_id;
+        self.next_job_id += 1;
+        let data = {
+            let Some(Modal::Viewer(viewer)) = self.modal.as_mut() else {
+                return;
+            };
+            let ViewerContent::Pdf(pdf) = &mut viewer.content else {
+                return;
+            };
+            if page_index >= pdf.page_count {
+                return;
+            }
+            pdf.pending = Some(PdfPageRequest {
+                request_id,
+                page_index,
+            });
+            pdf.error = None;
+            pdf.data.clone()
+        };
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        thread::spawn(move || {
+            let result = fs::render_pdf_page(data, page_index);
+            let _ = tx.send(AppEvent::PdfPageReady {
+                request_id,
+                page_index,
+                result,
+            });
+            ctx.request_repaint();
+        });
+        self.ctx.request_repaint();
+    }
+
+    fn handle_pdf_page_ready(
+        &mut self,
+        request_id: u64,
+        page_index: usize,
+        result: Result<fs::PdfPagePreview, String>,
+    ) {
+        let ctx = self.ctx.clone();
+        let error = {
+            let Some(Modal::Viewer(viewer)) = self.modal.as_mut() else {
+                return;
+            };
+            let viewer_request_id = viewer.request_id;
+            let ViewerContent::Pdf(pdf) = &mut viewer.content else {
+                return;
+            };
+            if !pdf.pending.is_some_and(|pending| {
+                pending.request_id == request_id && pending.page_index == page_index
+            }) {
+                return;
+            }
+            pdf.pending = None;
+            match result {
+                Ok(page) => {
+                    let color = egui::ColorImage::from_rgba_unmultiplied(
+                        [page.width, page.height],
+                        &page.pixels,
+                    );
+                    let texture = ctx.load_texture(
+                        format!("spearmint-pdf-{viewer_request_id}-{page_index}"),
+                        color,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    pdf.texture = texture;
+                    pdf.width = page.width;
+                    pdf.height = page.height;
+                    pdf.page_index = page.page_index;
+                    pdf.page_count = page.page_count;
+                    pdf.error = None;
+                    viewer.fit_scale = 0.0;
+                    viewer.scroll_x = 0.0;
+                    viewer.scroll_y = 0.0;
+                    viewer.scroll_dirty = true;
+                    viewer.scroll_to_bottom = false;
+                    None
+                }
+                Err(err) => {
+                    pdf.error = Some(err.clone());
+                    Some(err)
+                }
+            }
+        };
+        if let Some(err) = error {
+            self.show_toast(err, true);
+        }
+        ctx.request_repaint();
     }
 
     fn start_viewer_video(&mut self, request_id: u64) {
@@ -7078,6 +7222,45 @@ impl SpearmintApp {
             }
             return false;
         }
+        let mut pdf_page_consumed = false;
+        let mut pdf_page_target = None;
+        if let Some(Modal::Viewer(viewer)) = self.modal.as_ref() {
+            if let ViewerContent::Pdf(pdf) = &viewer.content {
+                let base = pdf
+                    .pending
+                    .map_or(pdf.page_index, |pending| pending.page_index);
+                let target = if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::PageUp)) {
+                    pdf_page_consumed = true;
+                    base.saturating_sub(1)
+                } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::PageDown)) {
+                    pdf_page_consumed = true;
+                    (base + 1).min(pdf.page_count.saturating_sub(1))
+                } else if ctx.input_mut(|i| {
+                    i.consume_key(Modifiers::SHIFT, Key::G)
+                        || i.consume_key(Modifiers::NONE, Key::End)
+                }) {
+                    pdf_page_consumed = true;
+                    pdf.page_count.saturating_sub(1)
+                } else if ctx.input_mut(|i| {
+                    i.consume_key(Modifiers::NONE, Key::G)
+                        || i.consume_key(Modifiers::NONE, Key::Home)
+                }) {
+                    pdf_page_consumed = true;
+                    0
+                } else {
+                    base
+                };
+                if pdf_page_consumed && target != base {
+                    pdf_page_target = Some(target);
+                }
+            }
+        }
+        if pdf_page_consumed {
+            if let Some(target) = pdf_page_target {
+                self.request_viewer_pdf_page(target);
+            }
+            return false;
+        }
         let image_view = matches!(
             self.modal.as_ref(),
             Some(Modal::Viewer(viewer))
@@ -7145,7 +7328,10 @@ impl SpearmintApp {
         }) {
             return true;
         }
-        let image = matches!(viewer.content, ViewerContent::Image(_));
+        let image = matches!(
+            viewer.content,
+            ViewerContent::Image(_) | ViewerContent::Pdf(_)
+        );
         let line = 19.0;
         let column = 32.0;
         let page = (viewer.view_height * 0.8).max(120.0);
@@ -10738,7 +10924,11 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 12] = [
             ("G / Shift+G", "先頭 / 末尾へ"),
             ("+ / -", "画像を拡大・縮小"),
             ("[ / ]", "画像をフィット / 100% 表示"),
-            ("R / Shift+R", "画像を右 / 左に 90° 回転（表示のみ）"),
+            ("R / Shift+R", "画像・PDF を右 / 左に 90° 回転（表示のみ）"),
+            (
+                "PDF",
+                "PgUp / PgDn: 前 / 次のページ ・ Home / End または G / Shift+G: 最初 / 最後",
+            ),
             (
                 "I",
                 "画像の EXIF 情報を表示 / 非表示（Esc で閉じる）",
@@ -13099,6 +13289,29 @@ fn draw_viewer(
             }
             meta
         }
+        ViewerContent::Pdf(pdf) => {
+            let mut meta = format!(
+                "PDF ・ {}/{} ページ ・ {} × {} ・ {}",
+                pdf.page_index + 1,
+                pdf.page_count,
+                pdf.width,
+                pdf.height,
+                format_size(pdf.file_size)
+            );
+            if pdf.pending.is_some() {
+                meta.push_str(" ・ 読み込み中…");
+            }
+            if let Some(err) = &pdf.error {
+                meta.push_str(&format!(" ・ {err}"));
+            }
+            if !viewer.image_rotation.is_multiple_of(4) {
+                meta.push_str(&format!(
+                    " ・ 回転 {}°",
+                    (viewer.image_rotation % 4) as u16 * 90
+                ));
+            }
+            meta
+        }
         ViewerContent::Video(video) => format!(
             "{} ・ {} × {} ・ {}",
             video.info.format,
@@ -13449,6 +13662,38 @@ fn draw_viewer(
                         sync_viewer_scroll(viewer, &output, ui.ctx());
                     }
                 }
+                ViewerContent::Pdf(pdf) => {
+                    let rotation = viewer.image_rotation % 4;
+                    let oriented =
+                        oriented_image_size(pdf.width as f32, pdf.height as f32, rotation);
+                    if viewer.fit {
+                        let scale = (content_rect.width() / oriented.x)
+                            .min(content_rect.height() / oriented.y)
+                            .max(0.01);
+                        viewer.fit_scale = scale;
+                        let target =
+                            Rect::from_center_size(content_rect.center(), oriented * scale);
+                        draw_rotated_texture(child.painter(), pdf.texture.id(), target, rotation);
+                        viewer.scroll_dirty = false;
+                    } else {
+                        let size = oriented * viewer.zoom;
+                        let texture_id = pdf.texture.id();
+                        let mut scroll = ScrollArea::both()
+                            .id_salt("viewer-image-pan")
+                            .auto_shrink([false, false])
+                            .max_height(view_h);
+                        if viewer.scroll_dirty {
+                            scroll = scroll
+                                .horizontal_scroll_offset(viewer.scroll_x)
+                                .vertical_scroll_offset(viewer.scroll_y);
+                        }
+                        let output = scroll.show(&mut child, |ui| {
+                            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+                            draw_rotated_texture(ui.painter(), texture_id, rect, rotation);
+                        });
+                        sync_viewer_scroll(viewer, &output, ui.ctx());
+                    }
+                }
                 ViewerContent::Video(video) => {
                     if let Some(texture) = &video.texture {
                         let frame_w = crate::video::FRAME_WIDTH as f32;
@@ -13528,7 +13773,10 @@ fn draw_viewer(
         );
     }
 
-    let image_mode = matches!(viewer.content, ViewerContent::Image(_));
+    let image_mode = matches!(
+        viewer.content,
+        ViewerContent::Image(_) | ViewerContent::Pdf(_)
+    );
     let hint = if viewer.search.open {
         "検索: Enter 次へ ・ Shift+Enter 前へ ・ Esc で検索を閉じる".to_owned()
     } else {
@@ -13552,6 +13800,9 @@ fn draw_viewer(
             }
             ViewerContent::Image(_) => {
                 "↑↓: 前後の画像 ・ HJKL / ←→: 移動 ・ +/-: ズーム ・ R / Shift+R: 回転 ・ [ ]: Fit / 100% ・ I: EXIF ・ F: 全画面 ・ Enter / V / Q / Esc: 閉じる".to_owned()
+            }
+            ViewerContent::Pdf(_) => {
+                "PgUp/PgDn: 前 / 次のページ ・ Home/End ・ G / Shift+G: 最初 / 最後 ・ HJKL / ←→: 移動 ・ +/-: ズーム ・ R / Shift+R: 回転 ・ [ ]: Fit / 100% ・ F: 全画面 ・ Enter / V / Q / Esc: 閉じる".to_owned()
             }
             ViewerContent::Video(video) => {
                 let toggle = if video.finished {
@@ -13607,20 +13858,21 @@ fn draw_viewer(
             }
             if image_mode {
                 let btn_font = body_font(11.5);
-                if button(
-                    ui,
-                    "EXIF",
-                    &btn_font,
-                    BtnKind::Normal,
-                    viewer.exif_open,
-                    true,
-                    28.0,
-                    8.0,
-                    56.0,
-                    p,
-                )
-                .on_hover_text("EXIF 情報を表示 / 非表示 (I)")
-                .clicked()
+                if matches!(viewer.content, ViewerContent::Image(_))
+                    && button(
+                        ui,
+                        "EXIF",
+                        &btn_font,
+                        BtnKind::Normal,
+                        viewer.exif_open,
+                        true,
+                        28.0,
+                        8.0,
+                        56.0,
+                        p,
+                    )
+                    .on_hover_text("EXIF 情報を表示 / 非表示 (I)")
+                    .clicked()
                 {
                     viewer.exif_open = !viewer.exif_open;
                 }
@@ -16128,6 +16380,121 @@ mod tests {
         assert_eq!(uv_at(max_x, min_y), Pos2::new(0.0, 0.0));
         assert_eq!(uv_at(max_x, max_y), Pos2::new(1.0, 0.0));
         assert_eq!(uv_at(min_x, max_y), Pos2::new(1.0, 1.0));
+        assert!(viewer.fit_scale > 0.0);
+        assert_eq!(viewer.image_rotation, 1);
+        output.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn pdf_viewer_draws_the_page_uses_metadata_and_rotates() {
+        fn find_texture_mesh(
+            shape: &egui::epaint::Shape,
+            texture_id: egui::TextureId,
+        ) -> Option<egui::Mesh> {
+            match shape {
+                egui::epaint::Shape::Mesh(mesh) if mesh.texture_id == texture_id => {
+                    Some(mesh.as_ref().clone())
+                }
+                egui::epaint::Shape::Vec(shapes) => shapes
+                    .iter()
+                    .find_map(|shape| find_texture_mesh(shape, texture_id)),
+                _ => None,
+            }
+        }
+
+        fn collect_text(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::epaint::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+                egui::epaint::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        collect_text(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let p = Palette::new(ThemeName::Mint);
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pdf/two_pages.pdf");
+        let Preview::Pdf(preview) = fs::preview_file(&fixture).unwrap() else {
+            panic!("fixture should be detected as PDF");
+        };
+        assert_eq!(preview.page.page_count, 2);
+        let texture = ctx.load_texture(
+            "viewer-pdf-test",
+            egui::ColorImage::from_rgba_unmultiplied(
+                [preview.page.width, preview.page.height],
+                &preview.page.pixels,
+            ),
+            egui::TextureOptions::LINEAR,
+        );
+        let texture_id = texture.id();
+        let mut viewer = viewer_for_scroll_test(0.0, 0.0);
+        viewer.name = "document.pdf".to_owned();
+        viewer.content = ViewerContent::Pdf(PdfViewer {
+            texture,
+            width: preview.page.width,
+            height: preview.page.height,
+            page_index: preview.page.page_index,
+            page_count: preview.page.page_count,
+            file_size: preview.file_size,
+            data: preview.data,
+            pending: None,
+            error: None,
+        });
+        viewer.fit = true;
+        viewer.image_rotation = 1;
+        let mut action = None;
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0))),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(raw, |ui| {
+            draw_viewer(ui, &p, &mut viewer, &mut action, false);
+        });
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            collect_text(&clipped.shape, &mut texts);
+        }
+        let drawn = texts.join("\n");
+        assert!(drawn.contains("PDF ・ 1/2 ページ"), "drawn: {drawn}");
+        assert!(drawn.contains("回転 90°"), "drawn: {drawn}");
+        assert!(
+            drawn.contains("PgUp/PgDn: 前 / 次のページ"),
+            "drawn: {drawn}"
+        );
+        let mesh = output
+            .shapes
+            .iter()
+            .find_map(|clipped| find_texture_mesh(&clipped.shape, texture_id))
+            .expect("the PDF page texture should be drawn");
+        let width = mesh
+            .vertices
+            .iter()
+            .map(|vertex| vertex.pos.x)
+            .fold(f32::NEG_INFINITY, f32::max)
+            - mesh
+                .vertices
+                .iter()
+                .map(|vertex| vertex.pos.x)
+                .fold(f32::INFINITY, f32::min);
+        let height = mesh
+            .vertices
+            .iter()
+            .map(|vertex| vertex.pos.y)
+            .fold(f32::NEG_INFINITY, f32::max)
+            - mesh
+                .vertices
+                .iter()
+                .map(|vertex| vertex.pos.y)
+                .fold(f32::INFINITY, f32::min);
+        assert!(
+            (height / width - 2.0).abs() < 0.01,
+            "a 400x200 PDF page rotated 90 degrees should be twice as tall as wide"
+        );
         assert!(viewer.fit_scale > 0.0);
         assert_eq!(viewer.image_rotation, 1);
         output.drop_without_applying_deltas();
