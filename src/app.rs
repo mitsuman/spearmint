@@ -13441,7 +13441,7 @@ fn image_rotation_uvs(rotation: u8) -> [Pos2; 4] {
     match rotation % 4 {
         0 => [uv(0.0, 0.0), uv(1.0, 0.0), uv(1.0, 1.0), uv(0.0, 1.0)],
         1 => [uv(0.0, 1.0), uv(0.0, 0.0), uv(1.0, 0.0), uv(1.0, 1.0)],
-        2 => [uv(1.0, 1.0), uv(1.0, 0.0), uv(0.0, 0.0), uv(0.0, 1.0)],
+        2 => [uv(1.0, 1.0), uv(0.0, 1.0), uv(0.0, 0.0), uv(1.0, 0.0)],
         _ => [uv(1.0, 0.0), uv(1.0, 1.0), uv(0.0, 1.0), uv(0.0, 0.0)],
     }
 }
@@ -16588,8 +16588,28 @@ mod tests {
                 Pos2::new(1.0, 1.0),
             ]
         );
+        assert_eq!(
+            image_rotation_uvs(2),
+            [
+                Pos2::new(1.0, 1.0),
+                Pos2::new(0.0, 1.0),
+                Pos2::new(0.0, 0.0),
+                Pos2::new(1.0, 0.0),
+            ]
+        );
+        assert_eq!(
+            image_rotation_uvs(3),
+            [
+                Pos2::new(1.0, 0.0),
+                Pos2::new(1.0, 1.0),
+                Pos2::new(0.0, 1.0),
+                Pos2::new(0.0, 0.0),
+            ]
+        );
         assert_eq!(image_rotation_uvs(4), image_rotation_uvs(0));
         assert_eq!(image_rotation_uvs(5), image_rotation_uvs(1));
+        assert_eq!(image_rotation_uvs(6), image_rotation_uvs(2));
+        assert_eq!(image_rotation_uvs(7), image_rotation_uvs(3));
         assert_eq!(
             oriented_image_size(200.0, 100.0, 0),
             Vec2::new(200.0, 100.0)
@@ -16740,6 +16760,54 @@ mod tests {
         assert_eq!(uv_at(min_x, max_y), Pos2::new(1.0, 1.0));
         assert!(viewer.fit_scale > 0.0);
         assert_eq!(viewer.image_rotation, 1);
+        output.drop_without_applying_deltas();
+
+        viewer.rotate_image(true);
+        assert_eq!(viewer.image_rotation, 2);
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0))),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(raw, |ui| {
+            draw_viewer(ui, &p, &mut viewer, &mut action, false);
+        });
+        let mesh = output
+            .shapes
+            .iter()
+            .find_map(|clipped| find_texture_mesh(&clipped.shape, texture_id))
+            .expect("the 180-degree rotated image texture should be drawn");
+        let min_x = mesh
+            .vertices
+            .iter()
+            .map(|vertex| vertex.pos.x)
+            .fold(f32::INFINITY, f32::min);
+        let max_x = mesh
+            .vertices
+            .iter()
+            .map(|vertex| vertex.pos.x)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let min_y = mesh
+            .vertices
+            .iter()
+            .map(|vertex| vertex.pos.y)
+            .fold(f32::INFINITY, f32::min);
+        let max_y = mesh
+            .vertices
+            .iter()
+            .map(|vertex| vertex.pos.y)
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(((max_y - min_y) / (max_x - min_x) - 0.5).abs() < 0.01);
+        let uv_at = |x: f32, y: f32| -> Pos2 {
+            mesh.vertices
+                .iter()
+                .find(|vertex| (vertex.pos.x - x).abs() < 0.01 && (vertex.pos.y - y).abs() < 0.01)
+                .expect("mesh should have a vertex at each corner")
+                .uv
+        };
+        assert_eq!(uv_at(min_x, min_y), Pos2::new(1.0, 1.0));
+        assert_eq!(uv_at(max_x, min_y), Pos2::new(0.0, 1.0));
+        assert_eq!(uv_at(max_x, max_y), Pos2::new(0.0, 0.0));
+        assert_eq!(uv_at(min_x, max_y), Pos2::new(1.0, 0.0));
         output.drop_without_applying_deltas();
     }
 
