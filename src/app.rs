@@ -13177,7 +13177,6 @@ fn viewer_content_height(available_height: f32, fullscreen: bool) -> f32 {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_video_transport(
     ui: &mut Ui,
     p: &Palette,
@@ -13185,20 +13184,8 @@ fn draw_video_transport(
     request_id: u64,
     video: &mut ViewerVideo,
     action: &mut Option<ModalAction>,
-    overlay: bool,
 ) {
-    if overlay {
-        ui.painter()
-            .rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(3, 7, 5, 218));
-    }
-    let inner = if overlay {
-        Rect::from_min_max(
-            Pos2::new(rect.left() + 20.0, rect.top() + 4.0),
-            Pos2::new(rect.right() - 20.0, rect.bottom() - 4.0),
-        )
-    } else {
-        rect.shrink2(Vec2::new(2.0, 2.0))
-    };
+    let inner = rect.shrink2(Vec2::new(2.0, 2.0));
     if inner.width() < 120.0 || inner.height() < 28.0 {
         return;
     }
@@ -13325,15 +13312,7 @@ fn draw_video_transport(
     let shown_position = video.scrub.unwrap_or(video.position);
     let fraction = video_progress_fraction(shown_position, seekable);
     let painter = ui.painter().with_clip_rect(hit_rect);
-    painter.rect_filled(
-        track_rect,
-        2.0,
-        if overlay {
-            Color32::from_rgba_unmultiplied(255, 255, 255, 45)
-        } else {
-            p.panel_header
-        },
-    );
+    painter.rect_filled(track_rect, 2.0, p.panel_header);
     let filled_w = track_rect.width() * fraction;
     if filled_w > 0.0 {
         let filled = Rect::from_min_size(track_rect.min, Vec2::new(filled_w, track_rect.height()));
@@ -14137,26 +14116,6 @@ fn draw_viewer(
                     }
                 }
             }
-            if fullscreen && matches!(viewer.content, ViewerContent::Video(_)) {
-                let overlay_rect = Rect::from_min_max(
-                    Pos2::new(
-                        content_rect.left(),
-                        content_rect.bottom() - VIDEO_TRANSPORT_H,
-                    ),
-                    content_rect.right_bottom(),
-                );
-                if let ViewerContent::Video(video) = &mut viewer.content {
-                    draw_video_transport(
-                        ui,
-                        p,
-                        overlay_rect,
-                        viewer.request_id,
-                        video,
-                        action,
-                        true,
-                    );
-                }
-            }
         });
 
     if fullscreen {
@@ -14169,15 +14128,7 @@ fn draw_viewer(
             Vec2::new(ui.available_width(), VIDEO_TRANSPORT_H),
             Sense::hover(),
         );
-        draw_video_transport(
-            ui,
-            p,
-            transport_rect,
-            viewer.request_id,
-            video,
-            action,
-            false,
-        );
+        draw_video_transport(ui, p, transport_rect, viewer.request_id, video, action);
     }
 
     let image_mode = matches!(
@@ -15229,7 +15180,6 @@ mod tests {
                     7,
                     video,
                     action,
-                    false,
                 );
             })
             .drop_without_applying_deltas();
@@ -17263,6 +17213,76 @@ mod tests {
         assert_eq!(viewer.source_path, Some(remote));
         assert_eq!(viewer.name, "next.png");
         assert_eq!(viewer.request_id, 43);
+    }
+
+    #[test]
+    fn video_fullscreen_hides_transport_and_uses_the_full_height() {
+        fn video_viewer() -> ViewerState {
+            let mut viewer = viewer_for_scroll_test(0.0, 0.0);
+            viewer.name = "clip.mp4".to_owned();
+            viewer.content = ViewerContent::Video(ViewerVideo {
+                info: crate::video::VideoInfo {
+                    width: 1280,
+                    height: 720,
+                    duration: Some(Duration::from_secs(100)),
+                    has_audio: true,
+                    format: "MP4".to_owned(),
+                    size: 0,
+                },
+                texture: None,
+                position: Duration::from_secs(10),
+                paused: false,
+                finished: false,
+                scrub: None,
+            });
+            viewer
+        }
+
+        fn collect_texts(shape: &egui::epaint::Shape, texts: &mut Vec<String>) {
+            match shape {
+                egui::epaint::Shape::Text(text) => texts.push(text.galley.text().to_owned()),
+                egui::epaint::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        collect_texts(shape, texts);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        fn rendered(fullscreen: bool) -> (String, f32) {
+            let ctx = egui::Context::default();
+            theme::install_fonts(&ctx);
+            let p = Palette::new(ThemeName::Mint);
+            let mut viewer = video_viewer();
+            let mut action = None;
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 600.0))),
+                ..Default::default()
+            };
+            let output = ctx.run_ui(raw, |ui| {
+                draw_viewer(ui, &p, &mut viewer, &mut action, fullscreen);
+            });
+            let mut texts = Vec::new();
+            for clipped in &output.shapes {
+                collect_texts(&clipped.shape, &mut texts);
+            }
+            let height = viewer.view_height;
+            output.drop_without_applying_deltas();
+            (texts.join("\n"), height)
+        }
+
+        let (fullscreen_texts, fullscreen_height) = rendered(true);
+        assert!(!fullscreen_texts.contains("一時停止"), "{fullscreen_texts}");
+        assert!(!fullscreen_texts.contains("5秒戻る"), "{fullscreen_texts}");
+        assert!(!fullscreen_texts.contains("再生中"), "{fullscreen_texts}");
+
+        let (normal_texts, normal_height) = rendered(false);
+        assert!(normal_texts.contains("一時停止"), "{normal_texts}");
+        assert!(normal_texts.contains("5秒戻る"), "{normal_texts}");
+        assert!(normal_texts.contains("再生中"), "{normal_texts}");
+        assert!(fullscreen_height > normal_height);
+        assert!(fullscreen_height >= 599.0);
     }
 
     #[test]
