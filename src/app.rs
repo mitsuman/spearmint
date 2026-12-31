@@ -587,6 +587,7 @@ struct ViewerState {
     fit_scale: f32,
     /// Clockwise quarter turns applied to the current image in the viewer.
     image_rotation: u8,
+    view_width: f32,
     view_height: f32,
 }
 
@@ -3913,6 +3914,7 @@ impl SpearmintApp {
             zoom: 1.0,
             fit_scale: 0.0,
             image_rotation: 0,
+            view_width: 0.0,
             view_height: 0.0,
         };
         self.open_modal(Modal::Viewer(viewer));
@@ -7229,10 +7231,21 @@ impl SpearmintApp {
                 let base = pdf
                     .pending
                     .map_or(pdf.page_index, |pending| pending.page_index);
+                let page_fits = pdf.pending.is_none() && pdf_page_fits_view(viewer, pdf);
                 let target = if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::PageUp)) {
                     pdf_page_consumed = true;
                     base.saturating_sub(1)
                 } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::PageDown)) {
+                    pdf_page_consumed = true;
+                    (base + 1).min(pdf.page_count.saturating_sub(1))
+                } else if page_fits
+                    && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp))
+                {
+                    pdf_page_consumed = true;
+                    base.saturating_sub(1)
+                } else if page_fits
+                    && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown))
+                {
                     pdf_page_consumed = true;
                     (base + 1).min(pdf.page_count.saturating_sub(1))
                 } else if ctx.input_mut(|i| {
@@ -10902,7 +10915,7 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 12] = [
             ("Enter / Shift+Enter", "検索バー内: 次へ / 前へ"),
             (
                 "↑ / ↓",
-                "画像表示中は前後の画像ファイルへ切替、テキスト / バイナリは 1 行スクロール",
+                "画像表示中は前後の画像ファイルへ切替、PDF は画面内に収まっているとき前後のページ、テキスト / バイナリは 1 行スクロール（PDF の拡大時はスクロール）",
             ),
             (
                 "H J K L / 矢印",
@@ -10927,7 +10940,7 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 12] = [
             ("R / Shift+R", "画像・PDF を右 / 左に 90° 回転（表示のみ）"),
             (
                 "PDF",
-                "PgUp / PgDn: 前 / 次のページ ・ Home / End または G / Shift+G: 最初 / 最後",
+                "↑ / ↓（画面内に収まっているとき）・ PgUp / PgDn: 前 / 次のページ ・ Home / End または G / Shift+G: 最初 / 最後",
             ),
             (
                 "I",
@@ -13188,6 +13201,19 @@ fn oriented_image_size(width: f32, height: f32, rotation: u8) -> Vec2 {
     }
 }
 
+fn pdf_page_fits_view(viewer: &ViewerState, pdf: &PdfViewer) -> bool {
+    let scale = if viewer.fit {
+        viewer.fit_scale
+    } else {
+        viewer.zoom
+    };
+    if scale <= 0.0 {
+        return false;
+    }
+    let size = oriented_image_size(pdf.width as f32, pdf.height as f32, viewer.image_rotation);
+    size.x * scale <= viewer.view_width + 0.5 && size.y * scale <= viewer.view_height + 0.5
+}
+
 /// Source-image UV coordinates for the visual top-left, top-right,
 /// bottom-right and bottom-left corners after clockwise quarter turns.
 fn image_rotation_uvs(rotation: u8) -> [Pos2; 4] {
@@ -13435,6 +13461,7 @@ fn draw_viewer(
             let avail_w = ui.available_width();
             let (content_rect, _) =
                 ui.allocate_exact_size(Vec2::new(avail_w, view_h), Sense::hover());
+            viewer.view_width = content_rect.width();
             let mut child = ui.new_child(
                 egui::UiBuilder::new()
                     .max_rect(content_rect)
@@ -13802,7 +13829,7 @@ fn draw_viewer(
                 "↑↓: 前後の画像 ・ HJKL / ←→: 移動 ・ +/-: ズーム ・ R / Shift+R: 回転 ・ [ ]: Fit / 100% ・ I: EXIF ・ F: 全画面 ・ Enter / V / Q / Esc: 閉じる".to_owned()
             }
             ViewerContent::Pdf(_) => {
-                "PgUp/PgDn: 前 / 次のページ ・ Home/End ・ G / Shift+G: 最初 / 最後 ・ HJKL / ←→: 移動 ・ +/-: ズーム ・ R / Shift+R: 回転 ・ [ ]: Fit / 100% ・ F: 全画面 ・ Enter / V / Q / Esc: 閉じる".to_owned()
+                "PgUp/PgDn: 前 / 次のページ（画面内に収まっているときは ↑↓ も） ・ Home/End ・ G / Shift+G: 最初 / 最後 ・ HJKL / ←→: 移動 ・ +/-: ズーム ・ R / Shift+R: 回転 ・ [ ]: Fit / 100% ・ F: 全画面 ・ Enter / V / Q / Esc: 閉じる".to_owned()
             }
             ViewerContent::Video(video) => {
                 let toggle = if video.finished {
@@ -16138,6 +16165,7 @@ mod tests {
             zoom: 1.0,
             fit_scale: 0.0,
             image_rotation: 0,
+            view_width: 0.0,
             view_height: 400.0,
         }
     }
@@ -16386,6 +16414,57 @@ mod tests {
     }
 
     #[test]
+    fn pdf_page_fits_view_controls_arrow_page_navigation() {
+        let ctx = egui::Context::default();
+        let texture = ctx.load_texture(
+            "viewer-pdf-fit-check",
+            egui::ColorImage::from_rgba_unmultiplied([1, 1], &[255, 255, 255, 255]),
+            egui::TextureOptions::LINEAR,
+        );
+        let mut viewer = viewer_for_scroll_test(0.0, 0.0);
+        viewer.content = ViewerContent::Pdf(PdfViewer {
+            texture,
+            width: 400,
+            height: 200,
+            page_index: 0,
+            page_count: 2,
+            file_size: 1234,
+            data: Arc::new(Vec::new()),
+            pending: None,
+            error: None,
+        });
+        viewer.view_width = 800.0;
+        viewer.view_height = 600.0;
+        let fits = |viewer: &ViewerState| match &viewer.content {
+            ViewerContent::Pdf(pdf) => pdf_page_fits_view(viewer, pdf),
+            _ => false,
+        };
+        viewer.fit = true;
+        viewer.fit_scale = 1.0;
+        assert!(fits(&viewer));
+        viewer.fit_scale = 2.1;
+        assert!(!fits(&viewer), "too tall to fit");
+        viewer.fit_scale = 2.0;
+        assert!(fits(&viewer), "exactly fitting the view is still fitting");
+        viewer.fit = false;
+        viewer.zoom = 1.0;
+        assert!(
+            fits(&viewer),
+            "a 100% page that fits can also page with arrows"
+        );
+        viewer.image_rotation = 1;
+        viewer.zoom = 1.5;
+        assert!(fits(&viewer));
+        viewer.zoom = 1.6;
+        assert!(!fits(&viewer), "rotated page overflows height");
+        viewer.image_rotation = 0;
+        viewer.zoom = 2.0;
+        assert!(fits(&viewer));
+        viewer.zoom = 2.1;
+        assert!(!fits(&viewer));
+    }
+
+    #[test]
     fn pdf_viewer_draws_the_page_uses_metadata_and_rotates() {
         fn find_texture_mesh(
             shape: &egui::epaint::Shape,
@@ -16463,7 +16542,7 @@ mod tests {
         assert!(drawn.contains("PDF ・ 1/2 ページ"), "drawn: {drawn}");
         assert!(drawn.contains("回転 90°"), "drawn: {drawn}");
         assert!(
-            drawn.contains("PgUp/PgDn: 前 / 次のページ"),
+            drawn.contains("PgUp/PgDn: 前 / 次のページ（画面内に収まっているときは ↑↓ も）"),
             "drawn: {drawn}"
         );
         let mesh = output
@@ -16497,6 +16576,15 @@ mod tests {
         );
         assert!(viewer.fit_scale > 0.0);
         assert_eq!(viewer.image_rotation, 1);
+        assert!(viewer.view_width > 0.0);
+        let fits_after_draw = match &viewer.content {
+            ViewerContent::Pdf(pdf) => pdf_page_fits_view(&viewer, pdf),
+            _ => false,
+        };
+        assert!(
+            fits_after_draw,
+            "the draw pass should record the available view size"
+        );
         output.drop_without_applying_deltas();
     }
 
