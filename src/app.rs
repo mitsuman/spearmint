@@ -432,6 +432,7 @@ struct PdfViewer {
     data: Arc<Vec<u8>>,
     pending: Option<PdfPageRequest>,
     error: Option<String>,
+    search_text: Option<Arc<Vec<fs::PdfTextPage>>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -539,6 +540,12 @@ struct TextSearchMatch {
     line: usize,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct PdfSearchMatch {
+    page_index: usize,
+    boxes: Vec<[f32; 4]>,
+}
+
 #[derive(Clone, Debug, Default)]
 struct ViewerSearch {
     open: bool,
@@ -553,6 +560,10 @@ struct ViewerSearch {
     text_current: Option<usize>,
     binary_query: String,
     binary_last_match: Option<u64>,
+    pdf_query: String,
+    pdf_matches: Vec<PdfSearchMatch>,
+    pdf_current: Option<usize>,
+    pdf_forward: bool,
 }
 
 #[derive(Clone)]
@@ -1187,6 +1198,11 @@ pub(crate) enum AppEvent {
         request_id: u64,
         page_index: usize,
         result: Result<fs::PdfPagePreview, String>,
+    },
+    ViewerPdfTextReady {
+        request_id: u64,
+        seq: u64,
+        result: Result<Vec<fs::PdfTextPage>, String>,
     },
     RemoteArchiveReady {
         request_id: u64,
@@ -2434,6 +2450,11 @@ impl SpearmintApp {
                     page_index,
                     result,
                 } => self.handle_pdf_page_ready(request_id, page_index, result),
+                AppEvent::ViewerPdfTextReady {
+                    request_id,
+                    seq,
+                    result,
+                } => self.handle_viewer_pdf_text_ready(request_id, seq, result),
                 AppEvent::RemoteArchiveReady { request_id, result } => {
                     self.handle_remote_archive_ready(request_id, result)
                 }
@@ -4131,6 +4152,7 @@ impl SpearmintApp {
                     data: pdf.data,
                     pending: None,
                     error: None,
+                    search_text: None,
                 })
             }
             Ok(Preview::Video(info)) => {
@@ -4755,10 +4777,17 @@ impl SpearmintApp {
     }
 
     fn viewer_search_step(&mut self, forward: bool, ctx: &egui::Context) {
-        let is_binary = matches!(
-            self.modal.as_ref(),
-            Some(Modal::Viewer(viewer)) if matches!(viewer.content, ViewerContent::Binary(_))
-        );
+        let (is_binary, is_pdf) = match self.modal.as_ref() {
+            Some(Modal::Viewer(viewer)) => (
+                matches!(viewer.content, ViewerContent::Binary(_)),
+                matches!(viewer.content, ViewerContent::Pdf(_)),
+            ),
+            _ => (false, false),
+        };
+        if is_pdf {
+            self.start_pdf_search(forward);
+            return;
+        }
         if is_binary {
             self.start_binary_search(forward);
             return;
@@ -4771,6 +4800,103 @@ impl SpearmintApp {
                 apply_text_search(viewer, forward, line_height);
             }
         }
+    }
+
+    fn start_pdf_search(&mut self, forward: bool) {
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        let load_page = {
+            let Some(Modal::Viewer(viewer)) = self.modal.as_mut() else {
+                return;
+            };
+            let ViewerContent::Pdf(pdf) = &mut viewer.content else {
+                return;
+            };
+            viewer.search.pdf_forward = forward;
+            if viewer.search.query.is_empty() {
+                viewer.search.pdf_query.clear();
+                viewer.search.pdf_matches.clear();
+                viewer.search.pdf_current = None;
+                viewer.search.status = Some("検索文字列を入力してください".to_owned());
+                viewer.search.error = true;
+                None
+            } else if pdf.search_text.is_none() {
+                if viewer.search.pdf_query != viewer.search.query {
+                    viewer.search.pdf_query = viewer.search.query.clone();
+                    viewer.search.pdf_matches.clear();
+                    viewer.search.pdf_current = None;
+                }
+                if !viewer.search.searching {
+                    viewer.search.seq = viewer.search.seq.wrapping_add(1);
+                    let seq = viewer.search.seq;
+                    viewer.search.searching = true;
+                    viewer.search.status = Some("PDF の文字を抽出中…".to_owned());
+                    viewer.search.error = false;
+                    let request_id = viewer.request_id;
+                    let data = pdf.data.clone();
+                    thread::spawn(move || {
+                        let result = fs::extract_pdf_text(data);
+                        let _ = tx.send(AppEvent::ViewerPdfTextReady {
+                            request_id,
+                            seq,
+                            result,
+                        });
+                        ctx.request_repaint();
+                    });
+                }
+                None
+            } else {
+                apply_pdf_search(viewer, forward)
+            }
+        };
+        if let Some(page_index) = load_page {
+            self.request_viewer_pdf_page(page_index);
+        }
+        self.ctx.request_repaint();
+    }
+
+    fn handle_viewer_pdf_text_ready(
+        &mut self,
+        request_id: u64,
+        seq: u64,
+        result: Result<Vec<fs::PdfTextPage>, String>,
+    ) {
+        let load_page = {
+            let Some(Modal::Viewer(viewer)) = self.modal.as_mut() else {
+                return;
+            };
+            if viewer.request_id != request_id
+                || viewer.search.seq != seq
+                || !viewer.search.searching
+            {
+                return;
+            }
+            let ViewerContent::Pdf(pdf) = &mut viewer.content else {
+                return;
+            };
+            viewer.search.searching = false;
+            match result {
+                Ok(pages) => {
+                    pdf.search_text = Some(Arc::new(pages));
+                }
+                Err(err) => {
+                    viewer.search.pdf_query = viewer.search.query.clone();
+                    viewer.search.status = Some(err);
+                    viewer.search.error = true;
+                    self.ctx.request_repaint();
+                    return;
+                }
+            }
+            // The query may have changed while extraction was running, and
+            // even an unchanged query has no match list yet.
+            viewer.search.pdf_query.clear();
+            let forward = viewer.search.pdf_forward;
+            apply_pdf_search(viewer, forward)
+        };
+        if let Some(page_index) = load_page {
+            self.request_viewer_pdf_page(page_index);
+        }
+        self.ctx.request_repaint();
     }
 
     fn start_binary_search(&mut self, forward: bool) {
@@ -10908,7 +11034,7 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 12] = [
                 "Enter / V / Q / Esc",
                 "閉じる（検索バー表示中は Esc で検索を閉じる）",
             ),
-            ("/", "検索バーを開く（テキスト / バイナリ）"),
+            ("/", "検索バーを開く（テキスト / バイナリ / PDF）"),
             ("W", "テキストの折り返し表示を切り替える"),
             ("P", "Markdown をプレビュー表示 / ソース表示に切り替える"),
             ("F", "全画面表示の切替（ファイル名などを隠す）"),
@@ -12713,10 +12839,125 @@ fn find_text_matches(text: &str, query: &str) -> Vec<TextSearchMatch> {
     matches
 }
 
+fn find_pdf_matches(pages: &[fs::PdfTextPage], query: &str) -> Vec<PdfSearchMatch> {
+    let needle: Vec<char> = query
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .map(|ch| ch.to_ascii_lowercase())
+        .collect();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let mut matches = Vec::new();
+    for (page_index, page) in pages.iter().enumerate() {
+        let haystack: Vec<(char, usize)> = page
+            .text
+            .chars()
+            .enumerate()
+            .filter(|(_, ch)| !ch.is_whitespace())
+            .map(|(index, ch)| (ch.to_ascii_lowercase(), index))
+            .collect();
+        let mut start = 0usize;
+        while start + needle.len() <= haystack.len() {
+            let found = haystack[start..start + needle.len()]
+                .iter()
+                .map(|(ch, _)| *ch)
+                .eq(needle.iter().copied());
+            if found {
+                let text_start = haystack[start].1;
+                let text_end = haystack[start + needle.len() - 1].1 + 1;
+                let mut boxes: Vec<[f32; 4]> = Vec::new();
+                for bounds in page.bounds.get(text_start..text_end).into_iter().flatten() {
+                    let Some(bounds) = *bounds else {
+                        continue;
+                    };
+                    if let Some(last) = boxes.last_mut() {
+                        let overlap = (last[3].min(bounds[3]) - last[1].max(bounds[1])).max(0.0);
+                        let smaller_height = (last[3] - last[1]).min(bounds[3] - bounds[1]);
+                        if overlap > smaller_height * 0.25 {
+                            last[0] = last[0].min(bounds[0]);
+                            last[1] = last[1].min(bounds[1]);
+                            last[2] = last[2].max(bounds[2]);
+                            last[3] = last[3].max(bounds[3]);
+                            continue;
+                        }
+                    }
+                    boxes.push(bounds);
+                }
+                matches.push(PdfSearchMatch { page_index, boxes });
+                start += needle.len();
+            } else {
+                start += 1;
+            }
+        }
+    }
+    matches
+}
+
+fn apply_pdf_search(viewer: &mut ViewerState, forward: bool) -> Option<usize> {
+    let query = viewer.search.query.clone();
+    if query.is_empty() {
+        viewer.search.pdf_query.clear();
+        viewer.search.pdf_matches.clear();
+        viewer.search.pdf_current = None;
+        viewer.search.status = Some("検索文字列を入力してください".to_owned());
+        viewer.search.error = true;
+        return None;
+    }
+    let ViewerContent::Pdf(pdf) = &viewer.content else {
+        return None;
+    };
+    let page_on_screen = pdf
+        .pending
+        .map_or(pdf.page_index, |pending| pending.page_index);
+    if viewer.search.pdf_query != query {
+        viewer.search.pdf_matches = pdf
+            .search_text
+            .as_ref()
+            .map_or_else(Vec::new, |pages| find_pdf_matches(pages, &query));
+        viewer.search.pdf_query = query;
+        viewer.search.pdf_current = None;
+    }
+    let len = viewer.search.pdf_matches.len();
+    if len == 0 {
+        viewer.search.pdf_current = None;
+        viewer.search.status = Some("見つかりません".to_owned());
+        viewer.search.error = true;
+        return None;
+    }
+    let index = if forward {
+        match viewer.search.pdf_current {
+            Some(index) if index < len => (index + 1) % len,
+            _ => viewer
+                .search
+                .pdf_matches
+                .iter()
+                .position(|found| found.page_index >= page_on_screen)
+                .unwrap_or(0),
+        }
+    } else {
+        match viewer.search.pdf_current {
+            Some(index) if index < len => (index + len - 1) % len,
+            _ => viewer
+                .search
+                .pdf_matches
+                .iter()
+                .rposition(|found| found.page_index < page_on_screen)
+                .unwrap_or(len - 1),
+        }
+    };
+    let target_page = viewer.search.pdf_matches[index].page_index;
+    viewer.search.pdf_current = Some(index);
+    viewer.search.status = Some(format!("{} / {} 件", index + 1, len));
+    viewer.search.error = false;
+    (page_on_screen != target_page).then_some(target_page)
+}
+
 fn viewer_is_searchable(viewer: &ViewerState) -> bool {
     match viewer.content {
         ViewerContent::Text(_) => !viewer.markdown_preview_active(),
         ViewerContent::Binary(_) => true,
+        ViewerContent::Pdf(_) => true,
         _ => false,
     }
 }
@@ -13260,6 +13501,109 @@ fn draw_rotated_texture(
     painter.add(egui::Shape::mesh(mesh));
 }
 
+fn pdf_bounds_to_display_rect(
+    draw_rect: Rect,
+    bounds: [f32; 4],
+    page_width: f32,
+    page_height: f32,
+    rotation: u8,
+) -> Option<Rect> {
+    if page_width <= 0.0
+        || page_height <= 0.0
+        || draw_rect.width() <= 0.0
+        || draw_rect.height() <= 0.0
+    {
+        return None;
+    }
+    let x0 = (bounds[0] / page_width).clamp(0.0, 1.0);
+    let y0 = (bounds[1] / page_height).clamp(0.0, 1.0);
+    let x1 = (bounds[2] / page_width).clamp(0.0, 1.0);
+    let y1 = (bounds[3] / page_height).clamp(0.0, 1.0);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    let rotate = |x: f32, y: f32| match rotation % 4 {
+        0 => (x, y),
+        1 => (1.0 - y, x),
+        2 => (1.0 - x, 1.0 - y),
+        _ => (y, 1.0 - x),
+    };
+    let corners = [
+        rotate(x0, y0),
+        rotate(x1, y0),
+        rotate(x1, y1),
+        rotate(x0, y1),
+    ];
+    let min_x = corners
+        .iter()
+        .map(|(x, _)| *x)
+        .fold(f32::INFINITY, f32::min);
+    let max_x = corners
+        .iter()
+        .map(|(x, _)| *x)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let min_y = corners
+        .iter()
+        .map(|(_, y)| *y)
+        .fold(f32::INFINITY, f32::min);
+    let max_y = corners
+        .iter()
+        .map(|(_, y)| *y)
+        .fold(f32::NEG_INFINITY, f32::max);
+    Some(Rect::from_min_max(
+        Pos2::new(
+            draw_rect.left() + min_x * draw_rect.width(),
+            draw_rect.top() + min_y * draw_rect.height(),
+        ),
+        Pos2::new(
+            draw_rect.left() + max_x * draw_rect.width(),
+            draw_rect.top() + max_y * draw_rect.height(),
+        ),
+    ))
+}
+
+fn draw_pdf_search_highlights(
+    painter: &egui::Painter,
+    draw_rect: Rect,
+    rotation: u8,
+    page_index: usize,
+    text_page: &fs::PdfTextPage,
+    matches: &[PdfSearchMatch],
+    current: Option<usize>,
+) {
+    for (index, found) in matches.iter().enumerate() {
+        if found.page_index != page_index {
+            continue;
+        }
+        let is_current = current == Some(index);
+        let fill = if is_current {
+            Color32::from_rgba_unmultiplied(255, 142, 0, 120)
+        } else {
+            Color32::from_rgba_unmultiplied(255, 218, 0, 65)
+        };
+        for bounds in &found.boxes {
+            let Some(rect) = pdf_bounds_to_display_rect(
+                draw_rect,
+                *bounds,
+                text_page.width,
+                text_page.height,
+                rotation,
+            ) else {
+                continue;
+            };
+            painter.rect_filled(rect, 1.0, fill);
+            if is_current {
+                painter.rect_stroke(
+                    rect,
+                    1.0,
+                    egui::Stroke::new(1.2, Color32::from_rgba_unmultiplied(255, 112, 0, 235)),
+                    egui::StrokeKind::Inside,
+                );
+            }
+        }
+    }
+}
+
 fn draw_viewer(
     ui: &mut Ui,
     p: &Palette,
@@ -13403,11 +13747,14 @@ fn draw_viewer(
         let query_changed = match &viewer.content {
             ViewerContent::Text(_) => viewer.search.text_query != viewer.search.query,
             ViewerContent::Binary(_) => viewer.search.binary_query != viewer.search.query,
+            ViewerContent::Pdf(_) => viewer.search.pdf_query != viewer.search.query,
             _ => false,
         };
         if query_changed {
-            viewer.search.status = None;
-            viewer.search.error = false;
+            if !matches!(viewer.content, ViewerContent::Pdf(_)) || !viewer.search.searching {
+                viewer.search.status = None;
+                viewer.search.error = false;
+            }
             match &viewer.content {
                 ViewerContent::Text(_) => {
                     viewer.search.text_matches.clear();
@@ -13419,6 +13766,10 @@ fn draw_viewer(
                         viewer.search.seq = viewer.search.seq.wrapping_add(1);
                         viewer.search.searching = false;
                     }
+                }
+                ViewerContent::Pdf(_) => {
+                    viewer.search.pdf_matches.clear();
+                    viewer.search.pdf_current = None;
                 }
                 _ => {}
             }
@@ -13693,6 +14044,13 @@ fn draw_viewer(
                     let rotation = viewer.image_rotation % 4;
                     let oriented =
                         oriented_image_size(pdf.width as f32, pdf.height as f32, rotation);
+                    let text_page = pdf
+                        .search_text
+                        .as_ref()
+                        .and_then(|pages| pages.get(pdf.page_index));
+                    let search_matches = &viewer.search.pdf_matches;
+                    let search_current = viewer.search.pdf_current;
+                    let page_index = pdf.page_index;
                     if viewer.fit {
                         let scale = (content_rect.width() / oriented.x)
                             .min(content_rect.height() / oriented.y)
@@ -13701,6 +14059,17 @@ fn draw_viewer(
                         let target =
                             Rect::from_center_size(content_rect.center(), oriented * scale);
                         draw_rotated_texture(child.painter(), pdf.texture.id(), target, rotation);
+                        if let Some(text_page) = text_page {
+                            draw_pdf_search_highlights(
+                                child.painter(),
+                                target,
+                                rotation,
+                                page_index,
+                                text_page,
+                                search_matches,
+                                search_current,
+                            );
+                        }
                         viewer.scroll_dirty = false;
                     } else {
                         let size = oriented * viewer.zoom;
@@ -13717,6 +14086,17 @@ fn draw_viewer(
                         let output = scroll.show(&mut child, |ui| {
                             let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
                             draw_rotated_texture(ui.painter(), texture_id, rect, rotation);
+                            if let Some(text_page) = text_page {
+                                draw_pdf_search_highlights(
+                                    ui.painter(),
+                                    rect,
+                                    rotation,
+                                    page_index,
+                                    text_page,
+                                    search_matches,
+                                    search_current,
+                                );
+                            }
                         });
                         sync_viewer_scroll(viewer, &output, ui.ctx());
                     }
@@ -13829,7 +14209,7 @@ fn draw_viewer(
                 "↑↓: 前後の画像 ・ HJKL / ←→: 移動 ・ +/-: ズーム ・ R / Shift+R: 回転 ・ [ ]: Fit / 100% ・ I: EXIF ・ F: 全画面 ・ Enter / V / Q / Esc: 閉じる".to_owned()
             }
             ViewerContent::Pdf(_) => {
-                "PgUp/PgDn: 前 / 次のページ（画面内に収まっているときは ↑↓ も） ・ Home/End ・ G / Shift+G: 最初 / 最後 ・ HJKL / ←→: 移動 ・ +/-: ズーム ・ R / Shift+R: 回転 ・ [ ]: Fit / 100% ・ F: 全画面 ・ Enter / V / Q / Esc: 閉じる".to_owned()
+                "/: 検索 ・ PgUp/PgDn: 前 / 次のページ（画面内に収まっているときは ↑↓ も） ・ Home/End ・ G / Shift+G: 最初 / 最後 ・ HJKL / ←→: 移動 ・ +/-: ズーム ・ R / Shift+R: 回転 ・ [ ]: Fit / 100% ・ F: 全画面 ・ Enter / V / Q / Esc: 閉じる".to_owned()
             }
             ViewerContent::Video(video) => {
                 let toggle = if video.finished {
@@ -16432,6 +16812,7 @@ mod tests {
             data: Arc::new(Vec::new()),
             pending: None,
             error: None,
+            search_text: None,
         });
         viewer.view_width = 800.0;
         viewer.view_height = 600.0;
@@ -16462,6 +16843,281 @@ mod tests {
         assert!(fits(&viewer));
         viewer.zoom = 2.1;
         assert!(!fits(&viewer));
+    }
+
+    #[test]
+    fn pdf_search_matches_ignore_case_and_layout_whitespace() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pdf/searchable.pdf");
+        let pages = fs::extract_pdf_text(Arc::new(std::fs::read(path).unwrap())).unwrap();
+
+        let needle = find_pdf_matches(&pages, "NEEDLE");
+        assert_eq!(
+            needle
+                .iter()
+                .map(|found| found.page_index)
+                .collect::<Vec<_>>(),
+            vec![0, 1]
+        );
+        assert!(needle.iter().all(|found| !found.boxes.is_empty()));
+        for found in &needle {
+            let page = &pages[found.page_index];
+            for bounds in &found.boxes {
+                assert!(bounds[0] >= 0.0 && bounds[1] >= 0.0);
+                assert!(bounds[2] > bounds[0] && bounds[3] > bounds[1]);
+                assert!(bounds[2] <= page.width && bounds[3] <= page.height);
+            }
+        }
+
+        let alpha = find_pdf_matches(&pages, "alpha");
+        assert_eq!(alpha.len(), 2);
+        assert!(alpha.iter().all(|found| found.page_index == 0));
+        assert_eq!(find_pdf_matches(&pages, "A L P H A").len(), 2);
+        assert_eq!(find_pdf_matches(&pages, "Alpha beta").len(), 1);
+        assert_eq!(find_pdf_matches(&pages, "PDF Search").len(), 1);
+        assert_eq!(find_pdf_matches(&pages, "search PDF").len(), 0);
+        assert_eq!(find_pdf_matches(&pages, "theta").len(), 3);
+        assert!(find_pdf_matches(&pages, "theta")
+            .iter()
+            .all(|found| found.page_index == 1));
+        assert!(find_pdf_matches(&pages, "not in this document").is_empty());
+        assert!(find_pdf_matches(&pages, " \n\t ").is_empty());
+        assert!(find_pdf_matches(&[], "needle").is_empty());
+    }
+
+    #[test]
+    fn pdf_search_moves_between_pages_and_wraps() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pdf/searchable.pdf");
+        let pages = fs::extract_pdf_text(Arc::new(std::fs::read(path).unwrap())).unwrap();
+        let ctx = egui::Context::default();
+        let texture = ctx.load_texture(
+            "viewer-pdf-search-nav",
+            egui::ColorImage::from_rgba_unmultiplied([1, 1], &[255, 255, 255, 255]),
+            egui::TextureOptions::LINEAR,
+        );
+        let mut viewer = viewer_for_scroll_test(0.0, 0.0);
+        viewer.content = ViewerContent::Pdf(PdfViewer {
+            texture,
+            width: 300,
+            height: 200,
+            page_index: 0,
+            page_count: 2,
+            file_size: 1,
+            data: Arc::new(Vec::new()),
+            pending: None,
+            error: None,
+            search_text: Some(Arc::new(pages)),
+        });
+        assert!(viewer_is_searchable(&viewer));
+        viewer.search.query = "needle".to_owned();
+        assert_eq!(apply_pdf_search(&mut viewer, true), None);
+        assert_eq!(viewer.search.pdf_current, Some(0));
+        assert_eq!(viewer.search.status.as_deref(), Some("1 / 2 件"));
+        assert_eq!(apply_pdf_search(&mut viewer, true), Some(1));
+        assert_eq!(viewer.search.pdf_current, Some(1));
+        assert_eq!(viewer.search.status.as_deref(), Some("2 / 2 件"));
+        let ViewerContent::Pdf(pdf) = &mut viewer.content else {
+            unreachable!();
+        };
+        pdf.page_index = 1;
+        assert_eq!(apply_pdf_search(&mut viewer, true), Some(0));
+        assert_eq!(viewer.search.pdf_current, Some(0));
+        let ViewerContent::Pdf(pdf) = &mut viewer.content else {
+            unreachable!();
+        };
+        pdf.page_index = 0;
+        assert_eq!(apply_pdf_search(&mut viewer, false), Some(1));
+        assert_eq!(viewer.search.pdf_current, Some(1));
+        let ViewerContent::Pdf(pdf) = &mut viewer.content else {
+            unreachable!();
+        };
+        pdf.page_index = 1;
+        assert_eq!(apply_pdf_search(&mut viewer, false), Some(0));
+        assert_eq!(viewer.search.pdf_current, Some(0));
+        let ViewerContent::Pdf(pdf) = &mut viewer.content else {
+            unreachable!();
+        };
+        pdf.page_index = 0;
+
+        viewer.search.query = "theta".to_owned();
+        assert_eq!(apply_pdf_search(&mut viewer, true), Some(1));
+        assert_eq!(viewer.search.pdf_current, Some(0));
+        assert_eq!(viewer.search.status.as_deref(), Some("1 / 3 件"));
+        let ViewerContent::Pdf(pdf) = &mut viewer.content else {
+            unreachable!();
+        };
+        pdf.page_index = 1;
+        assert_eq!(apply_pdf_search(&mut viewer, true), None);
+        assert_eq!(viewer.search.pdf_current, Some(1));
+        assert_eq!(viewer.search.status.as_deref(), Some("2 / 3 件"));
+
+        viewer.search.query = "absent".to_owned();
+        assert_eq!(apply_pdf_search(&mut viewer, true), None);
+        assert_eq!(viewer.search.pdf_current, None);
+        assert_eq!(viewer.search.status.as_deref(), Some("見つかりません"));
+        assert!(viewer.search.error);
+        viewer.search.query.clear();
+        assert_eq!(apply_pdf_search(&mut viewer, true), None);
+        assert_eq!(
+            viewer.search.status.as_deref(),
+            Some("検索文字列を入力してください")
+        );
+    }
+
+    #[test]
+    fn pdf_search_highlight_bounds_follow_page_rotation() {
+        let draw = Rect::from_min_size(Pos2::new(10.0, 20.0), Vec2::new(200.0, 100.0));
+        let bounds = [30.0, 20.0, 120.0, 60.0];
+        let expected = [
+            Rect::from_min_max(Pos2::new(30.0, 30.0), Pos2::new(90.0, 50.0)),
+            Rect::from_min_max(Pos2::new(150.0, 30.0), Pos2::new(190.0, 60.0)),
+            Rect::from_min_max(Pos2::new(130.0, 90.0), Pos2::new(190.0, 110.0)),
+            Rect::from_min_max(Pos2::new(30.0, 80.0), Pos2::new(70.0, 110.0)),
+        ];
+        for (rotation, expected) in expected.into_iter().enumerate() {
+            let actual =
+                pdf_bounds_to_display_rect(draw, bounds, 300.0, 200.0, rotation as u8).unwrap();
+            assert!((actual.min.x - expected.min.x).abs() < 0.001);
+            assert!((actual.min.y - expected.min.y).abs() < 0.001);
+            assert!((actual.max.x - expected.max.x).abs() < 0.001);
+            assert!((actual.max.y - expected.max.y).abs() < 0.001);
+        }
+        let clamped =
+            pdf_bounds_to_display_rect(draw, [-50.0, -20.0, 500.0, 400.0], 300.0, 200.0, 0)
+                .unwrap();
+        assert_eq!(clamped, draw);
+        assert!(pdf_bounds_to_display_rect(draw, bounds, 0.0, 200.0, 0).is_none());
+        assert!(
+            pdf_bounds_to_display_rect(draw, [30.0, 20.0, 30.0, 60.0], 300.0, 200.0, 0).is_none()
+        );
+    }
+
+    #[test]
+    fn pdf_viewer_draws_search_highlights_and_status() {
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pdf/searchable.pdf");
+        let Preview::Pdf(preview) = fs::preview_file(&fixture).unwrap() else {
+            panic!("search fixture should be a PDF");
+        };
+        let pages = fs::extract_pdf_text(preview.data.clone()).unwrap();
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let p = Palette::new(ThemeName::Mint);
+        let color = egui::ColorImage::from_rgba_unmultiplied(
+            [preview.page.width, preview.page.height],
+            &preview.page.pixels,
+        );
+        let texture = ctx.load_texture(
+            "viewer-pdf-search-draw",
+            color,
+            egui::TextureOptions::LINEAR,
+        );
+        let texture_id = texture.id();
+        let mut viewer = viewer_for_scroll_test(0.0, 0.0);
+        viewer.name = "searchable.pdf".to_owned();
+        viewer.content = ViewerContent::Pdf(PdfViewer {
+            texture,
+            width: preview.page.width,
+            height: preview.page.height,
+            page_index: 0,
+            page_count: preview.page.page_count,
+            file_size: preview.file_size,
+            data: preview.data,
+            pending: None,
+            error: None,
+            search_text: Some(Arc::new(pages)),
+        });
+        viewer.fit = true;
+        viewer.image_rotation = 1;
+        viewer.search.open = true;
+        viewer.search.query = "alpha".to_owned();
+        assert_eq!(apply_pdf_search(&mut viewer, true), None);
+        let mut action = None;
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0))),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(raw, |ui| {
+            draw_viewer(ui, &p, &mut viewer, &mut action, false);
+        });
+
+        fn collect(
+            shape: &egui::epaint::Shape,
+            texts: &mut Vec<String>,
+            rects: &mut Vec<egui::epaint::RectShape>,
+            meshes: &mut Vec<egui::Mesh>,
+        ) {
+            match shape {
+                egui::epaint::Shape::Text(text) => texts.push(text.galley.text().to_owned()),
+                egui::epaint::Shape::Rect(rect) => rects.push(rect.clone()),
+                egui::epaint::Shape::Mesh(mesh) => meshes.push(mesh.as_ref().clone()),
+                egui::epaint::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        collect(shape, texts, rects, meshes);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut texts = Vec::new();
+        let mut rects = Vec::new();
+        let mut meshes = Vec::new();
+        for clipped in &output.shapes {
+            collect(&clipped.shape, &mut texts, &mut rects, &mut meshes);
+        }
+        let drawn = texts.join("\n");
+        assert!(drawn.contains("1 / 2 件"), "drawn: {drawn}");
+
+        let current_color = Color32::from_rgba_unmultiplied(255, 142, 0, 120);
+        let other_color = Color32::from_rgba_unmultiplied(255, 218, 0, 65);
+        let current: Vec<_> = rects
+            .iter()
+            .filter(|rect| rect.fill == current_color)
+            .collect();
+        let others: Vec<_> = rects
+            .iter()
+            .filter(|rect| rect.fill == other_color)
+            .collect();
+        assert_eq!(current.len(), 1);
+        assert_eq!(others.len(), 1);
+
+        let mesh = meshes
+            .iter()
+            .find(|mesh| mesh.texture_id == texture_id)
+            .expect("the PDF page texture should be drawn");
+        let mesh_bounds = Rect::from_min_max(
+            Pos2::new(
+                mesh.vertices
+                    .iter()
+                    .map(|v| v.pos.x)
+                    .fold(f32::INFINITY, f32::min),
+                mesh.vertices
+                    .iter()
+                    .map(|v| v.pos.y)
+                    .fold(f32::INFINITY, f32::min),
+            ),
+            Pos2::new(
+                mesh.vertices
+                    .iter()
+                    .map(|v| v.pos.x)
+                    .fold(f32::NEG_INFINITY, f32::max),
+                mesh.vertices
+                    .iter()
+                    .map(|v| v.pos.y)
+                    .fold(f32::NEG_INFINITY, f32::max),
+            ),
+        );
+        for rect in current.iter().chain(others.iter()) {
+            assert!(rect.rect.width() > 1.0 && rect.rect.height() > 0.5);
+            assert!(
+                mesh_bounds.contains_rect(rect.rect),
+                "{:?} not in {:?}",
+                rect.rect,
+                mesh_bounds
+            );
+        }
+        assert_ne!(current[0].rect, others[0].rect);
+        output.drop_without_applying_deltas();
     }
 
     #[test]
@@ -16523,6 +17179,7 @@ mod tests {
             data: preview.data,
             pending: None,
             error: None,
+            search_text: None,
         });
         viewer.fit = true;
         viewer.image_rotation = 1;

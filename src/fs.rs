@@ -3145,6 +3145,264 @@ pub fn render_pdf_page(data: Arc<Vec<u8>>, page_index: usize) -> Result<PdfPageP
     rendered.unwrap_or_else(|_| Err("PDF の描画中にエラーが発生しました".to_owned()))
 }
 
+/// Searchable text extracted from one PDF page.
+///
+/// `bounds` has one entry per Unicode scalar in `text`; synthetic spaces and
+/// line breaks have no bounds. Coordinates are top-left-origin page points at
+/// 1x, matching `width` and `height`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PdfTextPage {
+    pub text: String,
+    pub bounds: Vec<Option<[f32; 4]>>,
+    pub width: f32,
+    pub height: f32,
+}
+
+struct ExtractedGlyph {
+    text: String,
+    bounds: Option<[f32; 4]>,
+    origin: [f32; 2],
+    height: f32,
+    vertical: bool,
+}
+
+#[derive(Hash, PartialEq, Eq)]
+struct GlyphKey {
+    transform: [u64; 6],
+    text: String,
+}
+
+#[derive(Default)]
+struct PdfTextExtractor {
+    glyphs: Vec<ExtractedGlyph>,
+    seen: HashSet<GlyphKey>,
+}
+
+impl hayro::hayro_interpret::Device<'_> for PdfTextExtractor {
+    fn draw_path(
+        &mut self,
+        _: &hayro::kurbo::BezPath,
+        _: hayro::hayro_interpret::DrawProps<'_>,
+        _: &hayro::hayro_interpret::DrawMode,
+    ) {
+    }
+
+    fn push_clip_path(&mut self, _: &hayro::hayro_interpret::ClipPath) {}
+
+    fn push_transparency_group(
+        &mut self,
+        _: f32,
+        _: Option<hayro::hayro_interpret::SoftMask<'_>>,
+        _: hayro::hayro_interpret::BlendMode,
+        _: bool,
+        _: bool,
+    ) {
+    }
+
+    fn draw_glyph_run(
+        &mut self,
+        glyph_run: &hayro::hayro_interpret::font::GlyphRun<'_, '_>,
+        props: hayro::hayro_interpret::DrawProps<'_>,
+        _: &hayro::hayro_interpret::DrawMode,
+    ) {
+        use hayro::hayro_interpret::font::Glyph;
+        use hayro::hayro_interpret::hayro_cmap::WritingMode;
+        use hayro::kurbo::{Point, Shape as _};
+
+        let vertical = glyph_run.writing_mode() == WritingMode::Vertical;
+        for glyph in glyph_run.glyphs() {
+            let Some(unicode) = glyph.as_unicode() else {
+                continue;
+            };
+            let text = match unicode {
+                hayro::hayro_interpret::hayro_cmap::BfString::Char(ch) => ch.to_string(),
+                hayro::hayro_interpret::hayro_cmap::BfString::String(text) => text,
+            };
+            if text.is_empty() {
+                continue;
+            }
+            let transform = props.transform * glyph.transform();
+            let [a, b, c, d, e, f] = transform.as_coeffs();
+            let key = GlyphKey {
+                transform: [
+                    a.to_bits(),
+                    b.to_bits(),
+                    c.to_bits(),
+                    d.to_bits(),
+                    e.to_bits(),
+                    f.to_bits(),
+                ],
+                text: text.clone(),
+            };
+            if !self.seen.insert(key) {
+                continue;
+            }
+            let bounds = match &**glyph {
+                Glyph::Outline(outline) => {
+                    let path = outline.outline();
+                    let bbox = path.bounding_box();
+                    if bbox.width() > 0.0 && bbox.height() > 0.0 {
+                        let rect = transform.transform_rect_bbox(bbox);
+                        (rect.width() > 0.0
+                            && rect.height() > 0.0
+                            && rect.x0.is_finite()
+                            && rect.y0.is_finite()
+                            && rect.x1.is_finite()
+                            && rect.y1.is_finite())
+                        .then_some([
+                            rect.x0 as f32,
+                            rect.y0 as f32,
+                            rect.x1 as f32,
+                            rect.y1 as f32,
+                        ])
+                    } else {
+                        None
+                    }
+                }
+                Glyph::Type3(_) => None,
+            };
+            let origin = transform * Point::ZERO;
+            let height = bounds
+                .map(|rect| rect[3] - rect[1])
+                .filter(|height| *height > 0.0)
+                .unwrap_or_else(|| (b * b + d * d).sqrt() as f32 * 1000.0);
+            self.glyphs.push(ExtractedGlyph {
+                text,
+                bounds,
+                origin: [origin.x as f32, origin.y as f32],
+                height: height.max(1.0),
+                vertical,
+            });
+        }
+    }
+
+    fn draw_image(
+        &mut self,
+        _: hayro::hayro_interpret::Image<'_, '_>,
+        _: hayro::hayro_interpret::ImageDrawProps<'_>,
+    ) {
+    }
+
+    fn pop_clip(&mut self) {}
+
+    fn pop_transparency_group(&mut self) {}
+}
+
+fn assemble_pdf_text(glyphs: &[ExtractedGlyph]) -> (String, Vec<Option<[f32; 4]>>) {
+    let mut text = String::new();
+    let mut bounds = Vec::new();
+    let mut previous: Option<&ExtractedGlyph> = None;
+    let mut previous_box: Option<[f32; 4]> = None;
+    for glyph in glyphs {
+        let normalized: String = glyph
+            .text
+            .chars()
+            .map(|ch| if ch.is_whitespace() { ' ' } else { ch })
+            .collect();
+        let whitespace_only = normalized.chars().all(char::is_whitespace);
+        let mut new_line = previous.is_some_and(|previous| previous.vertical != glyph.vertical);
+        if let Some(previous) = previous {
+            if previous.vertical != glyph.vertical {
+                new_line = true;
+            } else if glyph.vertical {
+                let previous_x = previous
+                    .bounds
+                    .map(|bounds| (bounds[0] + bounds[2]) / 2.0)
+                    .unwrap_or(previous.origin[0]);
+                let current_x = glyph
+                    .bounds
+                    .map(|bounds| (bounds[0] + bounds[2]) / 2.0)
+                    .unwrap_or(glyph.origin[0]);
+                new_line = (current_x - previous_x).abs() > previous.height.max(glyph.height) * 0.6;
+            } else {
+                let baseline_change = (glyph.origin[1] - previous.origin[1]).abs();
+                new_line = baseline_change > previous.height.max(glyph.height) * 0.55;
+            }
+        }
+        if new_line {
+            previous_box = None;
+        }
+        if !new_line
+            && !glyph.vertical
+            && !whitespace_only
+            && !text.is_empty()
+            && !text.ends_with(char::is_whitespace)
+        {
+            if let (Some(previous_box), Some(glyph_bounds)) = (previous_box, glyph.bounds) {
+                let gap = glyph_bounds[0] - previous_box[2];
+                let line_height = previous
+                    .map_or(glyph.height, |previous| previous.height)
+                    .max(glyph.height);
+                // Helvetica and other outline fonts have noticeable ink gaps
+                // inside a word because glyph boxes exclude side bearings.
+                // Real inter-word gaps in the fixture are at least ~0.4 em,
+                // while intra-word gaps stay below ~0.22 em.
+                if gap > line_height * 0.3 {
+                    text.push(' ');
+                    bounds.push(None);
+                }
+            }
+        }
+        if new_line && !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+            bounds.push(None);
+        }
+        for ch in normalized.chars() {
+            // Repeated glyphs can come from separate fill/stroke passes. Keep
+            // one logical copy, without producing doubled spaces for explicit
+            // space glyphs adjacent to a geometric gap.
+            if ch == ' ' && (text.ends_with(' ') || text.ends_with('\n')) {
+                continue;
+            }
+            text.push(ch);
+            bounds.push(glyph.bounds);
+        }
+        if !whitespace_only {
+            previous_box = glyph.bounds;
+        }
+        previous = Some(glyph);
+    }
+    (text, bounds)
+}
+
+/// Extract text and top-left-origin glyph bounds for every page.
+pub fn extract_pdf_text(data: Arc<Vec<u8>>) -> Result<Vec<PdfTextPage>, String> {
+    let extracted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        use hayro::hayro_interpret::{
+            interpret_page, Context, InterpreterCache, InterpreterSettings, TransformExt,
+        };
+        use hayro::kurbo::Rect;
+
+        let pdf = hayro::hayro_syntax::Pdf::new(data)
+            .map_err(|err| format!("PDF を読み込めません: {err}"))?;
+        let pages = pdf.pages();
+        let cache = InterpreterCache::new();
+        let settings = InterpreterSettings::default();
+        let mut extracted = Vec::with_capacity(pages.len());
+        for page in pages.iter() {
+            let (width, height) = page.render_dimensions();
+            let mut context = Context::new(
+                page.initial_transform(true).to_kurbo(),
+                Rect::new(0.0, 0.0, f64::from(width), f64::from(height)),
+                &cache,
+                pdf.xref(),
+                settings.clone(),
+            );
+            let mut device = PdfTextExtractor::default();
+            interpret_page(page, &mut context, &mut device);
+            let (text, bounds) = assemble_pdf_text(&device.glyphs);
+            extracted.push(PdfTextPage {
+                text,
+                bounds,
+                width,
+                height,
+            });
+        }
+        Ok(extracted)
+    }));
+    extracted.unwrap_or_else(|_| Err("PDF の文字抽出中にエラーが発生しました".to_owned()))
+}
+
 fn preview_pdf(bytes: Vec<u8>, size: u64) -> Result<Preview, String> {
     let data = Arc::new(bytes);
     let page = render_pdf_page(data.clone(), 0)?;
@@ -4253,5 +4511,55 @@ mod tests {
         assert!(!is_pdf_name("manual.txt"));
         assert_eq!(pdf_page_render_scale(612.0, 792.0), 2.0);
         assert!(pdf_page_render_scale(5000.0, 5000.0) < 1.0);
+    }
+
+    #[test]
+    fn pdf_text_extraction_preserves_page_text_and_glyph_bounds() {
+        let fixture = |name: &str| {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/pdf")
+                .join(name);
+            extract_pdf_text(Arc::new(fs::read(path).unwrap())).unwrap()
+        };
+        let compact = |text: &str| -> String {
+            text.chars()
+                .filter(|ch| !ch.is_whitespace())
+                .flat_map(char::to_lowercase)
+                .collect()
+        };
+
+        let pages = fixture("searchable.pdf");
+        assert_eq!(pages.len(), 2);
+        assert_eq!((pages[0].width, pages[0].height), (300.0, 200.0));
+        let first = compact(&pages[0].text);
+        assert!(first.contains("spearmintpdfsearch"), "{first}");
+        assert!(first.contains("alphabetaalpha"), "{first}");
+        assert!(first.contains("needlenear"), "{first}");
+        let second = compact(&pages[1].text);
+        assert!(second.contains("secondpage"), "{second}");
+        assert!(second.contains("needleinpagetwo"), "{second}");
+        assert!(second.contains("thetathetatheta"), "{second}");
+
+        for page in &pages {
+            assert_eq!(page.bounds.len(), page.text.chars().count());
+            let mut visible = 0;
+            for (ch, bounds) in page.text.chars().zip(&page.bounds) {
+                if ch.is_whitespace() {
+                    continue;
+                }
+                visible += 1;
+                let bounds = bounds.expect("printed glyph should have bounds");
+                assert!(bounds[0] >= 0.0 && bounds[1] >= 0.0);
+                assert!(bounds[2] > bounds[0] && bounds[3] > bounds[1]);
+                assert!(bounds[2] <= page.width && bounds[3] <= page.height);
+            }
+            assert!(visible > 20);
+        }
+
+        let empty = fixture("two_pages.pdf");
+        assert_eq!(empty.len(), 2);
+        assert!(empty
+            .iter()
+            .all(|page| page.text.is_empty() && page.bounds.is_empty()));
     }
 }
