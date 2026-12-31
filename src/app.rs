@@ -676,6 +676,10 @@ impl ViewerState {
         let (width, height) = match &self.content {
             ViewerContent::Image(image) => (image.width as f32, image.height as f32),
             ViewerContent::Pdf(pdf) => (pdf.width as f32, pdf.height as f32),
+            ViewerContent::Video(_) => (
+                crate::video::FRAME_WIDTH as f32,
+                crate::video::FRAME_HEIGHT as f32,
+            ),
             _ => return,
         };
         let old_size = oriented_image_size(width, height, self.image_rotation);
@@ -7436,6 +7440,20 @@ impl SpearmintApp {
                 self.toggle_viewer_video_pause();
                 return false;
             }
+            let rotate_ccw = ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::R));
+            let rotate_cw = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::R));
+            if rotate_ccw {
+                if let Some(Modal::Viewer(viewer)) = self.modal.as_mut() {
+                    viewer.rotate_image(false);
+                }
+                return false;
+            }
+            if rotate_cw {
+                if let Some(Modal::Viewer(viewer)) = self.modal.as_mut() {
+                    viewer.rotate_image(true);
+                }
+                return false;
+            }
             let seek_delta = if ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::ArrowLeft)) {
                 Some(-VIDEO_SEEK_LARGE_SECS)
             } else if ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::ArrowRight)) {
@@ -11063,7 +11081,10 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 12] = [
             ("G / Shift+G", "先頭 / 末尾へ"),
             ("+ / -", "画像を拡大・縮小"),
             ("[ / ]", "画像をフィット / 100% 表示"),
-            ("R / Shift+R", "画像・PDF を右 / 左に 90° 回転（表示のみ）"),
+            (
+                "R / Shift+R",
+                "画像・PDF・動画を右 / 左に 90° 回転（表示のみ）",
+            ),
             (
                 "PDF",
                 "↑ / ↓（画面内に収まっているとき）・ PgUp / PgDn: 前 / 次のページ ・ Home / End または G / Shift+G: 最初 / 最後",
@@ -13661,17 +13682,26 @@ fn draw_viewer(
             }
             meta
         }
-        ViewerContent::Video(video) => format!(
-            "{} ・ {} × {} ・ {}",
-            video.info.format,
-            video.info.width,
-            video.info.height,
-            video
-                .info
-                .duration
-                .map(format_playback_elapsed)
-                .unwrap_or_else(|| "長さ不明".to_owned())
-        ),
+        ViewerContent::Video(video) => {
+            let mut meta = format!(
+                "{} ・ {} × {} ・ {}",
+                video.info.format,
+                video.info.width,
+                video.info.height,
+                video
+                    .info
+                    .duration
+                    .map(format_playback_elapsed)
+                    .unwrap_or_else(|| "長さ不明".to_owned())
+            );
+            if !viewer.image_rotation.is_multiple_of(4) {
+                meta.push_str(&format!(
+                    " ・ 回転 {}°",
+                    (viewer.image_rotation % 4) as u16 * 90
+                ));
+            }
+            meta
+        }
     };
     if !fullscreen {
         if !meta.is_empty() {
@@ -14082,21 +14112,16 @@ fn draw_viewer(
                 }
                 ViewerContent::Video(video) => {
                     if let Some(texture) = &video.texture {
+                        let rotation = viewer.image_rotation % 4;
                         let frame_w = crate::video::FRAME_WIDTH as f32;
                         let frame_h = crate::video::FRAME_HEIGHT as f32;
-                        let scale = (content_rect.width() / frame_w)
-                            .min(content_rect.height() / frame_h)
+                        let oriented = oriented_image_size(frame_w, frame_h, rotation);
+                        let scale = (content_rect.width() / oriented.x)
+                            .min(content_rect.height() / oriented.y)
                             .max(0.01);
-                        let target = Rect::from_center_size(
-                            content_rect.center(),
-                            Vec2::new(frame_w * scale, frame_h * scale),
-                        );
-                        child.painter().image(
-                            texture.id(),
-                            target,
-                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                            Color32::WHITE,
-                        );
+                        let target =
+                            Rect::from_center_size(content_rect.center(), oriented * scale);
+                        draw_rotated_texture(child.painter(), texture.id(), target, rotation);
                     } else {
                         child.vertical_centered(|ui| {
                             ui.add_space((view_h / 2.0 - 24.0).max(8.0));
@@ -14169,7 +14194,7 @@ fn draw_viewer(
                     "Space: 再生 / 一時停止"
                 };
                 format!(
-                    "{toggle} ・ ← / →: 5秒シーク ・ Shift+← / →: 30秒 ・ F: 全画面 ・ Enter / V / Q / Esc: 閉じる"
+                    "{toggle} ・ ← / →: 5秒シーク ・ Shift+← / →: 30秒 ・ R / Shift+R: 回転 ・ F: 全画面 ・ Enter / V / Q / Esc: 閉じる"
                 )
             }
         }
@@ -17351,6 +17376,128 @@ mod tests {
         assert!(normal_texts.contains("再生中"), "{normal_texts}");
         assert!(fullscreen_height > normal_height);
         assert!(fullscreen_height >= 599.0);
+    }
+
+    #[test]
+    fn video_rotation_cycles_and_draws_the_frame_rotated() {
+        fn find_texture_mesh(
+            shape: &egui::epaint::Shape,
+            id: egui::TextureId,
+        ) -> Option<&egui::Mesh> {
+            match shape {
+                egui::epaint::Shape::Mesh(mesh) if mesh.texture_id == id => Some(mesh),
+                egui::epaint::Shape::Vec(shapes) => {
+                    shapes.iter().find_map(|shape| find_texture_mesh(shape, id))
+                }
+                _ => None,
+            }
+        }
+
+        fn collect_texts(shape: &egui::epaint::Shape, texts: &mut Vec<String>) {
+            match shape {
+                egui::epaint::Shape::Text(text) => texts.push(text.galley.text().to_owned()),
+                egui::epaint::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        collect_texts(shape, texts);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let p = Palette::new(ThemeName::Mint);
+        let texture = ctx.load_texture(
+            "viewer-rotated-video",
+            egui::ColorImage::from_rgba_unmultiplied([2, 1], &[255, 0, 0, 255, 0, 255, 0, 255]),
+            egui::TextureOptions::LINEAR,
+        );
+        let texture_id = texture.id();
+        let mut viewer = viewer_for_scroll_test(0.0, 0.0);
+        viewer.name = "rotated.mp4".to_owned();
+        viewer.content = ViewerContent::Video(ViewerVideo {
+            info: crate::video::VideoInfo {
+                width: 1920,
+                height: 1080,
+                duration: Some(Duration::from_secs(100)),
+                has_audio: true,
+                format: "MP4".to_owned(),
+                size: 0,
+            },
+            texture: Some(texture),
+            position: Duration::from_secs(10),
+            paused: false,
+            finished: false,
+            scrub: None,
+        });
+        viewer.rotate_image(true);
+        assert_eq!(viewer.image_rotation, 1);
+        let mut action = None;
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0))),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(raw, |ui| {
+            draw_viewer(ui, &p, &mut viewer, &mut action, false);
+        });
+        let mesh = output
+            .shapes
+            .iter()
+            .find_map(|clipped| find_texture_mesh(&clipped.shape, texture_id))
+            .expect("the rotated video frame should be drawn");
+        let min_x = mesh
+            .vertices
+            .iter()
+            .map(|vertex| vertex.pos.x)
+            .fold(f32::INFINITY, f32::min);
+        let max_x = mesh
+            .vertices
+            .iter()
+            .map(|vertex| vertex.pos.x)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let min_y = mesh
+            .vertices
+            .iter()
+            .map(|vertex| vertex.pos.y)
+            .fold(f32::INFINITY, f32::min);
+        let max_y = mesh
+            .vertices
+            .iter()
+            .map(|vertex| vertex.pos.y)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let width = max_x - min_x;
+        let height = max_y - min_y;
+        assert!(
+            (height / width - 1280.0 / 720.0).abs() < 0.01,
+            "a 16:9 video rotated 90 degrees should be 9:16"
+        );
+        let uv_at = |x: f32, y: f32| -> Pos2 {
+            mesh.vertices
+                .iter()
+                .find(|vertex| (vertex.pos.x - x).abs() < 0.01 && (vertex.pos.y - y).abs() < 0.01)
+                .expect("mesh should have a vertex at each corner")
+                .uv
+        };
+        assert_eq!(uv_at(min_x, min_y), Pos2::new(0.0, 1.0));
+        assert_eq!(uv_at(max_x, min_y), Pos2::new(0.0, 0.0));
+        assert_eq!(uv_at(max_x, max_y), Pos2::new(1.0, 0.0));
+        assert_eq!(uv_at(min_x, max_y), Pos2::new(1.0, 1.0));
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            collect_texts(&clipped.shape, &mut texts);
+        }
+        let drawn = texts.join("\n");
+        assert!(drawn.contains("回転 90°"), "drawn: {drawn}");
+        assert!(drawn.contains("R / Shift+R: 回転"), "drawn: {drawn}");
+        output.drop_without_applying_deltas();
+
+        viewer.rotate_image(false);
+        assert_eq!(viewer.image_rotation, 0);
+        viewer.rotate_image(false);
+        assert_eq!(viewer.image_rotation, 3);
+        viewer.rotate_image(true);
+        assert_eq!(viewer.image_rotation, 0);
     }
 
     #[test]
