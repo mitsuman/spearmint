@@ -12,11 +12,11 @@
 | Windows | `%APPDATA%\Spearmint\config.json` |
 | Linux | `$XDG_CONFIG_HOME/spearmint/config.json`（未設定なら `~/.config/spearmint/config.json`） |
 
-保存する項目：`theme`、`show_hidden`、`scanlines`、`show_key_hints`（最下部のキーストリップを表示）、`filer_font_size`（ファイル一覧の文字サイズ。`small` / `standard` / `large` / `extra_large`、既定は `standard`）、`sort_left`、`sort_right`、`left_path`、`right_path`、`jump_dirs`（`J` の登録先）、`external_editor`（外部エディタのフルパス）、`file_mask_left` / `file_mask_right`、`audio_loop_one`（1曲ループ）、`history_left` / `history_right`（各最大 256 件）、`back_left` / `back_right`、`forward_left` / `forward_right`、`saved_network_targets` / `saved_remote_targets`（接続に成功した N の手入力接続先。各最大 16 件、新しい順）。
+保存する項目：`theme`、`show_hidden`、`scanlines`、`show_key_hints`（最下部のキーストリップを表示）、`filer_font_size`（ファイル一覧の文字サイズ。`small` / `standard` / `large` / `extra_large`、既定は `standard`）、`sort_left`、`sort_right`、`left_path`、`right_path`、`jump_dirs`（`J` の登録先）、`external_editor`（外部エディタのフルパス）、`file_mask_left` / `file_mask_right`、`audio_loop_one`（1曲ループ）、`history_left` / `history_right`（各最大 256 件。有効な SSH / SCP リモートパスを含む）、`back_left` / `back_right`、`forward_left` / `forward_right`（有効な SSH / SCP リモートパスを含む）、`saved_network_targets` / `saved_remote_targets`（接続に成功した N の手入力接続先。各最大 16 件、新しい順）。
 
 ファイル一覧の文字サイズは、設定画面「表示」の「ファイル一覧の文字サイズ」で「小 / 標準 / 大 / 特大」から選べます。ファイル一覧の名前・列見出し・パス・フッター・サムネイルの文字に反映され、行の高さと列幅も連動します。既定は「標準」で、既存の設定ファイルの表示は変わりません。
 
-上部の `SPEARMINT` の横にはバージョン番号（例: `v0.3.61`）を表示します。画面最下部のキーストリップには `?`・`R`・`F3`・`F4`・`C`・`M`・`K`・`D`・`F9`・`Q` に続けて `H 履歴`・`J 登録先`・`L 場所`・`N ネットワーク`・`Z 設定` を同じキーキャップ表示で並べ、各ボタンはクリックでも操作できます。設定画面の「画面最下部にキーの説明を表示」を OFF にすると、最下部のキーストリップ全体を非表示にします。既定は ON で、設定ファイルに `show_key_hints` として保存されます。ウィンドウが狭いときは文字と余白を詰めて 1 行に収めます。
+上部の `SPEARMINT` の横にはバージョン番号（例: `v0.3.62`）を表示します。画面最下部のキーストリップには `?`・`R`・`F3`・`F4`・`C`・`M`・`K`・`D`・`F9`・`Q` に続けて `H 履歴`・`J 登録先`・`L 場所`・`N ネットワーク`・`Z 設定` を同じキーキャップ表示で並べ、各ボタンはクリックでも操作できます。設定画面の「画面最下部にキーの説明を表示」を OFF にすると、最下部のキーストリップ全体を非表示にします。既定は ON で、設定ファイルに `show_key_hints` として保存されます。ウィンドウが狭いときは文字と余白を詰めて 1 行に収めます。
 
 ## 現時点の制限
 

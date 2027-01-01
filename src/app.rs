@@ -2641,8 +2641,9 @@ impl SpearmintApp {
     }
 
     fn save_config_if_changed(&mut self) {
-        // A remote location is intentionally session-only: keep the last
-        // local folder in config so the next launch never dials a host.
+        // The current remote location is intentionally session-only: keep the
+        // last local folder in config so the next launch never dials a host.
+        // Its history entries may be saved, but only open when chosen.
         let left = if remote::is_remote(&self.left.path)
             || archive::is_remote_backed(&self.left.path)
             || fs::is_webdav_mount_path(&self.left.path)
@@ -3000,16 +3001,7 @@ impl SpearmintApp {
     }
 
     fn history_entries_for(&self, side: Side) -> Vec<MenuEntry> {
-        let pane = self.pane(side);
-        pane.history
-            .iter()
-            .filter(|path| *path != &pane.path)
-            .map(|path| MenuEntry {
-                label: archive::location_name(path),
-                hint: archive::display_location(path),
-                target: MenuTarget::Location(path.clone()),
-            })
-            .collect()
+        history_menu_entries(self.pane(side))
     }
 
     fn build_menu(&self, kind: MenuKind) -> MenuModal {
@@ -5752,14 +5744,32 @@ fn saved_network_menu_entries(
     entries
 }
 
+/// Whether a location may be kept for later navigation (history, `H`, and
+/// Alt+Left/Right). Valid SSH / SCP locations are included; ephemeral WebDAV
+/// mounts and remote archive cache paths are not.
+fn is_saved_navigation_path(path: &Path) -> bool {
+    if archive::is_remote_backed(path) || fs::is_webdav_mount_path(path) {
+        return false;
+    }
+    !remote::is_remote(path) || remote::decode(path).is_some()
+}
+
+fn history_menu_entries(pane: &Pane) -> Vec<MenuEntry> {
+    pane.history
+        .iter()
+        .filter(|path| *path != &pane.path)
+        .map(|path| MenuEntry {
+            label: archive::location_name(path),
+            hint: archive::display_location(path),
+            target: MenuTarget::Location(path.clone()),
+        })
+        .collect()
+}
+
 fn paths_to_config(paths: &[PathBuf]) -> Vec<String> {
     paths
         .iter()
-        .filter(|path| {
-            !remote::is_remote(path)
-                && !archive::is_remote_backed(path)
-                && !fs::is_webdav_mount_path(path)
-        })
+        .filter(|path| is_saved_navigation_path(path))
         .map(|path| path.to_string_lossy().into_owned())
         .collect()
 }
@@ -5769,11 +5779,7 @@ fn paths_from_config(values: &[String]) -> Vec<PathBuf> {
         .iter()
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
-        .filter(|path| {
-            !remote::is_remote(path)
-                && !archive::is_remote_backed(path)
-                && !fs::is_webdav_mount_path(path)
-        })
+        .filter(|path| is_saved_navigation_path(path))
         .collect()
 }
 
@@ -5784,10 +5790,7 @@ fn history_from_config(values: &[String]) -> Vec<PathBuf> {
             continue;
         }
         let path = PathBuf::from(value);
-        if remote::is_remote(&path)
-            || archive::is_remote_backed(&path)
-            || fs::is_webdav_mount_path(&path)
-        {
+        if !is_saved_navigation_path(&path) {
             continue;
         }
         if !history.contains(&path) {
@@ -17893,7 +17896,7 @@ mod tests {
     }
 
     #[test]
-    fn session_remote_archive_paths_are_not_persisted_in_config() {
+    fn remote_history_is_persisted_but_ephemeral_remote_paths_are_not() {
         let local = "/tmp/local".to_owned();
         let remote = remote::encode(&remote::parse_target("alice@example.com:/srv/a").unwrap());
         let origin =
@@ -17901,27 +17904,61 @@ mod tests {
         let virtual_archive =
             archive::remote_archive_root(Path::new("/tmp/cache/item.rar"), &origin).unwrap();
         let webdav = fs::webdav_mount_root().join("session").join("shared");
+        let invalid_remote = PathBuf::from("spearmint-remote://not-valid");
         let paths = vec![
             PathBuf::from(&local),
-            remote,
+            remote.clone(),
             virtual_archive.clone(),
             webdav.clone(),
+            invalid_remote.clone(),
         ];
-        assert_eq!(paths_to_config(&paths), vec![local.clone()]);
+        let persisted = vec![local.clone(), remote.to_string_lossy().into_owned()];
+        assert_eq!(paths_to_config(&paths), persisted);
         let serialized = paths
             .iter()
             .map(|p| p.to_string_lossy().into_owned())
             .collect::<Vec<_>>();
-        assert_eq!(paths_from_config(&serialized), vec![PathBuf::from(&local)]);
+        assert_eq!(
+            paths_from_config(&serialized),
+            vec![PathBuf::from(&local), remote.clone()]
+        );
         assert_eq!(
             history_from_config(&serialized),
-            vec![PathBuf::from(&local)]
+            vec![PathBuf::from(&local), remote.clone()]
         );
+        assert!(history_from_config(&[invalid_remote.to_string_lossy().into_owned()]).is_empty());
         assert!(archive::is_remote_backed(&virtual_archive));
+        assert!(fs::is_webdav_mount_path(&webdav));
         assert_eq!(
             initial_path(webdav.to_str(), Path::new("/tmp/home")),
             PathBuf::from("/tmp/home")
         );
+    }
+
+    #[test]
+    fn restored_remote_history_is_offered_in_history_menu() {
+        let local = PathBuf::from("/tmp/local");
+        let remote = remote::encode(&remote::parse_target("alice@example.com:/srv/www").unwrap());
+        let values = [
+            local.to_string_lossy().into_owned(),
+            remote.to_string_lossy().into_owned(),
+        ];
+        let mut pane = Pane::new(local.clone(), SortSpec::default());
+        pane.history = history_from_config(&values);
+        pane.note_visit(&local);
+        assert!(pane.has_history());
+        let entries = history_menu_entries(&pane);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].label, "www");
+        assert_eq!(entries[0].hint, "alice@example.com:/srv/www");
+        assert_eq!(entries[0].target, MenuTarget::Location(remote.clone()));
+        match menu_target_action(&entries[0].target, Side::Right) {
+            ModalAction::GotoLocation(path, side) => {
+                assert_eq!(path, remote);
+                assert_eq!(side, Side::Right);
+            }
+            other => panic!("unexpected history action: {other:?}"),
+        }
     }
 
     #[test]

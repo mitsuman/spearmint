@@ -98,6 +98,8 @@ pub struct Config {
     #[serde(default)]
     pub audio_loop_one: bool,
     /// Per-pane migration history (`H`) and Alt+Left/Alt+Right stacks.
+    /// Valid SSH / SCP paths are kept; ephemeral WebDAV mounts and remote
+    /// archive cache paths are not.
     #[serde(default)]
     pub history_left: Vec<String>,
     #[serde(default)]
