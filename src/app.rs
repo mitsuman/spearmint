@@ -264,6 +264,85 @@ fn menu_target_action(target: &MenuTarget, side: Side) -> ModalAction {
     }
 }
 
+const WINDOWS_DRIVE_KEYS: [(Key, u8); 26] = [
+    (Key::A, b'A'),
+    (Key::B, b'B'),
+    (Key::C, b'C'),
+    (Key::D, b'D'),
+    (Key::E, b'E'),
+    (Key::F, b'F'),
+    (Key::G, b'G'),
+    (Key::H, b'H'),
+    (Key::I, b'I'),
+    (Key::J, b'J'),
+    (Key::K, b'K'),
+    (Key::L, b'L'),
+    (Key::M, b'M'),
+    (Key::N, b'N'),
+    (Key::O, b'O'),
+    (Key::P, b'P'),
+    (Key::Q, b'Q'),
+    (Key::R, b'R'),
+    (Key::S, b'S'),
+    (Key::T, b'T'),
+    (Key::U, b'U'),
+    (Key::V, b'V'),
+    (Key::W, b'W'),
+    (Key::X, b'X'),
+    (Key::Y, b'Y'),
+    (Key::Z, b'Z'),
+];
+
+/// Drive letter of an arbitrary Windows path (`D:\work` -> `D`).
+fn windows_drive_letter(path: &Path) -> Option<u8> {
+    let text = path.to_str()?;
+    let bytes = text.strip_prefix("\\\\?\\").unwrap_or(text).as_bytes();
+    (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+        .then(|| bytes[0].to_ascii_uppercase())
+}
+
+/// Drive letter only for a drive root such as `C:\` (not for files below it).
+fn windows_drive_root_letter(path: &Path) -> Option<u8> {
+    let text = path.to_str()?;
+    let bytes = text.strip_prefix("\\\\?\\").unwrap_or(text).as_bytes();
+    (bytes.len() == 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/'))
+    .then(|| bytes[0].to_ascii_uppercase())
+}
+
+fn adjacent_windows_drive(
+    drives: &[PathBuf],
+    current: Option<u8>,
+    forward: bool,
+) -> Option<PathBuf> {
+    if drives.is_empty() {
+        return None;
+    }
+    let current_index = current.and_then(|letter| {
+        drives
+            .iter()
+            .position(|drive| windows_drive_root_letter(drive) == Some(letter))
+    });
+    let index = match (current_index, forward) {
+        (Some(index), true) => (index + 1) % drives.len(),
+        (Some(index), false) => (index + drives.len() - 1) % drives.len(),
+        (None, true) => 0,
+        (None, false) => drives.len() - 1,
+    };
+    Some(drives[index].clone())
+}
+
+fn windows_drive_menu_index(entries: &[MenuEntry], letter: u8) -> Option<usize> {
+    entries.iter().position(|entry| match &entry.target {
+        MenuTarget::Location(path) => {
+            windows_drive_root_letter(path) == Some(letter.to_ascii_uppercase())
+        }
+        _ => false,
+    })
+}
+
 #[derive(Clone, Debug)]
 struct MenuModal {
     kind: MenuKind,
@@ -2280,6 +2359,24 @@ impl SpearmintApp {
         match horizontal_arrow_policy(self.active, direction) {
             HorizontalArrow::SwitchTo(side) => self.active = side,
             HorizontalArrow::Parent => self.go_up(self.active),
+        }
+    }
+
+    fn cycle_windows_drive(&mut self, forward: bool) {
+        if !cfg!(windows) {
+            return;
+        }
+        let mut drives: Vec<PathBuf> = fs::list_places()
+            .into_iter()
+            .filter(|place| place.kind == fs::PlaceKind::Drive)
+            .map(|place| place.path)
+            .collect();
+        drives.sort_by_key(|path| windows_drive_root_letter(path));
+        let current = windows_drive_letter(&self.pane(self.active).path);
+        if let Some(target) = adjacent_windows_drive(&drives, current, forward) {
+            if target != self.pane(self.active).path {
+                self.navigate(self.active, target, None);
+            }
         }
     }
 
@@ -6845,6 +6942,16 @@ impl SpearmintApp {
             self.pane_mut(self.active).move_page(1.0);
             return;
         }
+        if cfg!(windows) {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::ArrowLeft)) {
+                self.cycle_windows_drive(false);
+                return;
+            }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::ArrowRight)) {
+                self.cycle_windows_drive(true);
+                return;
+            }
+        }
 
         // Enter variants (must be checked before plain Enter).
         if consume_external_open_shortcut(ctx) {
@@ -7829,6 +7936,18 @@ impl SpearmintApp {
             for (key, index) in numeric_keys {
                 if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, key)) {
                     if index < len {
+                        menu.selected = index;
+                        menu.scroll_selected = true;
+                        jump = true;
+                    }
+                    break;
+                }
+            }
+        }
+        if cfg!(windows) && menu.kind == MenuKind::Places {
+            for (key, letter) in WINDOWS_DRIVE_KEYS {
+                if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, key)) {
+                    if let Some(index) = windows_drive_menu_index(&menu.entries, letter) {
                         menu.selected = index;
                         menu.scroll_selected = true;
                         jump = true;
@@ -10934,6 +11053,10 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 12] = [
             ("PgUp / PgDn", "ページ単位で移動"),
             ("Home / End", "先頭 / 末尾へ"),
             ("← / →", "左右のペインを移動（端のペインでは親フォルダへ）"),
+            (
+                "Windows: Ctrl+← / →",
+                "アクティブなペインを前 / 次のドライブへ切り替え（端は反対側へ）",
+            ),
             ("Tab", "左右のペインを切り替え"),
             ("O", "アクティブなペインを反対側のペインのフォルダへ移動"),
             (
@@ -10952,6 +11075,10 @@ const HELP_SECTIONS: [(&str, &[(&str, &str)]); 12] = [
             (
                 "H / J / L / N",
                 "履歴 / 登録先 / 場所 / ネットワークへジャンプ（H は a-z / 0-9 で絞り込み、← / → で左右の履歴）",
+            ),
+            (
+                "Windows: L → A〜Z",
+                "場所メニューを開き、続けてドライブ文字を押してそのドライブへ",
             ),
             ("Alt+← / →", "履歴を戻る / 進む"),
             ("Alt+↑ / ↓", "ページ単位で移動"),
@@ -11967,6 +12094,9 @@ fn draw_menu(
         }
         MenuKind::History => {
             "↑↓: 選択 ・ ←→/横スクロール: 左右履歴 ・ a-z/0-9: 絞り込み ・ Enter: 移動 ・ Esc: 戻る"
+        }
+        MenuKind::Places if cfg!(windows) => {
+            "↑↓: 選択 ・ A〜Z: ドライブへ ・ Enter / 0〜9: 移動 ・ Esc: 閉じる"
         }
         MenuKind::Places => "↑↓: 選択 ・ Enter / 0〜9: 移動 ・ Esc: 閉じる",
         MenuKind::Network => "↑↓: 選択 ・ Enter / 0〜9: 移動 / 接続 ・ Esc: 閉じる",
@@ -15820,6 +15950,91 @@ mod tests {
             horizontal_arrow_policy(Side::Right, Side::Right),
             HorizontalArrow::Parent
         );
+    }
+
+    #[test]
+    fn windows_drive_cycling_wraps_and_matches_drive_roots() {
+        let drives: Vec<PathBuf> = ["C:\\", "D:\\", "E:\\"]
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
+        assert_eq!(
+            adjacent_windows_drive(&drives, Some(b'C'), true),
+            Some(PathBuf::from("D:\\"))
+        );
+        assert_eq!(
+            adjacent_windows_drive(&drives, Some(b'D'), true),
+            Some(PathBuf::from("E:\\"))
+        );
+        assert_eq!(
+            adjacent_windows_drive(&drives, Some(b'E'), true),
+            Some(PathBuf::from("C:\\"))
+        );
+        assert_eq!(
+            adjacent_windows_drive(&drives, Some(b'C'), false),
+            Some(PathBuf::from("E:\\"))
+        );
+        assert_eq!(
+            adjacent_windows_drive(&drives, None, true),
+            Some(PathBuf::from("C:\\"))
+        );
+        assert_eq!(
+            adjacent_windows_drive(&drives, None, false),
+            Some(PathBuf::from("E:\\"))
+        );
+        assert_eq!(
+            adjacent_windows_drive(&drives, Some(b'Z'), true),
+            Some(PathBuf::from("C:\\"))
+        );
+        assert_eq!(adjacent_windows_drive(&[], None, true), None);
+
+        assert_eq!(
+            windows_drive_letter(Path::new("D:\\work\\song.mp3")),
+            Some(b'D')
+        );
+        assert_eq!(windows_drive_letter(Path::new("d:/work")), Some(b'D'));
+        assert_eq!(windows_drive_letter(Path::new(r"\\?\D:\work")), Some(b'D'));
+        assert_eq!(
+            windows_drive_letter(Path::new("\\\\server\\share\\song.mp3")),
+            None
+        );
+        assert_eq!(windows_drive_root_letter(Path::new("D:\\")), Some(b'D'));
+        assert_eq!(windows_drive_root_letter(Path::new("D:/")), Some(b'D'));
+        assert_eq!(windows_drive_root_letter(Path::new(r"\\?\D:\")), Some(b'D'));
+        assert_eq!(windows_drive_root_letter(Path::new("D:\\work")), None);
+    }
+
+    #[test]
+    fn windows_drive_menu_letters_select_only_drive_entries() {
+        let entries = vec![
+            MenuEntry {
+                label: "ホーム".to_owned(),
+                hint: "C:\\Users\\alice".to_owned(),
+                target: MenuTarget::Location(PathBuf::from("C:\\Users\\alice")),
+            },
+            MenuEntry {
+                label: "ドライブ C:".to_owned(),
+                hint: "C:\\".to_owned(),
+                target: MenuTarget::Location(PathBuf::from("C:\\")),
+            },
+            MenuEntry {
+                label: "ドライブ D:".to_owned(),
+                hint: "D:\\".to_owned(),
+                target: MenuTarget::Location(PathBuf::from("D:\\")),
+            },
+            MenuEntry {
+                label: "保存した接続先".to_owned(),
+                hint: "alice@example.com:/srv".to_owned(),
+                target: MenuTarget::SavedRemote("alice@example.com:/srv".to_owned()),
+            },
+        ];
+        assert_eq!(windows_drive_menu_index(&entries, b'C'), Some(1));
+        assert_eq!(windows_drive_menu_index(&entries, b'd'), Some(2));
+        assert_eq!(windows_drive_menu_index(&entries, b'E'), None);
+        assert_eq!(windows_drive_menu_index(&entries, b'A'), None);
+        assert_eq!(WINDOWS_DRIVE_KEYS.len(), 26);
+        assert_eq!(WINDOWS_DRIVE_KEYS[0].1, b'A');
+        assert_eq!(WINDOWS_DRIVE_KEYS[25].1, b'Z');
     }
 
     #[test]
