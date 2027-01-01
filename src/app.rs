@@ -3538,16 +3538,6 @@ impl SpearmintApp {
                     let _ = tx.send(AppEvent::AudioDone { id, result });
                     ctx.request_repaint();
                 });
-                let wake_cancel = cancel.clone();
-                let wake_ctx = self.ctx.clone();
-                thread::spawn(move || {
-                    while !wake_cancel.load(Ordering::Relaxed) {
-                        if !wake_ctx.input(|input| input.viewport().focused.unwrap_or(false)) {
-                            wake_ctx.request_repaint();
-                        }
-                        thread::sleep(Duration::from_millis(150));
-                    }
-                });
                 Ok(AudioBackendStart::Managed(AudioProcess {
                     id,
                     player,
@@ -6507,6 +6497,14 @@ fn remote_transfer_direction(
 // ---------------------------------------------------------------------------
 
 impl eframe::App for SpearmintApp {
+    fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // eframe skips `ui` while the window is minimized or occluded, but
+        // still calls `logic` for repaint requests. Keep draining worker
+        // events here so a finished track (or remote-audio download) starts
+        // the next track even when the window is not visible.
+        self.process_events();
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         theme::set_active_pixels_per_point(ctx.pixels_per_point());
