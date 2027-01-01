@@ -816,6 +816,15 @@ impl AudioPlayback {
     fn is_paused(&self) -> bool {
         self.paused_at.is_some()
     }
+
+    /// Path shown in the pane for the current track. Remote audio plays from
+    /// a temporary local download, but its pane entry is the queue's remote
+    /// path, which is also where "再生中の曲へ" should navigate.
+    fn source_path(&self) -> &Path {
+        self.queue
+            .get(self.queue_index)
+            .map_or(self.path.as_path(), PathBuf::as_path)
+    }
 }
 
 struct AudioProcess {
@@ -3786,13 +3795,11 @@ impl SpearmintApp {
     }
 
     fn goto_playing_track(&mut self) {
-        let Some(path) = self.audio_playback.as_ref().map(|playback| {
-            playback
-                .queue
-                .get(playback.queue_index)
-                .cloned()
-                .unwrap_or_else(|| playback.path.clone())
-        }) else {
+        let Some(path) = self
+            .audio_playback
+            .as_ref()
+            .map(|playback| playback.source_path().to_path_buf())
+        else {
             return;
         };
         let is_remote = remote::is_remote(&path);
@@ -8222,6 +8229,10 @@ impl SpearmintApp {
         let rect = ui.available_rect_before_wrap();
         let mut actions = Vec::new();
         let filer_scale = self.filer_font_size.scale();
+        let playing_path = self
+            .audio_playback
+            .as_ref()
+            .map(|playback| playback.source_path().to_path_buf());
         if self.thumbnail_view {
             let side = self.active;
             self.pane_rects = [Rect::NOTHING, Rect::NOTHING];
@@ -8244,6 +8255,7 @@ impl SpearmintApp {
                         p,
                         filer_scale,
                         drop_hover,
+                        playing_path.as_deref(),
                         Some(&mut state),
                     ),
                     Side::Right => draw_pane(
@@ -8255,6 +8267,7 @@ impl SpearmintApp {
                         p,
                         filer_scale,
                         drop_hover,
+                        playing_path.as_deref(),
                         Some(&mut state),
                     ),
                 };
@@ -8304,6 +8317,7 @@ impl SpearmintApp {
                 p,
                 filer_scale,
                 drop_side == Some(Side::Left),
+                playing_path.as_deref(),
                 None,
             ));
             actions.extend(draw_pane(
@@ -8315,6 +8329,7 @@ impl SpearmintApp {
                 p,
                 filer_scale,
                 drop_side == Some(Side::Right),
+                playing_path.as_deref(),
                 None,
             ));
         }
@@ -8701,6 +8716,10 @@ fn draw_playback_bar(ui: &mut Ui, p: &Palette, playback: &AudioPlayback, loop_on
     );
 }
 
+fn is_playing_entry(entry: &Entry, playing_path: Option<&Path>) -> bool {
+    !entry.is_parent() && playing_path.is_some_and(|path| entry.path.as_path() == path)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_pane(
     ui: &mut Ui,
@@ -8711,6 +8730,7 @@ fn draw_pane(
     p: &Palette,
     filer_scale: f32,
     drop_hover: bool,
+    playing_path: Option<&Path>,
     thumbnail: Option<&mut ThumbnailDrawState<'_>>,
 ) -> Vec<PaneAction> {
     let mut actions = Vec::new();
@@ -9168,6 +9188,7 @@ fn draw_pane(
             p,
             filer_scale,
             thumbnail,
+            playing_path,
             &mut actions,
         );
         if pane.loading {
@@ -9215,6 +9236,7 @@ fn draw_pane(
                     active,
                     p,
                     filer_scale,
+                    is_playing_entry(&entry, playing_path),
                     &mut actions,
                 );
             }
@@ -9295,6 +9317,7 @@ fn draw_thumbnail_grid(
     p: &Palette,
     filer_scale: f32,
     thumbnail: &mut ThumbnailDrawState<'_>,
+    playing_path: Option<&Path>,
     actions: &mut Vec<PaneAction>,
 ) {
     let columns = thumbnail_columns_for_width(list_rect.width());
@@ -9373,6 +9396,7 @@ fn draw_thumbnail_grid(
                     active,
                     p,
                     filer_scale,
+                    is_playing_entry(&entry, playing_path),
                     thumbnail,
                     actions,
                 );
@@ -9394,6 +9418,7 @@ fn draw_thumbnail_card(
     active: bool,
     p: &Palette,
     filer_scale: f32,
+    is_playing: bool,
     thumbnail: &mut ThumbnailDrawState<'_>,
     actions: &mut Vec<PaneAction>,
 ) {
@@ -9518,10 +9543,16 @@ fn draw_thumbnail_card(
     }
 
     let name_font = body_font((if low_dpi_text(ui) { 14.0 } else { 12.5 }) * filer_scale);
-    let raw_name = if entry.is_parent() { ".." } else { &entry.name };
+    let raw_name = if entry.is_parent() {
+        "..".to_owned()
+    } else if is_playing {
+        format!("♪ {}", entry.name)
+    } else {
+        entry.name.clone()
+    };
     let shown_name = elide_middle(
         ui,
-        raw_name,
+        &raw_name,
         &name_font,
         (card_rect.width() - 16.0).max(8.0),
     )
@@ -9532,7 +9563,7 @@ fn draw_thumbnail_card(
         Align2::CENTER_CENTER,
         &shown_name,
         name_font,
-        if selected {
+        if selected || is_playing {
             p.accent
         } else if is_marked {
             p.mark
@@ -9622,6 +9653,7 @@ fn draw_row(
     active: bool,
     p: &Palette,
     filer_scale: f32,
+    is_playing: bool,
     actions: &mut Vec<PaneAction>,
 ) {
     let (row_rect, response) = ui.allocate_exact_size(
@@ -9678,19 +9710,24 @@ fn draw_row(
 
     let cols = column_geom(row_rect.left(), row_rect.right(), filer_scale);
     let name_font = body_font((if low_dpi_text(ui) { 16.0 } else { 13.5 }) * filer_scale);
-    let shown_name = if entry.is_parent() {
+    let raw_name = if entry.is_parent() {
         "..".to_owned()
+    } else if is_playing {
+        format!("♪ {}", entry.name)
     } else {
-        elide_middle(
-            ui,
-            &entry.name,
-            &name_font,
-            (cols.name_right - cols.name_left).max(8.0),
-        )
-        .0
+        entry.name.clone()
     };
+    let shown_name = elide_middle(
+        ui,
+        &raw_name,
+        &name_font,
+        (cols.name_right - cols.name_left).max(8.0),
+    )
+    .0;
     let name_color = if on_cursor {
         p.on_accent
+    } else if is_playing {
+        p.accent
     } else if entry.is_parent() || is_marked {
         p.mark
     } else {
@@ -9771,7 +9808,7 @@ fn draw_row(
             actions.push(PaneAction::ContextMenu(side, pos));
         }
     }
-    if hovered && shown_name != entry.name && !entry.is_parent() {
+    if hovered && shown_name != raw_name && !entry.is_parent() {
         response.on_hover_text(&entry.name);
     }
 }
@@ -15391,6 +15428,125 @@ mod tests {
             ),
             Duration::from_millis(4500)
         );
+    }
+
+    #[test]
+    fn playing_track_marker_uses_the_queue_source_and_draws_in_pane_views() {
+        fn collect_texts(shape: &egui::epaint::Shape, texts: &mut Vec<String>) {
+            match shape {
+                egui::epaint::Shape::Text(text) => texts.push(text.galley.text().to_owned()),
+                egui::epaint::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        collect_texts(shape, texts);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        fn render(remote: &Path, playing_path: Option<&Path>, thumbnail: bool) -> Vec<String> {
+            let ctx = egui::Context::default();
+            theme::install_fonts(&ctx);
+            let p = Palette::new(ThemeName::Mint);
+            let entry = test_entry(
+                "song.mp3",
+                EntryKind::File,
+                remote.to_str().expect("test remote path is UTF-8"),
+            );
+            let mut pane = Pane::new(remote.to_path_buf(), SortSpec::default());
+            pane.rows = vec![entry];
+            pane.loaded = true;
+            pane.cursor = 0;
+            let thumbnails: HashMap<PathBuf, ThumbnailCacheEntry> = HashMap::new();
+            let mut thumbnail_state = ThumbnailDrawState {
+                cache: &thumbnails,
+                requests: Vec::new(),
+                columns: 1,
+            };
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0))),
+                ..Default::default()
+            };
+            let output = ctx.run_ui(raw, |ui| {
+                let rect = ui.available_rect_before_wrap();
+                if thumbnail {
+                    draw_pane(
+                        ui,
+                        rect,
+                        &mut pane,
+                        Side::Left,
+                        false,
+                        &p,
+                        1.0,
+                        false,
+                        playing_path,
+                        Some(&mut thumbnail_state),
+                    );
+                } else {
+                    draw_pane(
+                        ui,
+                        rect,
+                        &mut pane,
+                        Side::Left,
+                        false,
+                        &p,
+                        1.0,
+                        false,
+                        playing_path,
+                        None,
+                    );
+                }
+            });
+            let mut texts = Vec::new();
+            for clipped in &output.shapes {
+                collect_texts(&clipped.shape, &mut texts);
+            }
+            output.drop_without_applying_deltas();
+            texts
+        }
+
+        let remote =
+            remote::encode(&remote::parse_target("alice@example.com:/srv/song.mp3").unwrap());
+        let cache = PathBuf::from("/tmp/spearmint-audio/item.mp3");
+        let playback = AudioPlayback {
+            id: 7,
+            title: "Song".to_owned(),
+            artist: String::new(),
+            duration: Some(Duration::from_secs(100)),
+            path: cache.clone(),
+            queue: vec![remote.clone()],
+            queue_index: 0,
+            player: "ffplay".to_owned(),
+            started: Instant::now(),
+            position_base: Duration::ZERO,
+            paused_at: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            fade_out: None,
+            handle: None,
+        };
+        assert_eq!(
+            playback.source_path(),
+            remote.as_path(),
+            "remote audio should match the remote pane entry, not its local download"
+        );
+        let fallback = AudioPlayback {
+            queue: Vec::new(),
+            ..playback
+        };
+        assert_eq!(fallback.source_path(), cache.as_path());
+
+        for thumbnail in [false, true] {
+            let playing = render(&remote, Some(remote.as_path()), thumbnail);
+            assert!(
+                playing.iter().any(|text| text == "♪ song.mp3"),
+                "thumbnail={thumbnail}: {playing:?}"
+            );
+            let other_path = render(&remote, Some(cache.as_path()), thumbnail);
+            assert!(other_path.iter().any(|text| text == "song.mp3"));
+            assert!(!other_path.iter().any(|text| text.contains('♪')));
+            let no_audio = render(&remote, None, thumbnail);
+            assert!(!no_audio.iter().any(|text| text.contains('♪')));
+        }
     }
 
     #[test]
