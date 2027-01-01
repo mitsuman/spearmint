@@ -7426,6 +7426,9 @@ impl SpearmintApp {
 
     /// Returns true when the viewer should be closed.
     fn handle_viewer_keys(&mut self, ctx: &egui::Context) -> bool {
+        if !viewer_shortcuts_apply(&self.modal) {
+            return false;
+        }
         let search_open = matches!(
             self.modal.as_ref(),
             Some(Modal::Viewer(viewer)) if viewer.search.open
@@ -13151,6 +13154,12 @@ fn viewer_is_searchable(viewer: &ViewerState) -> bool {
     }
 }
 
+/// Viewer shortcuts such as F and `/` must not run while another modal owns
+/// the keyboard (for example, F applies name sorting in the `S` menu).
+fn viewer_shortcuts_apply(modal: &Option<Modal>) -> bool {
+    matches!(modal, Some(Modal::Viewer(_)))
+}
+
 fn is_markdown_name(name: &str) -> bool {
     matches!(
         name.rsplit_once('.')
@@ -16691,6 +16700,20 @@ mod tests {
         sort.move_selection(1);
         assert_eq!(sort.key, SortKey::Size);
         assert_eq!(sort.spec(), SortSpec::new(SortKey::Size, true));
+    }
+
+    #[test]
+    fn sort_modal_does_not_hand_f_to_the_viewer_shortcut_handler() {
+        let sort = Modal::Sort(SortModal {
+            side: Side::Left,
+            key: SortKey::Size,
+            descending: false,
+        });
+        assert!(!viewer_shortcuts_apply(&Some(sort)));
+        assert!(!viewer_shortcuts_apply(&None));
+        assert!(viewer_shortcuts_apply(&Some(Modal::Viewer(
+            viewer_for_scroll_test(0.0, 0.0),
+        ))));
     }
 
     #[test]
