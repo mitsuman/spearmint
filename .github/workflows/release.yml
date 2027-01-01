@@ -1,0 +1,104 @@
+name: Publish latest main
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency:
+  group: latest-main-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish latest main build
+    if: >-
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_branch == 'main'
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Check that the CI commit is still the main tip
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          main_sha="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq .object.sha)"
+          if [ "$main_sha" = "$HEAD_SHA" ]; then
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Skipping: ${HEAD_SHA} is not the current main tip (${main_sha})."
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v7
+        if: steps.check.outputs.publish == 'true'
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+
+      - name: Read version from Cargo.toml
+        if: steps.check.outputs.publish == 'true'
+        id: version
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Download CI artifacts
+        if: steps.check.outputs.publish == 'true'
+        uses: actions/download-artifact@v7
+        with:
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+          path: release-assets
+          merge-multiple: true
+
+      - name: Publish GitHub Release
+        if: steps.check.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+          CI_RUN_URL: ${{ github.event.workflow_run.html_url }}
+        run: |
+          set -euo pipefail
+          ls -l release-assets
+          test -s release-assets/Spearmint-macOS.zip
+          test -s release-assets/Spearmint-Windows.zip
+          test -s release-assets/Spearmint-Linux-x86_64.tar.gz
+
+          tag="main-${SHA:0:12}"
+          title="Spearmint v${VERSION} (main ${SHA:0:7})"
+          notes="$(printf '%s\n' \
+            "Automatically published from the latest \`main\` commit after CI passed." \
+            "" \
+            "- Version: v${VERSION}" \
+            "- Commit: [${SHA:0:7}](https://github.com/${GITHUB_REPOSITORY}/commit/${SHA})" \
+            "- CI run: ${CI_RUN_URL}" \
+            "" \
+            "macOS builds use the Intel (x86_64) runner. Apple Silicon builds are not produced by CI.")"
+
+          if draft="$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null)"; then
+            if [ "$draft" = "true" ]; then
+              gh release upload "$tag" release-assets/* --clobber
+              gh release edit "$tag" --title "$title" --notes "$notes" --draft=false --latest
+            else
+              echo "Release $tag already exists; leaving its assets unchanged."
+              gh release edit "$tag" --title "$title" --notes "$notes" --latest
+            fi
+          else
+            # Attach every asset while the release is still a draft, then publish it.
+            gh release create "$tag" --draft --target "$SHA" --title "$title" --notes "$notes"
+            gh release upload "$tag" release-assets/* --clobber
+            gh release edit "$tag" --title "$title" --notes "$notes" --draft=false --latest
+          fi

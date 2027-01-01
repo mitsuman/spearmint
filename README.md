@@ -16,6 +16,16 @@
 Spearmint（スペアミント）は、X68000 の MINT / STF や Windows の AFX に触発された **2 画面・キーボード中心のファイルマネージャー** です。
 Electron も WebView も使いません。Rust と egui/eframe で、OS のネイティブウィンドウ上に描画する単一バイナリとして動作します。
 
+## ダウンロード
+
+`main` への push で CI が成功したビルドを [GitHub Releases](https://github.com/mitsuman/spearmint/releases/latest) の Latest として公開しています。
+
+- macOS (Intel / x86_64): `Spearmint-macOS.zip` または DMG
+- Windows (x86_64): `Spearmint-Windows.zip`
+- Linux (x86_64): `Spearmint-Linux-x86_64.tar.gz`
+
+macOS の CI ビルドは Intel 向けです。Apple Silicon 向けはローカルで `./scripts/bundle-macos.sh` を実行して作成してください。
+
 ## 特徴
 
 Spearmint の特徴は、次の 4 点です。
