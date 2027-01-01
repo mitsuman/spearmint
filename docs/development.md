@@ -83,6 +83,13 @@ Windows / Linux の成果物には `README.md` と `docs/` を同梱します。
 
 macOS のジョブは Intel ランナー（`macos-15-intel`）で実行します。Apple Silicon 向けの配布物はローカルで `./scripts/bundle-macos.sh` を実行して作成してください。
 
+`.github/workflows/release.yml` は、`main` への push で CI が成功すると、そのコミットの成果物を GitHub Releases に公開します。リリースのタグは `main-<コミット SHA の先頭 12 桁>`、タイトルは `Spearmint v<バージョン> (main <SHA の先頭 7 桁>)` で、Latest としてマークされます。
+
+- 公開は CI が成功した `push` 実行だけが対象です（pull request の CI では公開しません）。
+- 公開直前に、対象コミットが `main` の先頭のままか確認します。CI 中に `main` が進んでいた場合や、古いコミットの CI を再実行した場合は公開しません。
+- 同じコミットのリリースがすでに公開済みなら、アセットは変更せず Latest の指定だけを更新します。途中で失敗して下書きが残っていた場合は、アセットをアップロードしてから公開します。
+- `main` の最新コミットで CI が失敗した場合は公開しないため、それ以前の成功リリースが Latest のまま残ります。
+
 ## 構成
 
 ```text
